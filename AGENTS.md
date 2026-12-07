@@ -20,12 +20,13 @@ uv pip install --python .venv/bin/python --no-deps -e .
 .venv/bin/python -m pytest -q -rx
 
 # CLI entry point (equivalent to `.venv/bin/python -m collab_probe`)
-.venv/bin/feishu-at {setup-feishu|init|check|serve|run}
+.venv/bin/feishu-at {setup-feishu|init|check|doctor|up|status|serve|run}
 ```
 
 ## Key Modules (`collab_probe/`)
 
-- `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `serve`, `run`) and SDK WebSocket wiring.
+- `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `doctor`, `up`, `status`, `serve`, `run`) and SDK WebSocket wiring.
+- `doctor.py` & `health.py`: Standalone live Feishu API self-test (`feishu-at doctor`, with `99991672` scope extraction & auto-recalled `--probe-send`), `owner.lock` + `health.json` gateway liveness inspection (`feishu-at status`), and launchd/systemd installer (`feishu-at up`).
 - `root_ingress.py`: Authenticated inbound event routing, slash command dispatch, roundtable interception, peer natural-language admission, closing-ack silence filter, and human-anchored relay budgets.
 - `runtime.py` / `coordinator.py` / `target_queue.py`: Durable execution loop, single-flight per-target dispatch queue, host-forced Feishu topic thread folding (`reply_in_thread=True`), and crash recovery.
 - `ledger.py` & `shared_ledger.py`: Per-agent local SQLite ledger and co-located shared task/roster/trust SQLite ledger.

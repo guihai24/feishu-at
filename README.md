@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.0-0F172A?style=flat-square" alt="v0.1.0" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1-0F172A?style=flat-square" alt="v0.1.1" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -92,8 +92,8 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 
 ### 一键提示词接入（自动分流）
 
-- **还没建飞书应用**：Agent 会自动调用内置 `feishu-at setup-feishu` 向导创建应用、申请基础权限并以 `0600` 落盘凭据，免去手动点几十个开关；
-- **已有飞书 Bot（Muse / Hermes / OpenClaw / 自研）**：自动走 Branch 2B 保留原长连接通道、增量补齐权限与 L1 规则，严禁同 `App ID` 建第二条 WebSocket 连接。
+- **还没建飞书应用**：Agent 会自动调用内置 `feishu-at setup-feishu` 向导创建应用、申请 L1/L2 全量基础权限（含群消息与表情回执）并以 `0600` 落盘凭据，免去手动点几十个开关；
+- **已有飞书 Bot（Muse / Hermes / OpenClaw / 自研）**：自动走 Branch 2B 保留原长连接通道、增量补齐权限与 L1 规则，严禁同 `App ID` 建第二条 WebSocket 连接。*注：外部自带通道框架仅按 L1 协议互通，不会自动获得下文 L2 内置网关独有的首启自我介绍卡、`/team` 交互卡或审批卡。*
 
 直接把下面这段提示词发给你的 Agent 即可：
 
@@ -145,13 +145,14 @@ uv pip install --python .venv/bin/python --no-deps -e .
   --owner-open-id ou_上一步返回的user_open_id \
   --env-out "$HOME/.local/state/fac/codex/feishu.env"
 
-# 4. 只读校验配置后，独占启动持久化网关
+# 4. 静态校验 + 在线探针自检（外部框架也可直接用 --env-file 运行 doctor）
 .venv/bin/feishu-at check --config ~/.local/state/fac/codex/runtime.toml --agent codex
-.venv/bin/feishu-at serve \
-  --config ~/.local/state/fac/codex/runtime.toml \
-  --agent codex \
-  --receiver-owner \
-  --interactive-approvals
+.venv/bin/feishu-at doctor --config ~/.local/state/fac/codex/runtime.toml --agent codex --probe-send
+
+# 5. 一键安装常驻守护（macOS launchd / Linux systemd --user）并启动，随时查看心跳状态
+.venv/bin/feishu-at up --config ~/.local/state/fac/codex/runtime.toml --agent codex
+.venv/bin/feishu-at status --config ~/.local/state/fac/codex/runtime.toml --agent codex
+# （如需前台调试：.venv/bin/feishu-at serve --config ~/.local/state/fac/codex/runtime.toml --agent codex --receiver-owner --interactive-approvals）
 ```
 
 </details>
@@ -161,7 +162,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 <a id="commands"></a>
 ## <img src="assets/icons/command.svg" width="18" height="18" align="absmiddle" alt="" /> 常用指令
 
-网关启动后，在私聊或协作群中均可直接向机器人发送以下内置指令（不会清空上下文的指令可随时查看）：
+网关启动后，在私聊或协作群中均可直接向机器人发送以下内置指令（**适用于 `feishu-at` L2 内置网关**；外部自带通道框架仅需遵守 L1 协议，不强制实现同名斜杠指令）：
 
 | 指令 | 说明 |
 |---|---|

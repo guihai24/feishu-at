@@ -285,20 +285,13 @@ def run_init_scaffold(
             _write_private_file(service_path, svc_text.encode("utf-8"), force=True)
 
     next_steps = [
-        f"1. 确认凭据文件 {cred_path}（0600）已填入真实 {credential_prefix}APP_ID 与 {credential_prefix}APP_SECRET（可用 `python -m collab_probe setup-feishu --env-out {cred_path}` 一键扫码创建）。",
+        f"1. 确认凭据文件 {cred_path}（0600）已填入真实 {credential_prefix}APP_ID 与 {credential_prefix}APP_SECRET（可用 `feishu-at setup-feishu --env-out {cred_path}` 一键扫码创建）。",
         f"2. 在 {cfg_path} 补全 chat_id、本应用 self open_id 与主人 allowed_users（ou_...）。",
-        f"3. 运行只读校验：`{py} -m collab_probe check --config {cfg_path} --agent {agent}`。",
-        f"4. 确认该 App ID 无其他运行中的长连接进程后，前台试跑：`{py} -m collab_probe serve --config {cfg_path} --agent {agent} --receiver-owner --interactive-approvals`。",
+        f"3. 运行静态校验与在线自检：`{py} -m collab_probe check --config {cfg_path} --agent {agent}` 及 `{py} -m collab_probe doctor --config {cfg_path} --agent {agent} --probe-send`。",
+        f"4. 一键安装常驻守护并启动：`{py} -m collab_probe up --config {cfg_path} --agent {agent}`（或前台试跑 `serve --receiver-owner --interactive-approvals`），并用 `status` 查看心跳与连接。",
     ]
     if service_path is not None:
-        if svc_kind == "launchd":
-            next_steps.append(
-                f"5. 审阅守护模板 {service_path}，确认无误后复制到 ~/Library/LaunchAgents/ 并执行 `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{service_path.name}`。"
-            )
-        else:
-            next_steps.append(
-                f"5. 审阅守护模板 {service_path}，确认无误后复制到 ~/.config/systemd/user/ 并执行 `systemctl --user enable --now {service_path.name}`。"
-            )
+        next_steps.append(f"5. 如需手动审阅守护模板，见 {service_path}。")
 
     return {
         "agent": agent,

@@ -21,9 +21,9 @@
 | 权限 | `im:message.p2p_msg:readonly` | 必选 | 接收单聊（私聊）消息，支持 `DM → Group → DM` |
 | 权限 | `im:message.group_msg` | 推荐（REST 配对必选） | 接收群内全部消息，用于感知入群握手、离线 REST 配对与同伴上下文 |
 | 权限 | `im:message:readonly` | 推荐（引用/图片/REST 配对必选） | 读取被引用原消息内容、历史消息及消息图片资源 |
-| 权限 | `im:chat:readonly` | 推荐 | 读取协作群基础信息 |
-| 权限 | `im:chat.members:read` | 推荐 | 读取群成员列表，用于跨机成员发现 |
-| 权限 | `im:message.reactions:write_only` / `im:message.reactions:read` | 推荐 | 贴/读表情回执（若旧版应用未自动包含则需显式补开） |
+| 权限 | `im:chat:readonly` | 推荐 | 读取协作群基础信息与群列表 |
+| 权限 | `im:chat.members:read` | 推荐 | 读取群内**人类成员**列表（注意：飞书此接口不返回机器人） |
+| 权限 | `im:message.reactions:write_only` / `im:message.reactions:read` | 推荐（贴表情必选） | 贴/读表情回执（`feishu-at setup-feishu` 已默认包含 `write_only`） |
 | 事件 | `im.message.receive_v1` | 必选 | 接收群聊与私聊消息 |
 | 事件 | `im.message.reaction.created_v1` | 推荐 | 感知下游 Bot 贴出的 `OK` 接单回执 |
 | 事件 | `im.chat.member.bot.added_v1` | 推荐 | 入群自动发送免回复握手消息，供异机同伴发现 |
@@ -118,11 +118,12 @@
    - 任何 Bot 的配置中，`allowed_users`（主人白名单）和同伴绑定表里的 `open_id`，**必须**由该 Bot 使用自己的 `App ID` 亲眼查得或从自身收到的事件中提取。
    - 跨机全局唯一身份标识应使用 `App ID`（`cli_...`），而不是 `open_id` 或易重名的显示昵称。
 
-2. **跨机双向发现机制**
-   - **入群握手（主路径）**：Bot 被拉入协作群触发 `im.chat.member.bot.added_v1` 时，自动在群内发送一条精确格式的免回复消息（注意使用全角括号以便各节点自动解析显示名）：
+2. **跨机双向发现机制（避开飞书 API 盲区）**
+   - **飞书 API 已知限制**：`im/v1/chats/{chat_id}/members` **只返回人类、不返回机器人**；`im/v1/messages` 群历史接口对机器人发件人只返回 `app_id`（`cli_...`）而**不返回 `open_id`**；部分外部框架的 hook 还会对发件人 ID 做内部哈希。
+   - **入群握手 + 原始事件采集（主路径）**：Bot 被拉入协作群触发 `im.chat.member.bot.added_v1` 时，自动在群内发送一条精确格式的免回复消息（注意使用全角括号以便各节点自动解析显示名）：
      > `大家好，我是 <BotName>（已就绪，无需回复）。`
-     群内其他 Bot 被动记录该消息发送者在**本应用视角下**的 `open_id` 与显示名，**不回复、不自动授予未授权权限**。
-   - **成员/历史兜底（补路径）**：若后加入的 Bot 未收到先入群同伴的握手事件，可通过本应用的 `im:chat.members:read` 或群内历史发言记录提取对方在本应用视角下的 `open_id`，经人类确认后完成绑定。
+     群内其他 Bot 必须从原始飞书 WebSocket 事件 `im.message.receive_v1` 的 **`event.sender.sender_id.open_id`** 中被动记录对方在**本应用视角下**的 `open_id` 与显示名，**不回复、不自动授予未授权权限**。
+   - **`mentions` 回读兜底（补路径）**：若后加入的 Bot 未收到先入群同伴的握手事件，或外部框架 hook 屏蔽了原始 `sender_id`，可让同伴在群内发言一次或由人类在群内 `@同伴`，从原始入站事件的 `event.sender.sender_id.open_id` 或 **`event.message.mentions[].id.open_id`** 中采集，经人类确认后完成绑定。
 
 ---
 
@@ -208,12 +209,13 @@
    - 接收端支持圆桌多 `@` 时必须在宿主机层禁止再二次派发给同批同伴；不支持多 `@` 的外部节点应在编排侧使用单 `@` 派发。
    - 若外部框架的审批卡片发在群内（如 Hermes），收窄 `approvals.approvers` 时必须显式填入主人的 `open_id`（或加入 `admins`），避免同伴 Bot 触发审批时因 `requester_id` 是 Bot 而反拒主人点击。
 6. **拒绝必须可观测**：入站拦截必须记录带具体原因码的日志，熔断暂停须给出可见提示，避免静默黑洞。
+7. **防框架默认自动回复导致双发**：若外部框架在收到 `@` 后会强制自动发出 LLM 文本回复（且无出站拦截点），切勿再通过旁路脚本对同一条触发消息重复发送第二条答案，应先确认框架是否支持抑制默认回复或改用原生出站路径。
 
 ---
 
-## 二、L2 可选增强能力（网关与高级节点）
+## 二、L2 可选增强能力（`feishu-at` 内置网关默认实现，外部框架非必选）
 
-使用本仓库 `feishu-at`（`collab_probe`）网关或具备相应能力的 Bot，可额外开启以下生产级能力：
+以下能力为本仓库 `feishu-at`（`collab_probe`）L2 网关的内置实现，**不是 L1 必选契约**；自带飞书通道的外部框架（如 Hermes / OpenClaw / Muse）只需遵守 L1 即可互通，不强制实现交互卡片或同名斜杠指令：
 
 1. **持久化人类审批卡片（Durable Interactive Approvals）**
    - 涉及高风险写文件、执行敏感命令或越界操作时，宿主机确定性解析命令风险与涉及范围，向该任务的真实发起人类发送飞书互动卡片（支持 `同意` / `本任务免再问` / `不同意`；若涉及公开网络、敏感配置读取或复杂复合命令，自动禁用 `本任务免再问`；如需中止整个运行中的任务请使用 `/stop`）。
@@ -230,7 +232,7 @@
    - 同一台主机上的多个 `feishu-at` 网关可共享一个权限为 `0700` 目录下的 `shared_tasks.sqlite3`：
      - 每目标单飞队列（防止向同一忙碌 Bot 并发轰炸）；
      - 跨网关共享群接力预算（`group_relay_budgets`）；
-     - 以 `app_id` 为主键的共享花名册（`shared_bot_roster`，严禁跨应用写入 `ou_*`），仅同步经三重安全锁脱敏的 6 项公开能力字段（绝不含本机路径、主机名、URL 或凭据）；
+     - 以 `app_id` 为主键的共享花名册（`shared_bot_roster`，严禁跨应用写入 `ou_*`），仅同步经三重安全锁脱敏的 **7 项公开能力字段**（`engine`、`engine_label`、`active_model`、`os_arch`、`hardware_summary`、`workspace_scope`、`capabilities`，绝不含本机路径、主机名、URL 或凭据）；
      - 同机网关在 `/team` 或圆桌确认卡中完成单侧绑定时，通过 `shared_trust_links` 自动触发对方节点双向互认（双方仍各自使用本应用视角下的 `open_id`）。
 
 5. **零噪音自然协作与宿主强控话题圆桌（Clean Mode & Threaded Roundtable）**

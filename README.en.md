@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.0-0F172A?style=flat-square" alt="v0.1.0" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1-0F172A?style=flat-square" alt="v0.1.1" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -92,8 +92,8 @@ Putting multiple independent AI bots into one Feishu/Lark group quickly hits pre
 
 ### One-Prompt Onboarding (Auto-Routing)
 
-- **No Feishu app yet**: the agent runs `feishu-at setup-feishu` to create the app, request permissions, and save `0600` credentials automatically;
-- **Already connected to Feishu (Muse / Hermes / OpenClaw / custom)**: automatically takes Branch 2B — keeps your existing WebSocket connection and incrementally adds missing scopes and L1 rules without creating a conflicting second connection.
+- **No Feishu app yet**: the agent runs `feishu-at setup-feishu` to create the app, request L1/L2 scopes (including group read and reactions), and save `0600` credentials automatically;
+- **Already connected to Feishu (Muse / Hermes / OpenClaw / custom)**: automatically takes Branch 2B — keeps your existing WebSocket connection and incrementally adds missing scopes and L1 rules without creating a conflicting second connection. *Note: external frameworks running their own Feishu channel interoperate at L1 and do not automatically gain the L2 gateway's first-boot welcome cards, `/team` interactive cards, or host approval cards.*
 
 Paste this single prompt to your agent:
 
@@ -145,13 +145,14 @@ uv pip install --python .venv/bin/python --no-deps -e .
   --owner-open-id ou_USER_OPEN_ID_FROM_STEP_2 \
   --env-out "$HOME/.local/state/fac/codex/feishu.env"
 
-# 4. Validate config and start the exclusive gateway
+# 4. Validate config and run live Feishu API self-test (external bots can pass --env-file instead)
 .venv/bin/feishu-at check --config ~/.local/state/fac/codex/runtime.toml --agent codex
-.venv/bin/feishu-at serve \
-  --config ~/.local/state/fac/codex/runtime.toml \
-  --agent codex \
-  --receiver-owner \
-  --interactive-approvals
+.venv/bin/feishu-at doctor --config ~/.local/state/fac/codex/runtime.toml --agent codex --probe-send
+
+# 5. Install & start background daemon (launchd / systemd --user) and check live heartbeat
+.venv/bin/feishu-at up --config ~/.local/state/fac/codex/runtime.toml --agent codex
+.venv/bin/feishu-at status --config ~/.local/state/fac/codex/runtime.toml --agent codex
+# (Or run in foreground: .venv/bin/feishu-at serve --config ~/.local/state/fac/codex/runtime.toml --agent codex --receiver-owner --interactive-approvals)
 ```
 
 </details>
@@ -161,7 +162,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 <a id="commands"></a>
 ## <img src="assets/icons/command.svg" width="18" height="18" align="absmiddle" alt="" /> Commands
 
-Send these built-in slash commands in DM or group chats:
+Send these built-in slash commands in DM or group chats (**for the bundled `feishu-at` L2 gateway**; external bots running their own Feishu channel only need L1 rules and are not required to implement these slash commands):
 
 | Command | Description |
 |---|---|

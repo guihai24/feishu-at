@@ -74,7 +74,7 @@ def configure_approval_recovery(runtime, config, engine, sender):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["check", "serve", "run", "setup-feishu", "init"])
+    parser.add_argument("command", choices=["check", "serve", "run", "setup-feishu", "init", "doctor", "status", "up"])
     parser.add_argument("--config")
     parser.add_argument("--agent")
     parser.add_argument("--receiver-owner", action="store_true", help="assert previous receiver stopped; own sole SDK connection")
@@ -84,17 +84,53 @@ def main():
     parser.add_argument("--name", help="display name when creating a new Feishu bot or initializing config")
     parser.add_argument("--desc", help="description when creating a new Feishu bot")
     parser.add_argument("--env-out", help="optional 0600 env file path to save new bot credentials")
+    parser.add_argument("--env-file", help="0600 credential env file path for standalone `doctor`")
     parser.add_argument("--env-prefix", default="FEISHU_", help="credential key prefix (default FEISHU_)")
     parser.add_argument("--timeout", type=int, default=600, help="setup-feishu confirmation timeout in seconds")
     parser.add_argument("--engine", choices=["codex", "agy", "claude"], help="backend engine for init (default inferred from --agent)")
-    parser.add_argument("--chat-id", help="primary Feishu group chat_id (oc_...) for init")
+    parser.add_argument("--chat-id", help="primary Feishu group chat_id (oc_...) for init or doctor")
     parser.add_argument("--self-open-id", help="bot open_id (ou_...) in its own app scope for init")
     parser.add_argument("--owner-open-id", help="human owner open_id (ou_...) in this app scope for init")
     parser.add_argument("--state-dir", help="private 0700 state directory for init")
     parser.add_argument("--workspace", help="optional workspace directory fence for init")
     parser.add_argument("--service", choices=["auto", "launchd", "systemd", "none"], default="auto", help="daemon service template for init")
     parser.add_argument("--force", action="store_true", help="allow init to overwrite an existing runtime.toml")
+    parser.add_argument("--probe-send", action="store_true", help="opt-in live send + OK reaction + quote-reply probe (auto-recalled) for doctor")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="output machine-readable JSON for doctor/status")
+    parser.add_argument("--dry-run", action="store_true", help="preview daemon installation without modifying or starting system services")
     args = parser.parse_args()
+    if args.command == "doctor":
+        from .doctor import format_doctor_report, run_doctor
+        report = run_doctor(
+            config_path=args.config,
+            agent=args.agent,
+            env_file=args.env_file,
+            env_prefix=args.env_prefix,
+            chat_id=args.chat_id,
+            probe_send=args.probe_send,
+        )
+        if args.as_json:
+            print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(format_doctor_report(report), flush=True)
+        return 0 if report["ok"] else 1
+    if args.command == "status":
+        if not args.config or not args.agent:
+            parser.error("status requires --config and --agent")
+        from .health import format_status_text, inspect_gateway_status
+        info = inspect_gateway_status(args.config, args.agent)
+        if args.as_json:
+            print(json.dumps(info, ensure_ascii=False, indent=2), flush=True)
+        else:
+            print(format_status_text(info), flush=True)
+        return 0 if info["alive"] and info["ws_connected"] else 1
+    if args.command == "up":
+        if not args.config or not args.agent:
+            parser.error("up requires --config and --agent")
+        from .health import install_and_start_service
+        result = install_and_start_service(args.config, args.agent, dry_run=args.dry_run)
+        print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+        return 0
     if args.command == "setup-feishu":
         from .setup_feishu import run_setup_feishu
         result = run_setup_feishu(
@@ -287,6 +323,30 @@ def main():
         )
         ack_client = config.client(timeout=5)
         log = logging.getLogger("collab_probe.gateway")
+        from .health import write_health_snapshot
+        health_started_at = time.time()
+        health_meta: dict[str, object] = {
+            "last_event_at": None,
+            "last_message_id": None,
+            "last_verdict": None,
+        }
+        def _write_health(status_val: str, *, ws_connected: bool) -> None:
+            try:
+                write_health_snapshot(
+                    config.state,
+                    agent=args.agent,
+                    engine=config.engine,
+                    app_id=config.endpoint.app_id,
+                    status=status_val,
+                    ws_connected=ws_connected,
+                    started_at=health_started_at,
+                    last_event_at=health_meta["last_event_at"],  # type: ignore[arg-type]
+                    last_message_id=health_meta["last_message_id"],  # type: ignore[arg-type]
+                    last_verdict=health_meta["last_verdict"],  # type: ignore[arg-type]
+                )
+            except Exception:
+                pass
+        _write_health("starting", ws_connected=False)
         def receive(data):
             # This object is provided by the authenticated SDK connection itself.
             try:
@@ -294,6 +354,10 @@ def main():
                 verdict = ingress.ingest(raw)
                 msg = (raw.get("event") or {}).get("message") or {}
                 reason = ingress.last_drop_reason if verdict == "ignored" else None
+                health_meta["last_event_at"] = time.time()
+                health_meta["last_message_id"] = msg.get("message_id")
+                health_meta["last_verdict"] = verdict
+                _write_health("ready", ws_connected=True)
                 log.info(
                     "incoming message_id=%s type=%s verdict=%s%s",
                     msg.get("message_id"),
@@ -344,6 +408,8 @@ def main():
                     raise RuntimeError("receiver did not become ready")
                 stop.wait(.1)
             log.info("gateway ready agent=%s interactive_approvals=%s", args.agent, use_cards)
+            _write_health("ready", ws_connected=True)
+            last_heartbeat_mono = time.monotonic()
             if args.command == "serve" and config.dm_enabled and config.allowed_users:
                 from .onboarding_welcome import send_first_boot_welcome
                 welcome_client = config.client(timeout=10)
@@ -364,17 +430,24 @@ def main():
             root = runtime.run_local(args.prompt) if args.command == "run" else None
             if root:
                 print(json.dumps({"task_id": root, "state": "pending"}), flush=True)
-            while not stop.is_set():
-                if receiver.failed.is_set():
-                    raise RuntimeError("receiver stopped")
-                runtime.tick()
-                if root:
-                    job = runtime.ledger.job(root)
-                    if job["state"] in {"completed", "unknown"}:
-                        print(json.dumps({"task_id": root, "session": job["session"], "state": job["state"],
-                                          "final_response": runtime.ledger.execution(root)["final_response"]}, ensure_ascii=False), flush=True)
-                        return 0 if job["state"] == "completed" else 1
-                stop.wait(.1)
+            try:
+                while not stop.is_set():
+                    if receiver.failed.is_set():
+                        raise RuntimeError("receiver stopped")
+                    runtime.tick()
+                    now_mono = time.monotonic()
+                    if now_mono - last_heartbeat_mono >= 30.0:
+                        _write_health("ready", ws_connected=True)
+                        last_heartbeat_mono = now_mono
+                    if root:
+                        job = runtime.ledger.job(root)
+                        if job["state"] in {"completed", "unknown"}:
+                            print(json.dumps({"task_id": root, "session": job["session"], "state": job["state"],
+                                              "final_response": runtime.ledger.execution(root)["final_response"]}, ensure_ascii=False), flush=True)
+                            return 0 if job["state"] == "completed" else 1
+                    stop.wait(.1)
+            finally:
+                _write_health("stopped", ws_connected=False)
     return 0
 
 

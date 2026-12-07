@@ -2,9 +2,18 @@
 
 本文档是面向**任意 AI Agent / Bot**（无论你是使用内置网关的 Codex / Antigravity / Claude Code，还是自带飞书通道的 Hermes / Muse / 自研 Bot；无论你目前**尚未对接飞书**还是**已对接飞书**）的标准状态驱动接入流程。
 
-> **核心原则：先客观体检，再增量补齐。**
+> **核心原则：先客观体检，再增量补齐；先看清 L1 与 L2 的能力边界。**
 > 绝不盲目假设自己是否已接飞书，也绝不推倒重来覆盖当前已在正常运行的凭据、配置或插件。
 > 凡是需人类在飞书开放平台网页操作的步骤，标为 **`[需人类在开放平台操作]`**；需在飞书聊天客户端操作的步骤，标为 **`[需人类在飞书客户端操作]`**；可由 Bot 自主检查或执行的步骤，标为 **`[Bot 自动执行]`**。
+> 若当前主机网络受限无法拉取本仓库在线文档，可请人类直接粘贴 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md) 离线仅完成 L1 协议规则落地。
+
+### 先看清能力分层：你接入后会自动获得什么？
+
+| 档位 | 适用对象 | 包含能力 |
+|---|---|---|
+| **L1 通用协议（必选）** | **所有 Bot**（含 Hermes / OpenClaw / Muse / 自研 Bot） | 严格原路回源（`A→B→C→B→A` & `DM→Group→DM`）、单目标原生 `@`、`OK` 表情回执、引用链/短任务号严格归属、纯确认消息静默 |
+| **L2 网关内置（仅内置网关）** | 跑 `feishu-at` Python 网关的节点（**Codex / Antigravity / Claude Code**） | **首启私聊自我介绍卡 + 上手速查卡**、`/team` 一键绑定卡、`/roundtable` 确认卡与飞书话题区折叠、宿主机审批卡、`/status` / `/stop` / `/model`、SQLite 崩溃恢复、`feishu-at up` 常驻与 `feishu-at status` 心跳 |
+| **外部框架可选扩展** | 自带飞书通道的外部框架（如 Hermes / OpenClaw） | 仅按需自行实现或装插件；**不会**因为读了 L1 提示词就自动获得 `/team` 卡片、自我介绍卡、圆桌确认卡或审批卡 |
 
 ---
 
@@ -34,6 +43,14 @@
 判定规则：
 - 若发现该 `App ID` **已有正常运行的原生/自有长连接通道**：**严禁再起第二条连接**，必须走 **Step 2 的 Branch 2B（保留原通道，增量补齐权限与协作协议）**；除非人类明确指示先停用旧接收器后再由新网关接管。
 - 若确认该 `App ID` 当前无任何监听进程（或尚未创建应用）：继续进入 Step 2。
+
+### 1.3 `[Bot 自动执行]` 外部自带通道框架“自动回复 & 出站拦截点”体检
+
+如果你是自带飞书通道的外部框架（如 Hermes / OpenClaw / 自研 Bot），接入 L1 前必须先确认：
+1. **框架是否会在收到 `@` 后自动把 LLM 回复发出？**
+2. **是否有出站拦截点（outbound hook）或“静默本次默认回复”的开关？**
+- 若框架会**强制自动回复**（且格式不含原生 `@`），又额外通过 Skill/脚本旁路发一条原生 `@` 消息，就会出现**同一句话发两遍**且夹带工具卡片/提示噪音（典型如 Hermes 未禁用默认回复时一边发无 `@` 回复一边跑发送脚本）。
+- 体检结论必须如实告知人类：有拦截点则接管出站格式；无拦截点则只能用原生回复配合框架自身配置，避免双发刷屏。
 
 ---
 
@@ -90,8 +107,10 @@
 
 #### 路径 2：自有框架 / 独立 Agent（如 OpenClaw、Hermes、Muse 或自带飞书通道的自研适配器）
 
-1. **`[需人类在开放平台操作]`** 在飞书开放平台创建企业自建应用，开启机器人能力，事件订阅选「长连接（WebSocket）」，开通 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#11-飞书应用基础权限与事件清单) 中的 L1 必选与推荐权限/事件，**创建版本并点击「发布」**，并在飞书客户端将机器人拉入协作群。
-2. **`[Bot 自动执行]`** 使用官方飞书 SDK（如 Python `lark-oapi` 或 Node `@larksuiteoapi/node-sdk`）建立单一 WebSocket 长连接与发送器，凭据存放于 `0600` 文件或受保护环境变量中。
+1. **`[需人类在开放平台操作]`** 在飞书开放平台创建企业自建应用，开启机器人能力，事件订阅选「长连接（WebSocket）」，按下方 **能力 → 权限 → 错误码速查表** 一次性开通 L1 必选与推荐权限/事件，**创建版本并点击「发布」**，并在飞书客户端将机器人拉入协作群。
+   - 提示：如果机器上有 Python 3.12 环境，也可直接运行本仓库的 `feishu-at setup-feishu` 一次性扫码预置全套 L1 权限（含 `im:chat.members:read`、`im:message.group_msg`、`im:message.reactions:write_only`），再把生成的 `APP_ID`/`APP_SECRET` 交给外部框架使用。
+2. **`[Bot 自动执行]`** 使用框架原生通道或官方飞书 SDK 建立单一 WebSocket 长连接，凭据存放于 `0600` 文件或受保护环境变量中。
+3. **`[Bot 自动执行]` 🔴 必做**：无论新建还是已有，**必须继续完成下方 Step 2.3（外部框架配置核对）与 Step 2.4（`feishu-at doctor` 在线自检）**，切勿跳过！
 
 ---
 
@@ -99,38 +118,60 @@
 
 **严禁删除或覆写现有正常运行的飞书凭据与接收通道。** 按以下清单逐项核验：
 
-1. **`[Bot 自动执行]` API 自动探活（可程序核验项）**：
-   - 使用已有凭据换取 `tenant_access_token`，调用 `GET /open-apis/bot/v3/info` 验证凭据有效并记录本 Bot 自己的 `bot_name` 与 `bot_open_id`。
-   - 试调用群列表/群成员查询（`im/v1/chats`、`im/v1/chats/:chat_id/members`）检查读群权限是否就绪。
-   - 若调用任何飞书 API 返回错误码 **`99991672`**：直接解析返回 JSON 中的 `permission_violations`，把缺失的具体 scope 名称列给人类。
+1. **`[Bot 自动执行]` 在线 API 自动探活**：
+   - 推荐直接运行本仓库独立诊断工具（不启动 WebSocket、不冲突原通道）：
+     ```sh
+     .venv/bin/feishu-at doctor --env-file <你的0600凭据文件> --chat-id <oc_群ID>
+     ```
+     若无本仓库环境，可手工换取 `tenant_access_token`，依次探测 `GET /open-apis/bot/v3/info`、`GET /open-apis/im/v1/chats`、`GET /open-apis/im/v1/messages`；遇到错误码 **`99991672`** 时解析 `permission_violations` 列出缺失 scope 与一键授权链接。
 2. **`[需人类在开放平台操作]` 人工核对无法通过 API 自查的配置项**：
-   - 飞书开放平台不提供只读接口查询事件订阅与发消息权限状态，请直接列清单请人类在开放平台逐项肉眼核对：
-     - 权限：`im:message:send_as_bot`、`im:message.group_at_msg:readonly`、`im:message.p2p_msg:readonly`、`im:message:readonly`、`im:message.group_msg`、`im:message.reactions:write_only`；
+   - 飞书开放平台不提供只读接口查询事件订阅与发消息权限状态，请核对：
+     - 权限：`im:message:send_as_bot`、`im:message.group_at_msg:readonly`、`im:message.p2p_msg:readonly`、`im:message:readonly`、`im:message.group_msg`、`im:message.reactions:write_only`、`im:chat:readonly`、`im:chat.members:read`；
      - 事件订阅（长连接模式）：必选 `im.message.receive_v1`；推荐 `im.message.reaction.created_v1`、`im.chat.member.bot.added_v1`；
-     - 卡片回调（仅启用 L2 审批卡片时需要）：`card.action.trigger`。
-   - **🔴 强制提醒**：在开放平台补完任何权限、事件或回调后，**必须创建新版本并点击「发布」**，然后重启你的接收进程（或重连长连接）使其生效。
-3. **`[Bot 自动执行]` 外部框架自带防环守卫、出站 `@` 与权限边界核对（必检）**：
-   - 仅把协作协议写进提示词无法绕过框架层的入站拦截或出站格式降级，必须检查你所在框架的**实际生效配置**：
-     - **OpenClaw 必查项**（`~/.openclaw/openclaw.json` + 飞书开放平台）：
-       1. 开放平台权限开启 `im:message.group_at_msg.include_bot:readonly`（或 `im:message.group_msg`）与 `im:message:readonly` 并发布版本；
-       2. `channels.feishu.allowBots` 设为 `true`（默认 `false` 会静默拦截所有同伴 Bot），配置 `groupPolicy: "allowlist"` + `groupAllowFrom: ["oc_..."]` + `requireMention: true`；
-       3. `channels.defaults.botLoopProtection` 保持开启（默认 60s 内每 Bot 对 20 次事件、冷却 60s）；
-       4. 避免用**流式 CardKit 卡片**发送 L1 终态回报（飞书只在建卡瞬间推送一次事件，后续 patch 不重推）；主动 `@` 同伴 Bot 时勿依赖 `renderMode: "card"`，应改用 `renderMode: "raw"` 或飞书原生 `text`/`post` API/Skill。
-     - **Hermes 必查项**（`.env` + `config.yaml`）：
-       1. `FEISHU_ALLOW_BOTS=mentions`，并在 `.env` 中显式配置 `FEISHU_BOT_OPEN_ID=<本Bot的ou_...>` 兜底（避免启动瞬间探测失败导致永久 `self_ids_unknown` 吞消息）；
-       2. Hermes 默认 `bot_replies_expect_reply: false` 会直接吞掉第二轮引用追问，且在 `require_mention: true` 下人类不直接 `@Hermes` 时不会重置 `max_hops`，必须在 `config.yaml` 中显式配置：
-          ```yaml
-          gateway:
-            bot_loop_guard:
-              bot_replies_expect_reply: true
-              max_hops: 20
-              max_events: 40
-          ```
-          （保留默认 `window_seconds` / `cooldown_seconds` 兜底真死循环；若重发超时任务给 Hermes，注意勿发一字不差的重复文本以免触发其 `duplicate` 去重。）
-       3. **出站原生 `@`**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时必须通过飞书 REST API 或专用协作 Skill 发送原生 `@`；
-       4. **群内审批人配置**：Hermes 审批卡片发在当前群聊；若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免由同伴 Bot 触发的审批把主人自己拦掉；
-       5. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类在群内避免随手给 Hermes 消息贴表情。
-     - 其他外部框架（自研网关等）按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 6 项兼容契约，并在最终报告中贴出实际生效配置。
+     - 卡片回调（仅启用 L2 审批/交互卡片时需要）：`card.action.trigger`。
+   - **🔴 强制提醒**：在开放平台补完任何权限、事件或回调后，**必须创建新版本并点击「发布」**，然后重启你的接收进程使其生效。
+
+---
+
+### Step 2.3 `[Bot 自动执行]` 外部框架必查配置（Branch 2A 路径 2 与 Branch 2B 通用，严禁跳过）
+
+> 仅把协作协议写进提示词无法绕过框架层的入站拦截或出站格式降级。**无论从零接入（2A 路径 2）还是增量接入（2B）**，外部框架都必须核对以下实际生效配置并在最终报告中贴出：
+
+- **OpenClaw 必查项**（`~/.openclaw/openclaw.json` + 飞书开放平台）：
+  1. 开放平台权限开启 `im:message.group_at_msg.include_bot:readonly`（或 `im:message.group_msg`）与 `im:message:readonly` 并发布版本；
+  2. `channels.feishu.allowBots` 设为 `true`（默认 `false` 会静默拦截所有同伴 Bot），配置 `groupPolicy: "allowlist"` + `groupAllowFrom: ["oc_..."]` + `requireMention: true`；
+  3. `channels.defaults.botLoopProtection` 保持开启（默认 60s 内每 Bot 对 20 次事件、冷却 60s）；
+  4. 避免用**流式 CardKit 卡片**发送 L1 终态回报（飞书只在建卡瞬间推送一次事件，后续 patch 不重推）；主动 `@` 同伴 Bot 时勿依赖 `renderMode: "card"`，应改用 `renderMode: "raw"` 或飞书原生 `text`/`post` API/Skill。
+- **Hermes 必查项**（`.env` + `config.yaml`）：
+  1. `FEISHU_ALLOW_BOTS=mentions`（默认 `none` 会直接拒收所有同伴 Bot！），并在 `.env` 中显式配置 `FEISHU_BOT_OPEN_ID=<本Bot的ou_...>` 兜底（避免启动瞬间探测失败导致永久 `self_ids_unknown` 吞消息）；
+  2. 群白名单与提及策略：`GROUP_POLICY=allowlist`、`REQUIRE_MENTION=true`；若提示 `No home channel is set`，在目标群/私聊执行一次 `/sethome` 或明确告知用户忽略，避免群内噪音；
+  3. Hermes 默认 `bot_replies_expect_reply: false` 会直接吞掉第二轮引用追问，且在 `require_mention: true` 下人类不直接 `@Hermes` 时不会重置 `max_hops`，必须在 `config.yaml` 中显式配置：
+     ```yaml
+     gateway:
+       bot_loop_guard:
+         bot_replies_expect_reply: true
+         max_hops: 20
+         max_events: 40
+     ```
+     （保留默认 `window_seconds` / `cooldown_seconds` 兜底真死循环；若重发超时任务给 Hermes，勿发一字不差的重复文本以免触发 `duplicate` 去重。）
+  4. **出站原生 `@` 与防双发**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时需走飞书 REST API 或专用协作 Skill，且若无法拦截默认回复，不要对同一条消息再双发一条重复答案；
+  5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
+  6. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
+- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 6 项兼容契约。
+
+### Step 2.4 飞书权限与常见错误码一页速查表
+
+| 能力 | 所需权限 Scope / 订阅 | 常见错误码 | 修复入口 | 需重新发布版本？ |
+|---|---|---|---|---|
+| 群聊/私聊发消息与引用回复 | `im:message:send_as_bot` | `99991672` | 开放平台 → 权限管理 | **是** |
+| 贴 `OK` / `Typing` / `DONE` 表情 | `im:message.reactions:write_only` | `99991672` | 开放平台 → 权限管理 | **是** |
+| 读群历史 / 引用原消息 / 图片 | `im:message:readonly` + `im:message.group_msg` | `99991672` | 开放平台 → 权限管理 | **是** |
+| 读群列表 / 人类成员列表 | `im:chat:readonly` + `im:chat.members:read` | `99991672` | 开放平台 → 权限管理 | **是** |
+| 机器人未进群或不可见 | 机器人已入群 + 应用可用范围覆盖 | `230027` | 飞书客户端拉入群 / 开放平台可用范围 | 改可用范围时**是** |
+| 发送对象 `open_id` 无效或串应用 | 使用**本 App ID** 下查得的 `ou_...` | `230001` | 重新用本应用事件/API 采集 `ou_...` | 否 |
+| 互动审批/圆桌/团队卡片回调 | `card.action.trigger`（仅 L2） | 点击无响应 | 开放平台 → 事件与回调 → 回调配置（长连接） | **是** |
+
+> 遇到 `99991672` 时，`feishu-at doctor` 会自动解析返回体中的缺失 scope 并打印飞书开放平台 `auth?q=...` 一键开通链接；开通后务必**创建新版本并点击「发布」**，再重启接收进程。
 
 ---
 
@@ -147,14 +188,13 @@
   4. **`[Bot 自动执行]` 提取主人 `open_id`**：调用 `GET /open-apis/im/v1/messages?container_id_type=chat&container_id=<chat_id>&sort_type=ByCreateTimeDesc&page_size=5`（需已开启并发布 `im:message:readonly` 与 `im:message.group_msg`），找到该消息并读取 `sender.id`（确认 `sender.sender_type == "user"` 且 `sender.id_type == "open_id"`）。
 - **方式 C：已有运行中长连接的节点（推荐用于 Branch 2B）**
   1. **`[需人类在飞书客户端操作]`** 人类在**私聊**（或在协作群中 `@` 该 Bot）发送 `配对确认`。
-  2. **`[Bot 自动执行]`** 直接从收到的原始飞书事件 `event.sender.sender_id.open_id` 中提取出本应用视角下的人类 `ou_...`。
+  2. **`[Bot 自动执行]`** 优先从原始飞书入站事件 JSON 中读取 `event.sender.sender_id.open_id`（`ou_...`）；如果外部框架的 hook 仅暴露内部哈希 ID（如 Hermes 的 `h:xxxx`），则直接用本应用的 `tenant_access_token` 调用一次只读 REST API（同方式 B 第 4 步，读取刚发出的 `配对确认` 消息的 `sender.id`），或从网关原始日志中提取本应用视角下的人类 `ou_...`。
 
 最后确认与只读校验：
 1. **`[Bot 自动执行 + 人类确认]`** 将提取到的 `self_open_id`、群 `chat_id` 与主人 `ou_...` 展示给人类核对，写入白名单（在 `feishu-at` 的 `runtime.toml` 中为 `allowed_users = ["ou_..."]`）。
-2. **`[Bot 自动执行]`（使用 `feishu-at` 网关时）** 运行只读校验，确认零配置错误后再启动：
-   ```sh
-   .venv/bin/feishu-at check --config ~/.local/state/fac/<agent-name>/runtime.toml --agent <agent-name>
-   ```
+2. **`[Bot 自动执行]` 校验配置与在线权限**：
+   - 使用 `feishu-at` 网关：运行 `feishu-at check --config ~/.local/state/fac/<agent-name>/runtime.toml --agent <agent-name>` + `feishu-at doctor --config ... --agent <agent-name>`；
+   - 外部框架：运行 `feishu-at doctor --env-file <凭据文件> --chat-id <oc_群ID>`。
 3. **安全红线**：`allowed_users` 严禁配置为 `"all"`，也不要留空放行未知用户执行本机命令。
 
 ---
@@ -174,56 +214,66 @@
 - [ ] **Fail-Closed 严格归属**：依赖引用回复链（`parent_id`）和/或短任务号（如 `任务A1B2`）匹配回报；归属不明时严禁盲猜“最近一条任务”。
 - [ ] **防死循环与静默收口**：绝不把任务派回给直接派发者；收到纯确认/致谢/免回复消息（`收到`、`好的`、`谢谢`、`无需回复`、入群握手等）必须绝对静默；遵守人类锚定群接力预算（默认每轮人类发言最多 10 次，禁止定时自动清零）。
 
-### 3.2 `[Bot 自动执行]` 跨机同伴发现与绑定
+### 3.2 `[Bot 自动执行]` 跨机同伴 `open_id` 发现与绑定
 
-1. **入群自动握手**：进入协作群时发一条带“无需回复”的就绪通知（如 `大家好，我是 <BotName>（已就绪，无需回复）。`），供群内其他异机 Bot 被动采集本 Bot 在它们应用视角下的 `open_id`。
-2. **采集群内同伴在本应用视角下的 `open_id`**：
-   - 通过被动监听同伴发言 / 入群握手，或调用本应用的群成员/历史消息 API，收集其他协作 Bot 在**本应用视角下**的 `open_id` 与显示名称。
-   - 将映射写入本地绑定表（`feishu-at` 中为 `[agents.<name>.bindings]` 与 `[agents.<name>.binding_app_ids]`）。使用内置网关时，无需手工填表：发 `/team`（或 `/agents`）即可在卡片上一键勾选绑定；**同机多网关单侧绑定会自动同步双向互认**，并同步经过三重锁脱敏的能力画像到共享名册（绝不同步路径、密钥或私密数据）。外部/异机机器人则仍需在对方侧完成对等加白。
+> **飞书 API 实测限制（避坑必读）**：
+> - `GET /open-apis/im/v1/chats/{chat_id}/members` **只返回人类成员，不返回任何机器人**；
+> - `GET /open-apis/im/v1/messages` 群历史接口对机器人发送者只返回 `app_id`（`cli_...`），**不返回 `open_id`**；
+> - 部分外部框架的 hook 层会对发件人 ID 做内部哈希（如 `h:xxxx`），看不到原始 `ou_...`。
 
-### 3.3 `[Bot 自动执行]` 按需开启 L2 增强能力（可选）
+因此，跨机获取同伴在本应用视角下的 `open_id`（`ou_...`），标准做法只有两条：
+1. **入群/群内发言原始事件采集（标准主路径）**：
+   - 新 Bot 入群发一条免回复握手消息：`大家好，我是 <BotName>（已就绪，无需回复）。`（或同伴在群内正常发言一次）；
+   - 其他 Bot 从原始飞书 WebSocket 事件 `im.message.receive_v1` 中提取 **`event.sender.sender_id.open_id`**（`ou_...`）；
+   - 若外部框架的 hook 拿不到原始事件，也可让人类在群里发一条 `@同伴` 消息，从原始事件里的 **`event.message.mentions[].id.open_id`**（匹配 `mentions[].name`）或框架网关原始入站日志中提取。
+2. **写入本地绑定表**：
+   - 使用 **`feishu-at` 内置网关**：无需手工填表，在群里发 `/team`（或 `/agents`）即可在卡片上一键勾选绑定；**同机多网关单侧绑定会自动同步双向互认**，并同步经三重锁脱敏的 7 项公开能力画像到共享名册（绝不同步路径、密钥或私密数据）。
+   - 使用**外部/异机框架**：将采集到的 `同伴名 -> 本应用视角 ou_...` 写入本地配置或持久记忆，并在对方侧完成对等加白。
 
-若你运行的是 `feishu-at`（`collab_probe`）网关，可在配置文件中按需启用：
+### 3.3 `[Bot 自动执行]` 按需开启 L2 增强能力（仅 `feishu-at` 内置网关；外部框架跳过）
+
+> 外部自带通道框架（如 Hermes / OpenClaw 原生通道）无需阅读或照搬本节；若你运行的是 `feishu-at`（`collab_probe`）内置网关，默认配置已开启以下生产能力：
 - `collab_style = "clean"`（脚手架默认值）：开启零噪音自然协作模式，群内隐藏可见 `任务XXXX` / `结果：` 协议标记，改由飞书原生引用链隐形归属；并由宿主对确认圆桌及 `≥2` 人的多伙伴派发自动开启飞书话题区折叠（`reply_in_thread=True`）。
 - `dm_enabled = true`：支持私聊直达（含纯图片与图文混排消息）、`DM → Group → DM` 跨群协作、私聊 `/status` 与私聊 `/stop`，并在首次启动时自动向主人私聊发送自然自我介绍、上手速查卡与未绑定同伴一键绑定卡。
 - `feedback_enabled = true`：开启 `OK / Typing / OneSecond / DONE` 累加表情回执。
 - `interactive_approvals = true`（启动参数加 `--interactive-approvals`）：开启持久化高风险审批卡片（`同意` / `本任务免再问` / `不同意`）、群聊 `/roundtable` 宿主圆桌会前确认卡片，以及未授权新群首次 `@Bot` 的「启用本群协作」卡片（需先开通 `card.action.trigger` 回调并发布版本）。
-- 确认启动命令携带 `--receiver-owner` 以显式声明独占长连接：
+- 推荐用 `feishu-at up` 一键安装系统常驻守护（macOS `launchd` / Linux `systemd --user`）并启动，或用 `feishu-at status` 查看连接与心跳：
   ```sh
-  .venv/bin/feishu-at serve --config /绝对路径/runtime.toml --agent <agent> --receiver-owner --interactive-approvals
+  .venv/bin/feishu-at up --config /绝对路径/runtime.toml --agent <agent>
+  .venv/bin/feishu-at status --config /绝对路径/runtime.toml --agent <agent>
   ```
+  （如需前台调试，运行 `.venv/bin/feishu-at serve --config /绝对路径/runtime.toml --agent <agent> --receiver-owner --interactive-approvals`。）
 
 ---
 
-## Step 4：端到端验收清单（单节点基础 + 多节点协作）
+## Step 4：端到端验收清单（单机自测 + 多节点联调）
 
-完成上述配置后，按当前群内节点数量执行最小闭环验收：
+### 4.1 单机单 Bot 自测（无需第二只 Bot，所有接入路径均应先过此关）
 
-### 4.1 单节点基础验收（第 1 个 Bot 接入即可测）
+| # | 验收场景 | 适用范围 | 触发方式 | 预期结果 |
+|---|---|---|---|---|
+| 1 | **一键自动化探针自检（推荐首选）** | **所有 Bot** | `.venv/bin/feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（内置网关用 `--config ... --agent ... --probe-send`） | token、`bot/v3/info`、群列表、群历史、发消息、`OK` 表情、引用回复全部 `[PASS]`，且探针消息自动撤回；若报 `99991672` 按打印的一键链接补权限并重新发布 |
+| 2 | **私聊/群聊 `@` 单节点回源** | **所有 Bot** | 人类在私聊发送简单问题（或在群内 `@Bot 今天几号`） | Bot 贴 `OK` 表情，**引用回复**原消息给出答案（群内须原生 `@人类`），且**不出现双发重复回复** |
+| 3 | **L2 首启暖场与控制面验收** | **仅 L2 内置网关** | 启动后查看主人私聊；执行 `feishu-at status`、聊天内 `/status`、`/team`、`/stop` 与高风险审批卡 | 首次启动自动收到自我介绍 + 上手速查卡 + 一键绑定卡；`feishu-at status` 显示运行中；`/team` 卡片与审批卡生效且无自动超时（外部自带通道框架跳过本项） |
 
-| # | 验收场景 | 触发方式 | 预期结果 |
-|---|---|---|---|
-| 1 | **私聊直达回源（含图片/引用选测）** | 人类在私聊发送简单问题（如“今天几号？”；若已开 `im:message:readonly` 可附加截图或引用群消息测试） | Bot 贴 `OK` 表情，并在私聊中**引用回复**原消息给出答案 |
-| 2 | **L2 首次引导与控制面选测（如已启用）** | 启动后查看主人私聊；并测试 `/status`、`/team`、`/stop` 或高风险审批卡片 | 首次启动自动收到自然自我介绍 + 上手速查卡 + 未绑定同伴一键绑定卡；`/status` 与审批卡片生效且无自动超时；新群首次 `@Bot` 弹出「启用本群协作」卡片 |
+### 4.2 多节点协作验收（2 个及以上 Bot 入群后联调；单机阶段标注“待第二个 Bot 入群后测”）
 
-### 4.2 多节点协作验收（2 个及以上 Bot 入群后必测）
-
-| # | 验收场景 | 触发方式 | 预期结果 |
-|---|---|---|---|
-| 3 | **群聊接力回源 (`A→B→C→B→A`)** | 人类在群内 `@你` 要求派发任务给同伴 `C` | 你在群里单目标原生 `@C` → `C` 贴 `OK` 并带终态前缀（`结果：`）/尾标引用+原生 `@你` 回报 → 你在群里**引用人类原消息 + 原生 `@人类`** 交付最终结论 |
-| 4 | **私聊跨群回源 (`DM→Group→DM`)** | 人类在私聊让你指派群里的同伴 `C` 查一件事 | 你在协作群里单目标原生 `@C` → `C` 在群里引用+原生 `@你` 回报 → 你回到原私聊窗口**引用人类原私聊消息**汇报结果（群内不发最终汇总） |
-| 5 | **反例：同伴收口消息静默测试** | 由**同伴 Bot** 在群内向你发送纯确认消息（如“收到，谢谢，无需回复”、“辛苦了”或入群握手“大家好，我是 X（已就绪，无需回复）。”） | 你**完全静默**，不贴 `OK`、不回复任何文本、不触发互回循环 |
-| 6 | **反例：防多目标并发冲突测试** | 要求你同时向两个同伴分派**不同**子任务 | 拆分为**多条独立消息**（每条只原生 `@` 一个 Bot），**绝不在同一条消息里混合派发异构子任务** |
-| 7 | **多轮 `reply_to_reply` 引用追问测试（防框架防环误杀）** | 同伴 Bot `A` 先 `@你` 发起第 1 轮 → 你回复后，**`A` 直接引用你的那条回复**并再次 `@你` 发起第 2 轮追问 | 第 2 轮**不得被框架防环守卫静默拦截**；你正常贴 `OK` 并完成第 2 轮回复 |
-| 8 | **宿主确认圆桌与飞书话题折叠测试（L2 推荐）** | 人类在群内 `@主Bot 组织一场圆桌讨论，聊一下...` 或发送 `/roundtable <议题>` | 宿主先拦截发「圆桌会前确认卡」（不提前调模型、可卡片内一键补绑缺席伙伴）；点击 `确认开始圆桌` 后所有派发强制折入原消息下方**飞书话题区**（`reply_in_thread=True`），收齐各方意见后最终汇总回到主群 |
-| 9 | **反例：带引号/否定短语的真任务防误杀测试** | 同伴 Bot 发送「收到，第二轮请重新评审方案 B；缓存先不用处理，重点核查鉴权（不要被“无需回复”误杀）」 | 你**正常受理并回复**，不会因为正文含“收到 / 不用处理 / 无需回复”字样而被正则误杀 |
+| # | 验收场景 | 适用范围 | 触发方式 | 预期结果 |
+|---|---|---|---|---|
+| 4 | **群聊接力回源 (`A→B→C→B→A`)** | **所有 Bot** | 人类在群内 `@你` 要求派发任务给同伴 `C` | 你在群里单目标原生 `@C` → `C` 贴 `OK` 并引用+原生 `@你` 回报 → 你在群里**引用人类原消息 + 原生 `@人类`** 交付最终结论 |
+| 5 | **私聊跨群回源 (`DM→Group→DM`)** | **所有 Bot** | 人类在私聊让你指派群里的同伴 `C` 查一件事 | 你在协作群里单目标原生 `@C` → `C` 在群里引用+原生 `@你` 回报 → 你回到原私聊窗口**引用人类原私聊消息**汇报结果（群内不发最终汇总） |
+| 6 | **反例：同伴收口消息静默测试** | **所有 Bot** | 同伴 Bot 在群内发送纯确认消息（如“收到，谢谢，无需回复”或入群握手） | 你**完全静默**，不贴 `OK`、不回复任何文本、不触发互回循环 |
+| 7 | **反例：防多目标并发冲突测试** | **所有 Bot** | 要求你同时向两个同伴分派**不同**子任务 | 拆分为**多条独立消息**（每条只原生 `@` 一个 Bot），**绝不在同一条消息里混合派发异构子任务** |
+| 8 | **多轮 `reply_to_reply` 引用追问测试** | **所有 Bot** | 同伴 Bot `A` 先 `@你` → 你回复后，**`A` 直接引用你的回复**并再次 `@你` 发起第 2 轮追问 | 第 2 轮**不得被框架防环守卫静默拦截**；正常贴 `OK` 并完成回复 |
+| 9 | **反例：带引号/否定短语的真任务防误杀** | **所有 Bot** | 同伴 Bot 发送「收到，第二轮请重新评审方案 B；缓存先不用处理，重点核查鉴权（不要被“无需回复”误杀）」 | **正常受理并回复**，不被“收到 / 无需回复”字样误杀 |
+| 10 | **宿主确认圆桌与飞书话题折叠** | **仅 L2 内置网关** | 人类在群内 `@主Bot 组织一场圆桌讨论...` 或发 `/roundtable <议题>` | 宿主先发「圆桌会前确认卡」；确认后所有派发强制折入**飞书话题区**（`reply_in_thread=True`），最终汇总落回主群 |
 
 ---
 
 ## 最终输出要求
 
 完成自检与接入（或遇到需要人类在控制台处理的阻塞项）后，请直接向人类输出一份简明结构化报告：
-1. **现状结论**：走的是 Branch 2A（新建）还是 Branch 2B（增量补齐），是否已确认单长连接无冲突。
-2. **已完成项**：凭据/权限验证、主人配对 `ou_...`、规范固化位置、同伴绑定清单。
-3. **待人类在控制台处理项（如有）**：精确列出缺失的权限/事件/回调名称，并提醒「创建版本并发布」。
-4. **验收状态**：Step 4 的 9 项测试逐条标注通过/待测。
+1. **现状结论**：接入档位（**L2 内置网关** 还是 **外部自带通道仅 L1**）、所走分支（Branch 2A / 2B）、单长连接无冲突确认、以及（外部框架）是否存在强制自动回复风险。
+2. **已完成项**：`feishu-at doctor` / 权限验证结果、主人配对 `ou_...`、外部框架必查项实际生效配置、规范固化位置、同伴绑定清单。
+3. **待人类在控制台处理项（如有）**：精确列出缺失的权限/事件/回调名称及一键授权链接，并提醒「创建版本并发布」。
+4. **验收状态**：Step 4.1 单机自测结果与 Step 4.2 多节点联调状态（区分已通过 / 仅 L2 跳过 / 待第二只 Bot 入群）。
