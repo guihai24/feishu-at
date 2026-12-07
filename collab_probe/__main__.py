@@ -96,12 +96,14 @@ def main():
     parser.add_argument("--service", choices=["auto", "launchd", "systemd", "none"], default="auto", help="daemon service template for init")
     parser.add_argument("--force", action="store_true", help="allow init to overwrite an existing runtime.toml")
     parser.add_argument("--probe-send", action="store_true", help="opt-in live send + OK reaction + quote-reply probe (auto-recalled) for doctor")
+    parser.add_argument("--wait-scopes", action="store_true", help="poll doctor with fresh tokens until 99991672 missing scopes take effect")
+    parser.add_argument("--wait-timeout", type=int, default=180, help="max seconds to wait under --wait-scopes (default 180)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="output machine-readable JSON for doctor/status")
     parser.add_argument("--dry-run", action="store_true", help="preview daemon installation without modifying or starting system services")
     args = parser.parse_args()
     if args.command == "doctor":
-        from .doctor import format_doctor_report, run_doctor
-        report = run_doctor(
+        from .doctor import format_doctor_report, run_doctor, run_doctor_wait_scopes
+        doc_kwargs = dict(
             config_path=args.config,
             agent=args.agent,
             env_file=args.env_file,
@@ -109,10 +111,17 @@ def main():
             chat_id=args.chat_id,
             probe_send=args.probe_send,
         )
+        report = (
+            run_doctor_wait_scopes(wait_timeout=args.wait_timeout, **doc_kwargs)
+            if args.wait_scopes
+            else run_doctor(**doc_kwargs)
+        )
         if args.as_json:
             print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
         else:
             print(format_doctor_report(report), flush=True)
+        if (report.get("wait_scopes") or {}).get("timed_out"):
+            return 2
         return 0 if report["ok"] else 1
     if args.command == "status":
         if not args.config or not args.agent:

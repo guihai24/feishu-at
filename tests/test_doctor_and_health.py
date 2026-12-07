@@ -9,9 +9,12 @@ import time
 
 from collab_probe.doctor import (
     build_permission_auth_url,
+    describe_feishu_error,
     extract_missing_scopes,
     format_doctor_report,
     run_doctor,
+    run_doctor_wait_scopes,
+    scan_local_receivers,
 )
 from collab_probe.health import (
     format_status_text,
@@ -75,7 +78,13 @@ def test_doctor_standalone_env_and_probe_send_auto_recalls(tmp_path):
             return {"code": 0}
         raise AssertionError(f"unexpected call: {method} {url}")
 
-    report = run_doctor(env_file=env_file, chat_id="oc_group1", probe_send=True, http_request=fake_http)
+    report = run_doctor(
+        env_file=env_file,
+        chat_id="oc_group1",
+        probe_send=True,
+        http_request=fake_http,
+        process_lister=lambda: [],
+    )
     assert report["ok"] is True
     assert report["bot_open_id"] == "ou_bot_self"
     assert ("DELETE", "https://open.feishu.cn/open-apis/im/v1/messages/om_probe_reply") in calls
@@ -121,7 +130,13 @@ def test_doctor_reports_99991672_scopes_and_auth_url_and_recalls_partial_probe(t
             return {"code": 0}
         raise AssertionError(f"unexpected call: {method} {url}")
 
-    report = run_doctor(env_file=env_file, chat_id="oc_group1", probe_send=True, http_request=fake_http)
+    report = run_doctor(
+        env_file=env_file,
+        chat_id="oc_group1",
+        probe_send=True,
+        http_request=fake_http,
+        process_lister=lambda: [],
+    )
     assert report["ok"] is False
     assert report["warnings"]  # 0644 permission warning
     assert deleted == ["om_reply_2", "om_root_only"]
@@ -258,3 +273,123 @@ def test_up_installs_launchd_and_systemd_services(tmp_path):
     assert mac_res["started"] is True
     assert Path(mac_res["service_path"]).is_file()
     assert [c[1] for c in mac_cmds] == ["bootout", "bootstrap", "kickstart"]
+
+
+def test_230001_error_hint_is_context_aware():
+    chat_err = describe_feishu_error("cli_test", {"code": 230001, "msg": "invalid param"}, context="chat_history")
+    assert "chat_id" in chat_err["hint"]
+    assert "open_id" not in chat_err["hint"]
+
+    user_err = describe_feishu_error("cli_test", {"code": 230001, "msg": "invalid param"}, context="user_dm")
+    assert "open_id" in user_err["hint"]
+
+
+def test_scan_local_receivers_handles_multi_bot_duplicate_and_bare_foreground(tmp_path):
+    cfg = tmp_path / "runtime.toml"
+    cfg.write_text("", encoding="utf-8")
+
+    # 1. Healthy multi-bot host (3 distinct agents, target codex supervised by PID 1): PASS
+    healthy_procs = [
+        (101, 1, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex --receiver-owner"),
+        (102, 1, "/venv/bin/python -m collab_probe serve --config /other/agy.toml --agent agy --receiver-owner"),
+        (103, 1, "/venv/bin/python -m collab_probe serve --config /other/claude.toml --agent claude --receiver-owner"),
+    ]
+    res_ok = scan_local_receivers(config_path=cfg, agent="codex", process_lister=lambda: healthy_procs, home_dir=tmp_path)
+    assert res_ok[0]["status"] == "pass"
+
+    # 2. Duplicate processes for same agent: hard FAIL with copy-pasteable kill snippet
+    dup_procs = [
+        (201, 1, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex"),
+        (202, 99, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex"),
+    ]
+    res_dup = scan_local_receivers(config_path=cfg, agent="codex", process_lister=lambda: dup_procs, home_dir=tmp_path)
+    assert res_dup[0]["status"] == "fail"
+    assert res_dup[0]["required"] is True
+    assert "kill 202" in res_dup[0]["details"]["fix_snippet"]
+
+    # 3. Standalone external Hermes bare foreground (ppid != 1, no systemd unit): WARN
+    bare_hermes = [(301, 555, "python3 /usr/local/bin/hermes gateway run")]
+    res_bare = scan_local_receivers(process_lister=lambda: bare_hermes, home_dir=tmp_path, platform="linux")
+    assert res_bare[0]["status"] == "warn"
+    assert "前台裸跑" in res_bare[0]["summary"]
+
+    # 4. Standalone external Hermes supervised by systemd user unit: PASS
+    unit_dir = tmp_path / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True)
+    (unit_dir / "hermes-gateway.service").write_text("[Unit]\n", encoding="utf-8")
+    res_sup = scan_local_receivers(process_lister=lambda: bare_hermes, home_dir=tmp_path, platform="linux")
+    assert res_sup[0]["status"] == "pass"
+
+
+def test_doctor_wait_scopes_succeeds_after_refresh_and_warns_event_subscription(tmp_path):
+    env_file = _write_env(tmp_path / "ext.env", mode=0o600)
+    token_calls = 0
+    clock = [0.0]
+
+    def fake_http(method, url, *, headers=None, json_body=None, params=None, timeout=10):
+        nonlocal token_calls
+        if url.endswith("/tenant_access_token/internal"):
+            token_calls += 1
+            return {"code": 0, "tenant_access_token": f"t-fresh-{token_calls}"}
+        if url.endswith("/bot/v3/info"):
+            return {"code": 0, "bot": {"app_name": "Hermes", "open_id": "ou_hermes"}}
+        if url.endswith("/im/v1/chats"):
+            return {"code": 0, "data": {"items": [{"chat_id": "oc_group1", "name": "Team"}]}}
+        if url.endswith("/im/v1/chats/oc_group1/members"):
+            return {"code": 0, "data": {"items": []}}
+        if url.endswith("/im/v1/messages") and method == "GET":
+            if token_calls == 1:
+                return {"code": 99991672, "msg": "Access denied: [im:message.group_msg]"}
+            return {"code": 0, "data": {"items": []}}
+        raise AssertionError(f"unexpected: {method} {url}")
+
+    def fake_sleep(sec):
+        clock[0] += sec
+
+    report = run_doctor_wait_scopes(
+        wait_timeout=30,
+        wait_interval=5,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+        env_file=env_file,
+        chat_id="oc_group1",
+        http_request=fake_http,
+        process_lister=lambda: [],
+    )
+    assert report["ok"] is True
+    assert token_calls == 2
+    assert report["wait_scopes"] == {"attempts": 2, "timed_out": False}
+    notice = next(c for c in report["checks"] if c["name"] == "event_subscription_notice")
+    assert "im.message.receive_v1" in notice["summary"]
+
+
+def test_doctor_wait_scopes_times_out_cleanly(tmp_path):
+    env_file = _write_env(tmp_path / "ext.env", mode=0o600)
+    clock = [0.0]
+
+    def fake_http(method, url, *, headers=None, json_body=None, params=None, timeout=10):
+        if url.endswith("/tenant_access_token/internal"):
+            return {"code": 0, "tenant_access_token": "t-stale"}
+        if url.endswith("/bot/v3/info"):
+            return {"code": 0, "bot": {"app_name": "Hermes", "open_id": "ou_hermes"}}
+        if url.endswith("/im/v1/chats"):
+            return {"code": 0, "data": {"items": [{"chat_id": "oc_group1", "name": "Team"}]}}
+        if url.endswith("/im/v1/chats/oc_group1/members"):
+            return {"code": 0, "data": {"items": []}}
+        if url.endswith("/im/v1/messages") and method == "GET":
+            return {"code": 99991672, "msg": "Access denied: [im:message.group_msg]"}
+        raise AssertionError(f"unexpected: {method} {url}")
+
+    report = run_doctor_wait_scopes(
+        wait_timeout=10,
+        wait_interval=5,
+        sleep_fn=lambda s: clock.__setitem__(0, clock[0] + s),
+        monotonic_fn=lambda: clock[0],
+        env_file=env_file,
+        chat_id="oc_group1",
+        http_request=fake_http,
+        process_lister=lambda: [],
+    )
+    assert report["ok"] is False
+    assert report["wait_scopes"]["timed_out"] is True
+    assert "im:message.group_msg" in report["wait_scopes"]["missing_scopes"]

@@ -95,6 +95,10 @@
      - 引用回复的 `parent_id` 精确匹配本 Bot 发出的该子任务派发 `message_id`；或
      - 消息中携带的短任务号精确匹配唯一一个来自该发送者的未完成子任务。
    - 若无法唯一确定归属（例如同时存在多个未完成子任务且回报既无引用也无任务号），**严禁猜测“绑定到最近一条任务”**，应拒绝误绑定并提示人工或要求补全引用。
+4. **协议级双端幂等与可选重启中断回报（零正文噪音）**
+   - **发送侧幂等（防重试双发）**：调用飞书 `POST /open-apis/im/v1/messages` 或 `/reply` 发送派发/回报时，**必须携带确定性 `uuid` 字段**（≤50 字符，飞书服务端在 1 小时窗口内对同一 `uuid` 自动去重，仅落盘一条消息），避免网络重试发出两条不同 `message_id` 的重复任务。
+   - **接收侧幂等（防重复事件）**：接收端以飞书原生 `event.message.message_id`（`om_...`）作为协议级幂等去重键，同一 `message_id` 永不重复执行；不在群正文硬塞额外机器码，保持 `clean` 零噪音体验。
+   - **重启中断提示（L1 推荐 / 可选）**：无状态轻节点可不维护持久化账本；若节点维护本地待回报任务并在等待期间发生进程重启，建议重启后扫描未结单派发，**仅向原发起方（私聊或引用原触发消息）发送一次简短中断提示**并由人类决定是否重派（严禁向无关群聊广播刷屏）。完整的跨重启自动续接由 L2 SQLite 账本承担。
 
 ---
 
@@ -146,9 +150,9 @@
        }
      }
      ```
-2. **引用回复原消息**
+2. **引用回复原消息（带发送侧 `uuid` 幂等键）**
    - `POST /open-apis/im/v1/messages/{parent_message_id}/reply`
-   - Body：`{"msg_type": "text", "content": "<上述JSON字符串>"}`（或 `msg_type = "post"`）。
+   - Body：`{"msg_type": "text", "content": "<上述JSON字符串>", "uuid": "<确定性任务幂等ID，≤50字符>"}`（或 `msg_type = "post"`；同一 `uuid` 重试时飞书服务端仅落盘一条消息）。
 3. **贴 `OK` 表情回执**
    - `POST /open-apis/im/v1/messages/{message_id}/reactions`
    - Body：`{"reaction_type": {"emoji_type": "OK"}}`（状态轨迹依次可用 `OK`、`Typing`、`OneSecond`、`DONE`；`feishu-at` 网关同时将外部 Bot 贴出的 `OK`、`Typing` 与 `OnIt` 表情识别为有效受理 ACK，兼容 Hermes 与 OpenClaw；`CrossMark` 等失败标记不作为 ACK）。

@@ -157,7 +157,12 @@
   4. **出站原生 `@` 与防双发**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时需走飞书 REST API 或专用协作 Skill，且若无法拦截默认回复，不要对同一条消息再双发一条重复答案；
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
   6. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
-- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 6 项兼容契约。
+- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 7 项兼容契约。
+- **改完配置如何生效 & 防旧连接残留（所有外部框架必做）**：
+  - 修改 `.env` / `config.yaml` / `openclaw.json` 或开放平台新权限发布后，**必须重启外部框架的飞书接收进程**（不要仅靠热重载插件，避免旧 WebSocket 句柄残留）：
+    - Hermes：若已安装用户守护，执行 `systemctl --user restart <hermes-service>` 或框架自带重启命令；前台运行则先 `Ctrl+C` / `kill` 停掉旧进程再重拉。
+    - OpenClaw：执行 `openclaw gateway restart`。
+  - 重启后跑一次 `feishu-at doctor --env-file <凭据> --chat-id <oc_...>`，核对 `local_receivers` 项确认**同一 App ID 仅存在 1 个运行中进程**且已由系统守护托管（无前台裸跑警告）。
 
 ### Step 2.4 飞书权限与常见错误码一页速查表
 
@@ -168,10 +173,10 @@
 | 读群历史 / 引用原消息 / 图片 | `im:message:readonly` + `im:message.group_msg` | `99991672` | 开放平台 → 权限管理 | **是** |
 | 读群列表 / 人类成员列表 | `im:chat:readonly` + `im:chat.members:read` | `99991672` | 开放平台 → 权限管理 | **是** |
 | 机器人未进群或不可见 | 机器人已入群 + 应用可用范围覆盖 | `230027` | 飞书客户端拉入群 / 开放平台可用范围 | 改可用范围时**是** |
-| 发送对象 `open_id` 无效或串应用 | 使用**本 App ID** 下查得的 `ou_...` | `230001` | 重新用本应用事件/API 采集 `ou_...` | 否 |
+| 目标群 `chat_id` 或用户 `open_id` 无效 | 群接口核对 `oc_...` 且已入群；用户接口核对本 App ID 的 `ou_...` | `230001` | 群接口查 `/im/v1/chats`；用户接口重新采集本应用 `ou_...` | 否 |
 | 互动审批/圆桌/团队卡片回调 | `card.action.trigger`（仅 L2） | 点击无响应 | 开放平台 → 事件与回调 → 回调配置（长连接） | **是** |
 
-> 遇到 `99991672` 时，`feishu-at doctor` 会自动解析返回体中的缺失 scope 并打印飞书开放平台 `auth?q=...` 一键开通链接；开通后务必**创建新版本并点击「发布」**，再重启接收进程。
+> 遇到 `99991672` 时，`feishu-at doctor` 会自动解析缺失 scope 并打印 `auth?q=...` 一键开通链接；开通并点击「发布」后，可运行 `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --wait-scopes` 自动轮询等待新权限生效（带超时退出，且会提醒 `im.message.receive_v1` 等事件订阅仍需人工确认）。
 
 ---
 

@@ -5,9 +5,11 @@ Works for BOTH:
 - External frameworks with their own Feishu channel (`--env-file ~/.hermes/.env --chat-id oc_...`
   or `FEISHU_APP_ID` / `FEISHU_APP_SECRET` in environment variables).
 
-Runs live Feishu REST probes without needing a second bot, extracts missing scopes and
-Open Platform authorization deep-links on error 99991672, and auto-recalls any probe
-messages sent under `--probe-send`.
+Features:
+- Live Feishu REST probes without needing a second bot (`--probe-send` auto-recalls)
+- Context-aware error diagnostics (99991672 scope + auth?q=... deep-link, 230027, 230001)
+- `--wait-scopes`: polls with fresh tenant_access_token until newly published scopes take effect
+- Local process & daemon supervision scan (duplicate WebSocket risk + bare-foreground warning)
 """
 from __future__ import annotations
 
@@ -16,8 +18,12 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
+import sys
+import time
 from typing import Any, Callable
 from urllib.parse import quote
+from uuid import uuid4
 
 from .config import load_config
 from .feishu_probe import read_env
@@ -28,11 +34,13 @@ _SCOPE_TOKEN_RE = re.compile(r"\b[a-z][a-z0-9_]*:[a-z0-9_.:-]+\b")
 ERROR_HINTS: dict[int, str] = {
     99991672: "权限不足：请在飞书开放平台开通缺失权限后，务必「创建版本并点击发布」，随后重启接收进程。",
     230027: "机器人未在目标群中或超出可用范围：请先在飞书客户端将机器人拉入目标协作群，并检查应用可见范围。",
-    230001: "消息参数或 receive_id 无效：请确认使用的 open_id（ou_...）来自本 App ID 视角，严禁复制其他 Bot 的 open_id。",
+    230001: "消息参数或 receive_id 无效：若给用户/同伴发送，请确认 open_id（ou_...）来自本 App ID 视角（严禁复制其他 Bot 的 open_id）；若对群操作请核对 chat_id（oc_...）。",
     99991663: "tenant_access_token 无效或过期：请检查 APP_ID / APP_SECRET 是否匹配且未被重置。",
     99991664: "app_access_token 校验失败：请检查 APP_ID / APP_SECRET 配置。",
     10003: "无效应用凭据（app_id / app_secret 不匹配）。",
 }
+
+_CHAT_CONTEXTS = {"chat", "chat_history", "chat_members", "probe_send"}
 
 
 def _default_http_request(
@@ -66,6 +74,37 @@ def _default_http_request(
     return data
 
 
+def _default_process_lister() -> list[tuple[int, int, str]]:
+    """Return [(pid, ppid, command), ...] for local processes via `ps`."""
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0:
+        return []
+    rows: list[tuple[int, int, str]] = []
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        rows.append((pid, ppid, parts[2]))
+    return rows
+
+
 def extract_missing_scopes(payload: dict[str, Any]) -> list[str]:
     """Extract missing Feishu permission scope names from a 99991672 error payload."""
     scopes: list[str] = []
@@ -85,7 +124,6 @@ def extract_missing_scopes(payload: dict[str, Any]) -> list[str]:
                 if isinstance(item, dict) and isinstance(item.get("subject"), str):
                     _add(item["subject"])
     msg = str(payload.get("msg") or "")
-    # Feishu often embeds "[im:chat:readonly, im:chat.members:read]" inside msg.
     bracket_blocks = re.findall(r"\[([^\]]+)\]", msg)
     for block in bracket_blocks:
         for tok in _SCOPE_TOKEN_RE.findall(block):
@@ -104,11 +142,21 @@ def build_permission_auth_url(app_id: str, scopes: list[str]) -> str | None:
     return f"https://open.feishu.cn/app/{quote(app_id, safe='')}/auth?q={quote(query, safe=',:.')}&op_from=feishu-at&token_type=tenant"
 
 
-def describe_feishu_error(app_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+def describe_feishu_error(
+    app_id: str,
+    payload: dict[str, Any],
+    *,
+    context: str | None = None,
+) -> dict[str, Any]:
     code = payload.get("code")
     msg = str(payload.get("msg") or "unknown error")
     info: dict[str, Any] = {"code": code, "msg": msg}
-    if isinstance(code, int) and code in ERROR_HINTS:
+    if code == 230001 and context in _CHAT_CONTEXTS:
+        info["hint"] = (
+            "群参数无效（chat_id 不存在、格式有误或机器人不在该群中）："
+            "请核对 --chat-id（oc_...）并确认机器人已加入目标协作群。"
+        )
+    elif isinstance(code, int) and code in ERROR_HINTS:
         info["hint"] = ERROR_HINTS[code]
     if code == 99991672:
         missing = extract_missing_scopes(payload)
@@ -119,6 +167,166 @@ def describe_feishu_error(app_id: str, payload: dict[str, Any]) -> dict[str, Any
     return info
 
 
+def _has_user_daemon_file(home: Path, plat: str, keywords: tuple[str, ...]) -> list[str]:
+    dirs = [home / "Library" / "LaunchAgents"] if plat == "darwin" else [home / ".config" / "systemd" / "user"]
+    found: list[str] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for child in sorted(d.iterdir()):
+                low = child.name.lower()
+                if any(kw in low for kw in keywords):
+                    found.append(str(child))
+        except OSError:
+            continue
+    return found
+
+
+def scan_local_receivers(
+    *,
+    config_path: str | Path | None = None,
+    agent: str | None = None,
+    process_lister: Callable[[], list[tuple[int, int, str]]] | None = None,
+    home_dir: Path | None = None,
+    platform: str | None = None,
+    current_pid: int | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect local Feishu receiver processes for duplicate-WS risk and daemon supervision."""
+    lister = process_lister or _default_process_lister
+    home = (home_dir or Path.home()).expanduser().resolve()
+    plat = platform or sys.platform
+    my_pid = os.getpid() if current_pid is None else current_pid
+
+    procs = lister()
+    feishu_at_procs: list[tuple[int, int, str]] = []
+    external_procs: dict[str, list[tuple[int, int, str]]] = {}
+
+    for pid, ppid, cmd in procs:
+        if pid == my_pid:
+            continue
+        low = cmd.lower()
+        if any(skip in low for skip in (" doctor", " status", " check", " pytest", "grep ", "rg ")):
+            continue
+        if ("collab_probe" in low or "feishu-at" in low) and " serve" in low:
+            feishu_at_procs.append((pid, ppid, cmd))
+        elif "hermes" in low and ("gateway" in low or "feishu" in low):
+            external_procs.setdefault("hermes", []).append((pid, ppid, cmd))
+        elif "openclaw" in low and "gateway" in low:
+            external_procs.setdefault("openclaw", []).append((pid, ppid, cmd))
+
+    results: list[dict[str, Any]] = []
+
+    if config_path and agent:
+        cfg_str = str(Path(config_path).expanduser().resolve())
+        matched: list[tuple[int, int, str]] = []
+        for pid, ppid, cmd in feishu_at_procs:
+            same_agent = bool(re.search(rf"--agent(?:\s+|=){re.escape(agent)}(?:\s|$)", cmd))
+            same_cfg = cfg_str in cmd or str(config_path) in cmd
+            if same_agent and same_cfg:
+                matched.append((pid, ppid, cmd))
+            elif same_agent and not any(tok in cmd for tok in ("--config ", "--config=")):
+                matched.append((pid, ppid, cmd))
+
+        daemon_files = _has_user_daemon_file(home, plat, (f"com.fac.{agent.lower()}", f"fac-{agent.lower()}.service"))
+        if len(matched) > 1:
+            pids = [p[0] for p in matched]
+            results.append({
+                "name": "local_receivers",
+                "status": "fail",
+                "required": True,
+                "summary": f"检测到同一节点 {agent} 存在 {len(matched)} 个运行中的网关进程（PID={pids}），同一 App ID 双 WebSocket 会互相抢事件！",
+                "details": {
+                    "pids": pids,
+                    "fix_snippet": f"kill {' '.join(str(p) for p in pids[1:])}",
+                },
+            })
+        elif len(matched) == 1:
+            pid, ppid, _ = matched[0]
+            supervised = ppid == 1 or bool(daemon_files)
+            if supervised:
+                results.append({
+                    "name": "local_receivers",
+                    "status": "pass",
+                    "required": False,
+                    "summary": f"本机网关单实例运行正常（PID={pid}，已配置常驻守护）",
+                    "details": {"pid": pid, "ppid": ppid, "daemon_files": daemon_files},
+                })
+            else:
+                results.append({
+                    "name": "local_receivers",
+                    "status": "warn",
+                    "required": False,
+                    "summary": f"检测到网关正在前台裸跑（PID={pid}，PPID={ppid}），机器重启后会失联",
+                    "details": {
+                        "pid": pid,
+                        "ppid": ppid,
+                        "fix_snippet": f".venv/bin/feishu-at up --config {cfg_str} --agent {agent}",
+                    },
+                })
+        else:
+            results.append({
+                "name": "local_receivers",
+                "status": "warn",
+                "required": False,
+                "summary": f"本机未检测到运行中的 {agent} 网关进程" + (f"（检测到其他节点 {len(feishu_at_procs)} 个，多 App ID 共存属正常）" if feishu_at_procs else ""),
+                "details": {
+                    "daemon_files": daemon_files,
+                    "fix_snippet": f".venv/bin/feishu-at up --config {cfg_str} --agent {agent}",
+                },
+            })
+        return results
+
+    # Standalone / external framework mode
+    total_ext = sum(len(v) for v in external_procs.values())
+    if total_ext == 0 and not feishu_at_procs:
+        results.append({
+            "name": "local_receivers",
+            "status": "warn",
+            "required": False,
+            "summary": "本机未检测到正在运行的飞书长连接进程（若运行在另一台主机或容器内可忽略）",
+        })
+        return results
+
+    dup_warnings: list[str] = []
+    unsup_warnings: list[str] = []
+    detected_summary: dict[str, list[int]] = {}
+    for fw, items in sorted(external_procs.items()):
+        pids = [p[0] for p in items]
+        detected_summary[fw] = pids
+        if len(items) > 1:
+            dup_warnings.append(f"{fw} 检测到 {len(items)} 个进程（PID={pids}），请核实它们未使用同一个 App ID")
+        daemon_files = _has_user_daemon_file(home, plat, (fw,))
+        bare_pids = [pid for pid, ppid, _ in items if ppid != 1 and not daemon_files]
+        if bare_pids:
+            unsup_warnings.append(f"{fw} 疑似前台裸跑（PID={bare_pids}，未发现用户级 systemd/launchd 守护文件），重启后会静默失联")
+    if feishu_at_procs:
+        detected_summary["feishu-at"] = [p[0] for p in feishu_at_procs]
+
+    if dup_warnings or unsup_warnings:
+        notes = dup_warnings + unsup_warnings
+        snippet = (
+            "# 核查本机飞书长连接进程（确保同 App ID 仅 1 条连接）\n"
+            "ps -eo pid,ppid,command | grep -Ei 'hermes|openclaw|collab_probe|feishu-at'"
+        )
+        results.append({
+            "name": "local_receivers",
+            "status": "warn",
+            "required": False,
+            "summary": "；".join(notes),
+            "details": {"detected": detected_summary, "fix_snippet": snippet},
+        })
+    else:
+        results.append({
+            "name": "local_receivers",
+            "status": "pass",
+            "required": False,
+            "summary": f"本机检测到飞书接收进程 {detected_summary}，未发现同类重复实例且已由守护托管",
+            "details": {"detected": detected_summary},
+        })
+    return results
+
+
 def _resolve_credentials(
     *,
     config_path: str | Path | None = None,
@@ -127,16 +335,17 @@ def _resolve_credentials(
     env_prefix: str = "FEISHU_",
     chat_id: str | None = None,
     environ: dict[str, str] | None = None,
-) -> tuple[str, str, str | None, str, list[str]]:
-    """Return (app_id, app_secret, resolved_chat_id, source_label, warnings)."""
+) -> tuple[str, str, str | None, str, list[str], str | None]:
+    """Return (app_id, app_secret, resolved_chat_id, source_label, warnings, fix_snippet)."""
     warnings: list[str] = []
+    fix_snippet: str | None = None
     if config_path:
         if not agent:
             raise ValueError("--agent is required when --config is provided")
         cfg = load_config(config_path, agent)
         app_id, app_secret = cfg.credentials()
         resolved_chat = chat_id or cfg.endpoint.chat_id
-        return app_id, app_secret, resolved_chat, f"config:{cfg.credential_file}", warnings
+        return app_id, app_secret, resolved_chat, f"config:{cfg.credential_file}", warnings, None
 
     if env_file:
         path = Path(env_file).expanduser().resolve()
@@ -144,13 +353,14 @@ def _resolve_credentials(
             raise FileNotFoundError(f"credential env file not found: {path}")
         mode = stat.S_IMODE(path.stat().st_mode)
         if mode & 0o077:
-            warnings.append(f"凭据文件权限过宽（当前 {oct(mode)}），建议收紧为 0600：chmod 600 {path}")
+            warnings.append(f"凭据文件权限过宽（当前 {oct(mode)}），建议收紧为 0600")
+            fix_snippet = f"chmod 600 {path}"
         values = read_env(path)
         app_id = (values.get(env_prefix + "APP_ID") or "").strip()
         app_secret = (values.get(env_prefix + "APP_SECRET") or "").strip()
         if not app_id or not app_secret:
             raise ValueError(f"missing {env_prefix}APP_ID or {env_prefix}APP_SECRET in {path}")
-        return app_id, app_secret, chat_id, f"env_file:{path}", warnings
+        return app_id, app_secret, chat_id, f"env_file:{path}", warnings, fix_snippet
 
     env_map = environ if environ is not None else os.environ
     app_id = (env_map.get(env_prefix + "APP_ID") or "").strip()
@@ -159,7 +369,7 @@ def _resolve_credentials(
         raise ValueError(
             f"provide --config/--agent, --env-file, or set {env_prefix}APP_ID & {env_prefix}APP_SECRET"
         )
-    return app_id, app_secret, chat_id, f"env:{env_prefix}*", warnings
+    return app_id, app_secret, chat_id, f"env:{env_prefix}*", warnings, None
 
 
 def run_doctor(
@@ -173,6 +383,9 @@ def run_doctor(
     domain: str = FEISHU_OPEN_DOMAIN,
     http_request: Callable[..., dict[str, Any]] | None = None,
     environ: dict[str, str] | None = None,
+    process_lister: Callable[[], list[tuple[int, int, str]]] | None = None,
+    home_dir: Path | None = None,
+    platform: str | None = None,
 ) -> dict[str, Any]:
     """Run live Feishu diagnostics and return a structured report (no secrets)."""
     req = http_request or _default_http_request
@@ -198,7 +411,7 @@ def run_doctor(
         checks.append(item)
 
     try:
-        app_id, app_secret, resolved_chat_id, source_label, cred_warnings = _resolve_credentials(
+        app_id, app_secret, resolved_chat_id, source_label, cred_warnings, cred_fix = _resolve_credentials(
             config_path=config_path,
             agent=agent,
             env_file=env_file,
@@ -207,11 +420,16 @@ def run_doctor(
             environ=environ,
         )
         warnings.extend(cred_warnings)
+        cred_details: dict[str, Any] = {"app_id": app_id, "source": source_label}
+        if cred_warnings:
+            cred_details["warnings"] = cred_warnings
+        if cred_fix:
+            cred_details["fix_snippet"] = cred_fix
         _add_check(
             "credentials",
             "warn" if cred_warnings else "pass",
             f"已加载凭据（app_id={app_id}，来源={source_label}）",
-            details={"app_id": app_id, "source": source_label, "warnings": cred_warnings} if cred_warnings else {"app_id": app_id, "source": source_label},
+            details=cred_details,
         )
     except Exception as exc:
         _add_check("credentials", "fail", f"凭据加载失败：{exc}")
@@ -231,7 +449,7 @@ def run_doctor(
 
     token = tok_res.get("tenant_access_token") if tok_res.get("code") == 0 else None
     if not token:
-        err = describe_feishu_error(app_id, tok_res)
+        err = describe_feishu_error(app_id, tok_res, context="token")
         _add_check("tenant_token", "fail", f"换取 tenant_access_token 失败（code={err.get('code')}）", details=err)
         return _finalize_report(app_id, None, None, resolved_chat_id, checks, warnings)
     _add_check("tenant_token", "pass", "成功换取 tenant_access_token")
@@ -254,7 +472,7 @@ def run_doctor(
                 details={"bot_name": bot_name, "bot_open_id": bot_open_id},
             )
         else:
-            err = describe_feishu_error(app_id, bot_res)
+            err = describe_feishu_error(app_id, bot_res, context="bot_info")
             _add_check("bot_info", "fail", f"查询 /bot/v3/info 失败（code={err.get('code')}）", details=err)
     except Exception as exc:
         _add_check("bot_info", "fail", f"查询 /bot/v3/info 网络异常：{exc}")
@@ -295,7 +513,7 @@ def run_doctor(
                     details={"joined_chats": chats},
                 )
         else:
-            err = describe_feishu_error(app_id, chats_res)
+            err = describe_feishu_error(app_id, chats_res, context="chat")
             _add_check("chat_list", "fail", f"读取群列表失败（code={err.get('code')}）", details=err)
     except Exception as exc:
         _add_check("chat_list", "fail", f"读取群列表网络异常：{exc}")
@@ -332,7 +550,7 @@ def run_doctor(
                     required=False,
                 )
             else:
-                err = describe_feishu_error(app_id, mem_res)
+                err = describe_feishu_error(app_id, mem_res, context="chat_members")
                 _add_check(
                     "chat_members",
                     "warn",
@@ -359,7 +577,7 @@ def run_doctor(
             if hist_res.get("code") == 0:
                 _add_check("chat_history", "pass", "群历史消息读取正常（im:message:readonly / im:message.group_msg 已就绪）")
             else:
-                err = describe_feishu_error(app_id, hist_res)
+                err = describe_feishu_error(app_id, hist_res, context="chat_history")
                 _add_check("chat_history", "fail", f"群历史消息读取失败（code={err.get('code')}）", details=err)
         except Exception as exc:
             _add_check("chat_history", "fail", f"群历史消息读取异常：{exc}")
@@ -378,7 +596,76 @@ def run_doctor(
             required=False,
         )
 
+    # 6. Local Feishu receiver process & daemon supervision scan
+    for proc_check in scan_local_receivers(
+        config_path=config_path,
+        agent=agent,
+        process_lister=process_lister,
+        home_dir=home_dir,
+        platform=platform,
+    ):
+        checks.append(proc_check)
+
     return _finalize_report(app_id, bot_name, bot_open_id, resolved_chat_id, checks, warnings)
+
+
+def _has_missing_scope_error(report: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    seen: set[str] = set()
+    for c in report.get("checks") or []:
+        if c.get("status") not in {"fail", "warn"}:
+            continue
+        details = c.get("details") or {}
+        if details.get("code") == 99991672:
+            for s in details.get("missing_scopes") or [c.get("name", "unknown")]:
+                if s not in seen:
+                    seen.add(s)
+                    missing.append(s)
+    return missing
+
+
+def run_doctor_wait_scopes(
+    *,
+    wait_timeout: int = 180,
+    wait_interval: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    **doctor_kwargs: Any,
+) -> dict[str, Any]:
+    """Poll `run_doctor` (refreshing tenant_access_token each round) until 99991672 clears or timeout."""
+    deadline = monotonic_fn() + max(0, int(wait_timeout))
+    attempts = 0
+    while True:
+        attempts += 1
+        report = run_doctor(**doctor_kwargs)
+        missing = _has_missing_scope_error(report)
+        if not missing:
+            report["wait_scopes"] = {"attempts": attempts, "timed_out": False}
+            report["checks"].append({
+                "name": "event_subscription_notice",
+                "status": "warn",
+                "required": False,
+                "summary": (
+                    f"权限 Scope 已生效（共轮询 {attempts} 次）；注意飞书不提供事件订阅只读查询接口，"
+                    "im.message.receive_v1（及 L2 所需 card.action.trigger）仍需在开放平台人工确认已开启并发布。"
+                ),
+            })
+            return report
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            report["ok"] = False
+            report["wait_scopes"] = {"attempts": attempts, "timed_out": True, "missing_scopes": missing}
+            report["checks"].append({
+                "name": "wait_scopes",
+                "status": "fail",
+                "required": True,
+                "summary": (
+                    f"等待权限生效超时（已等 {wait_timeout}s / {attempts} 次，仍缺 {', '.join(missing)}）；"
+                    "请确认已在开放平台「创建版本并点击发布」（企业版应用可能需管理员审批）。"
+                ),
+            })
+            return report
+        sleep_fn(min(float(wait_interval), remaining))
 
 
 def _run_live_probe(
@@ -400,11 +687,12 @@ def _run_live_probe(
                 "receive_id": chat_id,
                 "msg_type": "text",
                 "content": json.dumps({"text": "[feishu-at doctor] 探针测试消息（将自动撤回）"}, ensure_ascii=False),
+                "uuid": f"fac-doc-{uuid4().hex[:24]}",
             },
             timeout=10,
         )
         if send_res.get("code") != 0:
-            err = describe_feishu_error(app_id, send_res)
+            err = describe_feishu_error(app_id, send_res, context="probe_send")
             add_check("probe_send", "fail", f"探针发送消息失败（code={err.get('code')}）", details=err)
             return
         root_mid = (send_res.get("data") or {}).get("message_id")
@@ -414,7 +702,6 @@ def _run_live_probe(
         created_ids.append(root_mid)
         add_check("probe_send", "pass", f"群内发消息正常（message_id={root_mid}）")
 
-        # Probe OK reaction
         react_res = req(
             "POST",
             f"{domain}/open-apis/im/v1/messages/{root_mid}/reactions",
@@ -425,10 +712,9 @@ def _run_live_probe(
         if react_res.get("code") == 0:
             add_check("probe_reaction", "pass", "OK 表情回执正常（im:message.reactions:write_only 已就绪）")
         else:
-            err = describe_feishu_error(app_id, react_res)
+            err = describe_feishu_error(app_id, react_res, context="probe_reaction")
             add_check("probe_reaction", "fail", f"OK 表情回执失败（code={err.get('code')}）", details=err)
 
-        # Probe quote-reply
         reply_res = req(
             "POST",
             f"{domain}/open-apis/im/v1/messages/{root_mid}/reply",
@@ -436,6 +722,7 @@ def _run_live_probe(
             json_body={
                 "msg_type": "text",
                 "content": json.dumps({"text": "[feishu-at doctor] 引用回复探针（将自动撤回）"}, ensure_ascii=False),
+                "uuid": f"fac-doc-r-{uuid4().hex[:22]}",
             },
             timeout=10,
         )
@@ -445,7 +732,7 @@ def _run_live_probe(
                 created_ids.append(reply_mid)
             add_check("probe_reply", "pass", "引用回复链路正常")
         else:
-            err = describe_feishu_error(app_id, reply_res)
+            err = describe_feishu_error(app_id, reply_res, context="probe_reply")
             add_check("probe_reply", "fail", f"引用回复失败（code={err.get('code')}）", details=err)
     finally:
         recalled = 0
@@ -505,6 +792,10 @@ def format_doctor_report(report: dict[str, Any]) -> str:
             lines.append(f"       一键开通链接: {details['auth_url']}")
         if details.get("hint"):
             lines.append(f"       建议操作: {details['hint']}")
+        if details.get("fix_snippet"):
+            lines.append("       可直接复制命令:")
+            for snip_line in str(details["fix_snippet"]).splitlines():
+                lines.append(f"         {snip_line}")
     lines.append("-" * 60)
     lines.append("结论: 全部必检项通过 ✅" if report.get("ok") else "结论: 存在必检失败项，请按上方提示修复后重跑 `feishu-at doctor` ❌")
     return "\n".join(lines)
