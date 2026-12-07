@@ -198,16 +198,26 @@ def _default_cgroup_reader(pid: int) -> str | None:
         return None
 
 
-def _cgroup_has_service_unit(cgroup_text: str | None) -> bool:
-    if not cgroup_text:
-        return False
-    for raw_line in cgroup_text.splitlines():
+def _classify_cgroup(cgroup_text: str | None) -> str | None:
+    """Return 'supervised', 'container', 'unsupervised', or None if unreadable."""
+    if cgroup_text is None:
+        return None
+    stripped = cgroup_text.strip()
+    if not stripped:
+        return "container"
+    low = stripped.lower()
+    if any(tok in low for tok in ("docker", "kubepods", "containerd", "libpod", "podman", "/lxc/")):
+        return "container"
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    if lines and all(ln.split(":", 2)[-1] == "/" for ln in lines):
+        return "container"
+    for raw_line in lines:
         path_part = raw_line.split(":", 2)[-1]
         for seg in path_part.split("/"):
             seg = seg.strip()
             if seg.endswith(".service") and not re.fullmatch(r"user@\d+\.service", seg):
-                return True
-    return False
+                return "supervised"
+    return "unsupervised"
 
 
 def _parse_argv(cmd: str) -> list[str]:
@@ -217,7 +227,7 @@ def _parse_argv(cmd: str) -> list[str]:
         return cmd.split()
 
 
-def _classify_process(cmd: str) -> tuple[str | None, list[str]]:
+def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[str]]:
     """Classify a process command line using strict argv-position rules (never substring skip)."""
     tokens = _parse_argv(cmd)
     if not tokens:
@@ -237,6 +247,22 @@ def _classify_process(cmd: str) -> tuple[str | None, list[str]]:
     if exe in {"grep", "egrep", "fgrep", "rg", "pytest", "ps"}:
         return None, tokens
     if exe.startswith("python") and len(rest) >= 2 and rest[0] == "-m" and rest[1] == "pytest":
+        return None, tokens
+
+    # 0. Shell wrapper (`sh -c "hermes gateway run"`): inspect inner command one level deep.
+    if exe in {"sh", "bash", "zsh", "dash"} and _depth < 1:
+        for i, tok in enumerate(rest):
+            if tok == "-c" and i + 1 < len(rest):
+                inner_kind, _ = _classify_process(rest[i + 1], _depth=_depth + 1)
+                if inner_kind is not None:
+                    return inner_kind, tokens
+                break
+        # Also handle supervisor shell scripts like `sh /path/process_supervisor.sh ... hermes gateway run`
+        low_tokens = [t.lower() for t in rest]
+        if "gateway" in low_tokens and any("hermes" in t for t in low_tokens):
+            return "hermes", tokens
+        if "gateway" in low_tokens and any("openclaw" in t for t in low_tokens):
+            return "openclaw", tokens
         return None, tokens
 
     # 1. feishu-at / collab_probe: match ONLY when its subcommand token is `serve`.
@@ -261,12 +287,51 @@ def _classify_process(cmd: str) -> tuple[str | None, list[str]]:
             return ("feishu-at", tokens) if tok == "serve" else (None, tokens)
         return None, tokens
 
-    # 2. External frameworks (Hermes / OpenClaw): safe to inspect full command now that
-    #    doctor/check/status/grep/pytest have already been excluded strictly by argv.
-    low = cmd.lower()
-    if "hermes" in low and ("gateway" in low or "hermes_cli" in low or "hermes-agent" in low):
+    # 2. External frameworks (Hermes / OpenClaw): inspect argv tokens strictly, treating
+    #    `python -c <code>` inline blocks as opaque so interactive CLI/cron/kanban sessions
+    #    that merely embed `/root/.hermes/hermes-agent` paths are NEVER misclassified as gateways.
+    if exe.startswith("python"):
+        non_code_args: list[str] = []
+        module_name: str | None = None
+        inline_code: str = ""
+        k = 0
+        while k < len(rest):
+            tok = rest[k]
+            if tok == "-c" and k + 1 < len(rest):
+                inline_code = rest[k + 1]
+                k += 2
+                non_code_args.extend(rest[k:])
+                break
+            if tok == "-m" and k + 1 < len(rest):
+                module_name = rest[k + 1].lower()
+                k += 2
+                non_code_args.extend(rest[k:])
+                break
+            non_code_args.append(tok)
+            k += 1
+
+        if module_name:
+            if "hermes" in module_name and "gateway" in module_name:
+                return "hermes", tokens
+            if "openclaw" in module_name and "gateway" in module_name:
+                return "openclaw", tokens
+
+        low_args = [t.lower() for t in non_code_args]
+        has_gateway_cmd = "gateway" in low_args
+        if has_gateway_cmd:
+            mentions_hermes = any("hermes" in t for t in low_args) or ("hermes" in inline_code.lower())
+            if mentions_hermes:
+                return "hermes", tokens
+            mentions_openclaw = any("openclaw" in t for t in low_args) or ("openclaw" in inline_code.lower())
+            if mentions_openclaw:
+                return "openclaw", tokens
+        return None, tokens
+
+    # Direct binaries (`hermes gateway run`, `openclaw gateway ...`, `hermes-gateway`)
+    low_rest = [t.lower() for t in rest]
+    if exe == "hermes-gateway" or ("hermes" in exe and "gateway" in low_rest):
         return "hermes", tokens
-    if "openclaw" in low and "gateway" in low:
+    if exe == "openclaw-gateway" or ("openclaw" in exe and "gateway" in low_rest):
         return "openclaw", tokens
     return None, tokens
 
@@ -308,26 +373,31 @@ def _collapse_process_trees(
     return trees
 
 
-def _is_tree_supervised(
+def _tree_supervision_state(
     tree: dict[str, Any],
     *,
     plat: str,
     daemon_files: list[str],
     cgroup_reader: Callable[[int], str | None],
-) -> bool:
-    """Verify real daemon supervision (never treats bare `nohup` ppid==1 as supervised)."""
+) -> str:
+    """Return 'supervised', 'container', or 'unsupervised' (never treats bare nohup ppid==1 as supervised)."""
     if plat == "darwin":
-        return bool(daemon_files)
-    saw_cgroup = False
+        return "supervised" if daemon_files else "unsupervised"
+    saw_container = False
+    saw_unsupervised = False
     for pid in tree["pids"]:
-        cg = cgroup_reader(pid)
-        if cg is not None:
-            saw_cgroup = True
-            if _cgroup_has_service_unit(cg):
-                return True
-    if saw_cgroup:
-        return False
-    return bool(daemon_files)
+        state = _classify_cgroup(cgroup_reader(pid))
+        if state == "supervised":
+            return "supervised"
+        if state == "container":
+            saw_container = True
+        elif state == "unsupervised":
+            saw_unsupervised = True
+    if saw_container:
+        return "container"
+    if saw_unsupervised:
+        return "unsupervised"
+    return "supervised" if daemon_files else "unsupervised"
 
 
 def scan_local_receivers(
@@ -390,14 +460,22 @@ def scan_local_receivers(
             })
         elif len(trees) == 1:
             tree = trees[0]
-            supervised = _is_tree_supervised(tree, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
-            if supervised:
+            sup_state = _tree_supervision_state(tree, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
+            if sup_state == "supervised":
                 results.append({
                     "name": "local_receivers",
                     "status": "pass",
                     "required": False,
                     "summary": f"本机网关单实例运行正常（PID={tree['root_pid']}，已由系统守护托管）",
                     "details": {"pid": tree["root_pid"], "pids": tree["pids"], "daemon_files": daemon_files},
+                })
+            elif sup_state == "container":
+                results.append({
+                    "name": "local_receivers",
+                    "status": "skip",
+                    "required": False,
+                    "summary": f"本机网关单实例运行在容器内（PID={tree['root_pid']}），常驻守护由容器编排层负责，请确认已配置 restart=always / K8s Deployment",
+                    "details": {"pid": tree["root_pid"], "pids": tree["pids"], "supervision": "container"},
                 })
             else:
                 results.append({
@@ -442,6 +520,7 @@ def scan_local_receivers(
 
     dup_warnings: list[str] = []
     unsup_warnings: list[str] = []
+    container_notes: list[str] = []
     detected_summary: dict[str, list[dict[str, Any]]] = {}
     for fw, items in sorted(external_procs.items()):
         trees = _collapse_process_trees(items, all_ppids)
@@ -450,19 +529,24 @@ def scan_local_receivers(
         if len(trees) > 1:
             root_pids = [t["root_pid"] for t in trees]
             dup_warnings.append(f"{fw} 检测到 {len(trees)} 个独立实例（PID={root_pids}），请核实它们未使用同一个 App ID")
-        bare_roots = [
-            t["root_pid"]
-            for t in trees
-            if not _is_tree_supervised(t, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
-        ]
+        bare_roots: list[int] = []
+        container_roots: list[int] = []
+        for t in trees:
+            st = _tree_supervision_state(t, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
+            if st == "unsupervised":
+                bare_roots.append(t["root_pid"])
+            elif st == "container":
+                container_roots.append(t["root_pid"])
         if bare_roots:
             unsup_warnings.append(f"{fw} 疑似未由系统守护托管（PID={bare_roots}，如前台或 nohup 裸跑），机器重启后会静默失联")
+        if container_roots:
+            container_notes.append(f"{fw}（PID={container_roots}）运行在容器内，守护由编排层负责，请确认已配置 restart=always")
     if feishu_at_procs:
         fat_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
         detected_summary["feishu-at"] = [{"root_pid": t["root_pid"], "pids": t["pids"]} for t in fat_trees]
 
     if dup_warnings or unsup_warnings:
-        notes = dup_warnings + unsup_warnings
+        notes = dup_warnings + unsup_warnings + container_notes
         snippet = (
             "# 核查本机飞书长连接进程（确保同 App ID 仅 1 条连接）\n"
             "ps -eo pid,ppid,command | grep -Ei 'hermes|openclaw|collab_probe|feishu-at'"
@@ -473,6 +557,14 @@ def scan_local_receivers(
             "required": False,
             "summary": "；".join(notes),
             "details": {"detected": detected_summary, "fix_snippet": snippet},
+        })
+    elif container_notes:
+        results.append({
+            "name": "local_receivers",
+            "status": "skip",
+            "required": False,
+            "summary": "；".join(container_notes),
+            "details": {"detected": detected_summary, "supervision": "container"},
         })
     else:
         inst_desc = ", ".join(

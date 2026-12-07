@@ -334,15 +334,18 @@ def test_scan_local_receivers_handles_multi_bot_duplicate_and_bare_foreground(tm
     assert res_dup[0]["required"] is True
     assert "kill 202" in res_dup[0]["details"]["fix_snippet"]
 
-    # 3. Real-world Hermes 3-process wrapper tree with inline Python containing "checkout" (must NOT be skipped
-    #    by argv filter AND must collapse sh -> python -> python into 1 logical instance!)
+    # 3. Real-world Hermes 3-process wrapper tree with inline Python containing "checkout" AND an
+    #    unrelated interactive Hermes CLI session whose inline `-c` code embeds `/root/.hermes/hermes-agent`
+    #    (interactive CLI must be IGNORED; gateway tree must collapse sh -> python -> python into 1 instance!)
     hermes_tree_procs = [
+        (256, 55, "python3 -c 'root = \"/root/.hermes/hermes-agent\"; import hermes_cli.chat'"),
+        (257, 55, "python3 -c 'root = \"/root/.hermes/hermes-agent\"; print(\"cron\")' cron run"),
         (300, 1, "/bin/sh -c 'hermes gateway run'"),
-        (301, 300, "python3 -c 'msg = \"interrupted hermes update checkout\"; import hermes_cli.gateway'"),
+        (301, 300, "python3 -c 'msg = \"interrupted hermes update checkout\"; root = \"/root/.hermes/hermes-agent\"' gateway run"),
         (302, 301, "/opt/hermes/.venv/bin/python -m hermes_cli.gateway run --status-file /tmp/s"),
         (399, 1, "/venv/bin/python -m collab_probe doctor --env-file /tmp/e"),
     ]
-    # 3a. Bare / nohup cgroup -> 1 instance, WARN unsupervised (NOT duplicate!)
+    # 3a. Bare / nohup cgroup -> 1 instance (PIDs 256/257 NOT counted!), WARN unsupervised (NOT duplicate!)
     res_bare = scan_local_receivers(
         process_lister=lambda: hermes_tree_procs,
         cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/session-7.scope\n",
@@ -358,18 +361,30 @@ def test_scan_local_receivers_handles_multi_bot_duplicate_and_bare_foreground(tm
     # 3b. Supervised by systemd cgroup -> 1 logical instance, PASS!
     res_sup = scan_local_receivers(
         process_lister=lambda: hermes_tree_procs,
-        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n",
+        cgroup_reader=lambda pid: "0::/system.slice/hermes-gateway.service\n",
         home_dir=tmp_path,
         platform="linux",
     )
     assert res_sup[0]["status"] == "pass"
     assert len(res_sup[0]["details"]["detected"]["hermes"]) == 1
 
-    # 3c. Two independent Hermes trees -> warns about 2 independent instances
+    # 3c. Container cgroup (`0::/` or `kubepods`) -> SKIP with restart=always guidance (neither WARN nor fake PASS)
+    for cg in ("0::/\n", "0::/kubepods.slice/kubepods-besteffort.slice/pod123\n"):
+        res_ctr = scan_local_receivers(
+            process_lister=lambda: hermes_tree_procs,
+            cgroup_reader=lambda pid, c=cg: c,
+            home_dir=tmp_path,
+            platform="linux",
+        )
+        assert res_ctr[0]["status"] == "skip"
+        assert "容器" in res_ctr[0]["summary"]
+        assert "restart=always" in res_ctr[0]["summary"]
+
+    # 3d. Two independent Hermes trees -> warns about 2 independent instances
     two_hermes = hermes_tree_procs + [(401, 1, "python3 /usr/local/bin/hermes gateway run")]
     res_two = scan_local_receivers(
         process_lister=lambda: two_hermes,
-        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n",
+        cgroup_reader=lambda pid: "0::/system.slice/hermes-gateway.service\n",
         home_dir=tmp_path,
         platform="linux",
     )
