@@ -9,6 +9,7 @@ import sys
 import time
 
 from collab_probe.doctor import (
+    _classify_process,
     build_permission_auth_url,
     describe_feishu_error,
     extract_missing_scopes,
@@ -401,6 +402,38 @@ def test_wait_timeout_without_wait_scopes_errors():
     )
     assert res.returncode == 2
     assert "--wait-timeout requires --wait-scopes" in res.stderr
+
+
+def test_classify_process_launchers_modules_and_control_subcmds(tmp_path):
+    # Real-world launcher variants MUST match
+    assert _classify_process("python3 -m hermes_cli.main gateway run")[0] == "hermes"
+    assert _classify_process("python3 -m hermes_cli gateway start")[0] == "hermes"
+    assert _classify_process("npx -y openclaw gateway run")[0] == "openclaw"
+    assert _classify_process("pnpm dlx openclaw gateway run")[0] == "openclaw"
+    assert _classify_process("bunx hermes gateway run")[0] == "hermes"
+    assert _classify_process("uv run hermes gateway run")[0] == "hermes"
+
+    # Control / status / stop / restart commands MUST NOT be counted as live gateways
+    assert _classify_process("hermes gateway status")[0] is None
+    assert _classify_process("hermes gateway stop")[0] is None
+    assert _classify_process("hermes gateway restart")[0] is None
+    assert _classify_process("hermes gateway install")[0] is None
+    assert _classify_process("npx openclaw gateway status")[0] is None
+    assert _classify_process("python3 -m hermes_cli.main gateway status")[0] is None
+
+    # Mixed cgroup in a tree: unsupervised PID must NOT be masked by a container PID
+    mixed_tree = [
+        (500, 1, "hermes gateway run"),
+        (501, 500, "python3 -m hermes_cli.gateway run"),
+    ]
+    res_mixed = scan_local_receivers(
+        process_lister=lambda: mixed_tree,
+        cgroup_reader=lambda pid: "0::/\n" if pid == 500 else "0::/user.slice/user-1000.slice/session-9.scope\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
+    assert res_mixed[0]["status"] == "warn"
+    assert "未由系统守护托管" in res_mixed[0]["summary"]
 
 
 def test_doctor_wait_scopes_succeeds_after_refresh_and_warns_event_subscription(tmp_path):

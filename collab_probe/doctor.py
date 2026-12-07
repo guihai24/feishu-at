@@ -76,10 +76,10 @@ def _default_http_request(
 
 
 def _default_process_lister() -> list[tuple[int, int, str]]:
-    """Return [(pid, ppid, command), ...] for local processes via `ps`."""
+    """Return [(pid, ppid, command), ...] for live non-zombie local processes via `ps -ww`."""
     try:
         res = subprocess.run(
-            ["ps", "-eo", "pid=,ppid=,command="],
+            ["ps", "-ww", "-eo", "pid=,ppid=,stat=,command="],
             capture_output=True,
             text=True,
             timeout=5,
@@ -94,15 +94,18 @@ def _default_process_lister() -> list[tuple[int, int, str]]:
         line = raw_line.strip()
         if not line:
             continue
-        parts = line.split(None, 2)
-        if len(parts) < 3:
+        parts = line.split(None, 3)
+        if len(parts) < 4:
             continue
         try:
             pid = int(parts[0])
             ppid = int(parts[1])
         except ValueError:
             continue
-        rows.append((pid, ppid, parts[2]))
+        stat_str = parts[2]
+        if "Z" in stat_str:
+            continue
+        rows.append((pid, ppid, parts[3]))
     return rows
 
 
@@ -227,16 +230,77 @@ def _parse_argv(cmd: str) -> list[str]:
         return cmd.split()
 
 
+_GATEWAY_CONTROL_SUBCMDS = {
+    "status",
+    "stop",
+    "restart",
+    "reload",
+    "install",
+    "uninstall",
+    "remove",
+    "logs",
+    "log",
+    "help",
+    "-h",
+    "--help",
+    "doctor",
+    "check",
+    "config",
+    "setup",
+    "version",
+}
+
+
+def _has_live_gateway_subcmd(low_args: list[str]) -> bool:
+    """Return True if `gateway` appears as an argv token and is NOT followed by a control subcommand."""
+    for i, tok in enumerate(low_args):
+        if tok != "gateway":
+            continue
+        # Peek at the first non-flag token right after `gateway`
+        next_pos = None
+        for nxt in low_args[i + 1 :]:
+            if nxt.startswith("-"):
+                if nxt in {"-h", "--help"}:
+                    return False
+                continue
+            next_pos = nxt
+            break
+        if next_pos is None or next_pos not in _GATEWAY_CONTROL_SUBCMDS:
+            return True
+    return False
+
+
 def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[str]]:
     """Classify a process command line using strict argv-position rules (never substring skip)."""
     tokens = _parse_argv(cmd)
     if not tokens:
         return None, tokens
     idx = 0
-    while idx < len(tokens) and Path(tokens[idx]).name.lower() in {"env", "sudo"}:
-        idx += 1
-        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+    while idx < len(tokens):
+        base = Path(tokens[idx]).name.lower()
+        if base in {"env", "sudo", "npx", "bunx", "node", "bun", "deno"}:
             idx += 1
+            while idx < len(tokens) and (
+                (base in {"env", "sudo"} and "=" in tokens[idx])
+                or tokens[idx].startswith("-")
+            ):
+                # Skip flag values like `npx -y` or `npx --package pkg`
+                if base in {"npx", "bunx"} and tokens[idx] in {"-p", "--package"}:
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if base == "pnpm" and idx + 1 < len(tokens) and tokens[idx + 1].lower() in {"dlx", "exec"}:
+            idx += 2
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        if base == "uv" and idx + 1 < len(tokens) and tokens[idx + 1].lower() == "run":
+            idx += 2
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 1
+            continue
+        break
     if idx >= len(tokens):
         return None, tokens
 
@@ -259,10 +323,11 @@ def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[st
                 break
         # Also handle supervisor shell scripts like `sh /path/process_supervisor.sh ... hermes gateway run`
         low_tokens = [t.lower() for t in rest]
-        if "gateway" in low_tokens and any("hermes" in t for t in low_tokens):
-            return "hermes", tokens
-        if "gateway" in low_tokens and any("openclaw" in t for t in low_tokens):
-            return "openclaw", tokens
+        if _has_live_gateway_subcmd(low_tokens):
+            if any("hermes" in t for t in low_tokens):
+                return "hermes", tokens
+            if any("openclaw" in t for t in low_tokens):
+                return "openclaw", tokens
         return None, tokens
 
     # 1. feishu-at / collab_probe: match ONLY when its subcommand token is `serve`.
@@ -310,28 +375,37 @@ def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[st
             non_code_args.append(tok)
             k += 1
 
+        low_args = [t.lower() for t in non_code_args]
         if module_name:
             if "hermes" in module_name and "gateway" in module_name:
-                return "hermes", tokens
+                if not (low_args and low_args[0] in _GATEWAY_CONTROL_SUBCMDS):
+                    return "hermes", tokens
             if "openclaw" in module_name and "gateway" in module_name:
-                return "openclaw", tokens
+                if not (low_args and low_args[0] in _GATEWAY_CONTROL_SUBCMDS):
+                    return "openclaw", tokens
 
-        low_args = [t.lower() for t in non_code_args]
-        has_gateway_cmd = "gateway" in low_args
-        if has_gateway_cmd:
-            mentions_hermes = any("hermes" in t for t in low_args) or ("hermes" in inline_code.lower())
+        if _has_live_gateway_subcmd(low_args):
+            mentions_hermes = (
+                (module_name is not None and "hermes" in module_name)
+                or any("hermes" in t for t in low_args)
+                or ("hermes" in inline_code.lower())
+            )
             if mentions_hermes:
                 return "hermes", tokens
-            mentions_openclaw = any("openclaw" in t for t in low_args) or ("openclaw" in inline_code.lower())
+            mentions_openclaw = (
+                (module_name is not None and "openclaw" in module_name)
+                or any("openclaw" in t for t in low_args)
+                or ("openclaw" in inline_code.lower())
+            )
             if mentions_openclaw:
                 return "openclaw", tokens
         return None, tokens
 
     # Direct binaries (`hermes gateway run`, `openclaw gateway ...`, `hermes-gateway`)
     low_rest = [t.lower() for t in rest]
-    if exe == "hermes-gateway" or ("hermes" in exe and "gateway" in low_rest):
+    if exe == "hermes-gateway" or ("hermes" in exe and _has_live_gateway_subcmd(low_rest)):
         return "hermes", tokens
-    if exe == "openclaw-gateway" or ("openclaw" in exe and "gateway" in low_rest):
+    if exe == "openclaw-gateway" or ("openclaw" in exe and _has_live_gateway_subcmd(low_rest)):
         return "openclaw", tokens
     return None, tokens
 
@@ -393,10 +467,10 @@ def _tree_supervision_state(
             saw_container = True
         elif state == "unsupervised":
             saw_unsupervised = True
-    if saw_container:
-        return "container"
     if saw_unsupervised:
         return "unsupervised"
+    if saw_container:
+        return "container"
     return "supervised" if daemon_files else "unsupervised"
 
 
