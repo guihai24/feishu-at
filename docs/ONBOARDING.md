@@ -159,11 +159,14 @@
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
   6. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
 - **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 8 项兼容契约。
-- **改完配置如何生效 & 防旧连接残留（所有外部框架必做）**：
-  - 修改 `.env` / `config.yaml` / `openclaw.json` 或开放平台新权限发布后，**必须重启外部框架的飞书接收进程**（不要仅靠热重载插件，避免旧 WebSocket 句柄残留）：
-    - Hermes：若已安装用户守护，执行 `systemctl --user restart <hermes-service>` 或框架自带重启命令；前台运行则先 `Ctrl+C` / `kill` 停掉旧进程再重拉。
+- **外部框架常驻守护安装、改配置生效与防旧连接残留（所有外部框架必做）**：
+  - **安装常驻守护（避免机器重启后静默失联）**：外部框架应优先使用自身守护命令安装系统服务，切勿同时用 `feishu-at up` 与框架自带守护双开：
+    - Hermes：运行 `hermes gateway install` 安装用户级 `systemd` / `launchd` 守护服务；
+    - OpenClaw：运行 `openclaw gateway install` 安装用户级守护服务。
+  - **改配置/发布新权限后重启生效**：修改 `.env` / `config.yaml` / `openclaw.json` 或开放平台新权限发布后，**必须重启接收进程**（不要仅靠热重载插件，避免旧 WebSocket 句柄残留）：
+    - Hermes：执行 `systemctl --user restart <hermes-service>`（或框架自带重启命令）；若前台裸跑则先停掉旧进程再拉起；
     - OpenClaw：执行 `openclaw gateway restart`。
-  - 重启后跑一次 `feishu-at doctor --env-file <凭据> --chat-id <oc_...>`，核对 `local_receivers` 项确认**同一 App ID 仅存在 1 个运行中进程**且已由系统守护托管（无前台裸跑警告）。
+  - **防双连接核对**：重启后跑一次 `feishu-at doctor --env-file <凭据> --chat-id <oc_...>`，结合 `local_receivers` 与 `ps` 确认本机同一 `App ID` 仅 1 个逻辑实例且已由系统守护托管（`local_receivers` 为本机进程树启发式检测，无法感知容器外或远程主机进程，跨机仍须人工核实）。
 
 ### Step 2.4 飞书权限与常见错误码一页速查表
 

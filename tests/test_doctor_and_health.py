@@ -5,6 +5,7 @@ import fcntl
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 from collab_probe.doctor import (
@@ -288,37 +289,103 @@ def test_scan_local_receivers_handles_multi_bot_duplicate_and_bare_foreground(tm
     cfg = tmp_path / "runtime.toml"
     cfg.write_text("", encoding="utf-8")
 
-    # 1. Healthy multi-bot host (3 distinct agents, target codex supervised by PID 1): PASS
+    # 1. Healthy multi-bot host (3 distinct agents, target codex supervised by systemd cgroup): PASS
     healthy_procs = [
         (101, 1, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex --receiver-owner"),
         (102, 1, "/venv/bin/python -m collab_probe serve --config /other/agy.toml --agent agy --receiver-owner"),
         (103, 1, "/venv/bin/python -m collab_probe serve --config /other/claude.toml --agent claude --receiver-owner"),
     ]
-    res_ok = scan_local_receivers(config_path=cfg, agent="codex", process_lister=lambda: healthy_procs, home_dir=tmp_path)
+    res_ok = scan_local_receivers(
+        config_path=cfg,
+        agent="codex",
+        process_lister=lambda: healthy_procs,
+        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fac-codex.service\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
     assert res_ok[0]["status"] == "pass"
 
-    # 2. Duplicate processes for same agent: hard FAIL with copy-pasteable kill snippet
+    # 1b. nohup process reparented to ppid=1 in session scope is NOT supervised: WARN
+    res_nohup = scan_local_receivers(
+        config_path=cfg,
+        agent="codex",
+        process_lister=lambda: healthy_procs,
+        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/session-42.scope\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
+    assert res_nohup[0]["status"] == "warn"
+    assert "nohup" in res_nohup[0]["summary"]
+
+    # 2. Duplicate independent processes for same agent: hard FAIL with copy-pasteable kill snippet
     dup_procs = [
         (201, 1, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex"),
         (202, 99, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex"),
     ]
-    res_dup = scan_local_receivers(config_path=cfg, agent="codex", process_lister=lambda: dup_procs, home_dir=tmp_path)
+    res_dup = scan_local_receivers(
+        config_path=cfg,
+        agent="codex",
+        process_lister=lambda: dup_procs,
+        cgroup_reader=lambda pid: None,
+        home_dir=tmp_path,
+        platform="linux",
+    )
     assert res_dup[0]["status"] == "fail"
     assert res_dup[0]["required"] is True
     assert "kill 202" in res_dup[0]["details"]["fix_snippet"]
 
-    # 3. Standalone external Hermes bare foreground (ppid != 1, no systemd unit): WARN
-    bare_hermes = [(301, 555, "python3 /usr/local/bin/hermes gateway run")]
-    res_bare = scan_local_receivers(process_lister=lambda: bare_hermes, home_dir=tmp_path, platform="linux")
+    # 3. Real-world Hermes 3-process wrapper tree with inline Python containing "checkout" (must NOT be skipped
+    #    by argv filter AND must collapse sh -> python -> python into 1 logical instance!)
+    hermes_tree_procs = [
+        (300, 1, "/bin/sh -c 'hermes gateway run'"),
+        (301, 300, "python3 -c 'msg = \"interrupted hermes update checkout\"; import hermes_cli.gateway'"),
+        (302, 301, "/opt/hermes/.venv/bin/python -m hermes_cli.gateway run --status-file /tmp/s"),
+        (399, 1, "/venv/bin/python -m collab_probe doctor --env-file /tmp/e"),
+    ]
+    # 3a. Bare / nohup cgroup -> 1 instance, WARN unsupervised (NOT duplicate!)
+    res_bare = scan_local_receivers(
+        process_lister=lambda: hermes_tree_procs,
+        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/session-7.scope\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
     assert res_bare[0]["status"] == "warn"
-    assert "前台裸跑" in res_bare[0]["summary"]
+    assert len(res_bare[0]["details"]["detected"]["hermes"]) == 1
+    assert res_bare[0]["details"]["detected"]["hermes"][0]["pids"] == [300, 301, 302]
+    assert "未由系统守护托管" in res_bare[0]["summary"]
+    assert "独立实例" not in res_bare[0]["summary"]
 
-    # 4. Standalone external Hermes supervised by systemd user unit: PASS
-    unit_dir = tmp_path / ".config" / "systemd" / "user"
-    unit_dir.mkdir(parents=True)
-    (unit_dir / "hermes-gateway.service").write_text("[Unit]\n", encoding="utf-8")
-    res_sup = scan_local_receivers(process_lister=lambda: bare_hermes, home_dir=tmp_path, platform="linux")
+    # 3b. Supervised by systemd cgroup -> 1 logical instance, PASS!
+    res_sup = scan_local_receivers(
+        process_lister=lambda: hermes_tree_procs,
+        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
     assert res_sup[0]["status"] == "pass"
+    assert len(res_sup[0]["details"]["detected"]["hermes"]) == 1
+
+    # 3c. Two independent Hermes trees -> warns about 2 independent instances
+    two_hermes = hermes_tree_procs + [(401, 1, "python3 /usr/local/bin/hermes gateway run")]
+    res_two = scan_local_receivers(
+        process_lister=lambda: two_hermes,
+        cgroup_reader=lambda pid: "0::/user.slice/user-1000.slice/user@1000.service/app.slice/hermes-gateway.service\n",
+        home_dir=tmp_path,
+        platform="linux",
+    )
+    assert res_two[0]["status"] == "warn"
+    assert "2 个独立实例" in res_two[0]["summary"]
+
+
+def test_wait_timeout_without_wait_scopes_errors():
+    res = subprocess.run(
+        [sys.executable, "-m", "collab_probe", "doctor", "--wait-timeout", "15"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 2
+    assert "--wait-timeout requires --wait-scopes" in res.stderr
 
 
 def test_doctor_wait_scopes_succeeds_after_refresh_and_warns_event_subscription(tmp_path):

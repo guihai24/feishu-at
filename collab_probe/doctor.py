@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -168,7 +169,11 @@ def describe_feishu_error(
 
 
 def _has_user_daemon_file(home: Path, plat: str, keywords: tuple[str, ...]) -> list[str]:
-    dirs = [home / "Library" / "LaunchAgents"] if plat == "darwin" else [home / ".config" / "systemd" / "user"]
+    dirs = (
+        [home / "Library" / "LaunchAgents", Path("/Library/LaunchDaemons")]
+        if plat == "darwin"
+        else [home / ".config" / "systemd" / "user", Path("/etc/systemd/system")]
+    )
     found: list[str] = []
     for d in dirs:
         if not d.is_dir():
@@ -183,37 +188,178 @@ def _has_user_daemon_file(home: Path, plat: str, keywords: tuple[str, ...]) -> l
     return found
 
 
+def _default_cgroup_reader(pid: int) -> str | None:
+    p = Path(f"/proc/{pid}/cgroup")
+    if not p.is_file():
+        return None
+    try:
+        return p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+
+def _cgroup_has_service_unit(cgroup_text: str | None) -> bool:
+    if not cgroup_text:
+        return False
+    for raw_line in cgroup_text.splitlines():
+        path_part = raw_line.split(":", 2)[-1]
+        for seg in path_part.split("/"):
+            seg = seg.strip()
+            if seg.endswith(".service") and not re.fullmatch(r"user@\d+\.service", seg):
+                return True
+    return False
+
+
+def _parse_argv(cmd: str) -> list[str]:
+    try:
+        return shlex.split(cmd)
+    except ValueError:
+        return cmd.split()
+
+
+def _classify_process(cmd: str) -> tuple[str | None, list[str]]:
+    """Classify a process command line using strict argv-position rules (never substring skip)."""
+    tokens = _parse_argv(cmd)
+    if not tokens:
+        return None, tokens
+    idx = 0
+    while idx < len(tokens) and Path(tokens[idx]).name.lower() in {"env", "sudo"}:
+        idx += 1
+        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+            idx += 1
+    if idx >= len(tokens):
+        return None, tokens
+
+    exe = Path(tokens[idx]).name.lower()
+    rest = tokens[idx + 1 :]
+
+    # Exclude search/test utilities ONLY when they are the actual executable or `python -m pytest`.
+    if exe in {"grep", "egrep", "fgrep", "rg", "pytest", "ps"}:
+        return None, tokens
+    if exe.startswith("python") and len(rest) >= 2 and rest[0] == "-m" and rest[1] == "pytest":
+        return None, tokens
+
+    # 1. feishu-at / collab_probe: match ONLY when its subcommand token is `serve`.
+    subcmd_pos: int | None = None
+    if exe == "feishu-at":
+        subcmd_pos = 0
+    elif exe.startswith("python"):
+        for i in range(min(4, len(rest))):
+            if rest[i] == "-m" and i + 1 < len(rest) and rest[i + 1] == "collab_probe":
+                subcmd_pos = i + 2
+                break
+            if Path(rest[i]).name.lower() == "feishu-at":
+                subcmd_pos = i + 1
+                break
+    if subcmd_pos is not None:
+        j = subcmd_pos
+        while j < len(rest):
+            tok = rest[j]
+            if tok.startswith("-"):
+                j += 2 if "=" not in tok and tok in {"--config", "--agent", "--env-file", "--env-out", "--env-prefix", "--chat-id", "--wait-timeout", "--timeout", "--engine", "--name", "--desc", "--app-id", "--self-open-id", "--owner-open-id", "--state-dir", "--workspace", "--service", "--prompt"} else 1
+                continue
+            return ("feishu-at", tokens) if tok == "serve" else (None, tokens)
+        return None, tokens
+
+    # 2. External frameworks (Hermes / OpenClaw): safe to inspect full command now that
+    #    doctor/check/status/grep/pytest have already been excluded strictly by argv.
+    low = cmd.lower()
+    if "hermes" in low and ("gateway" in low or "hermes_cli" in low or "hermes-agent" in low):
+        return "hermes", tokens
+    if "openclaw" in low and "gateway" in low:
+        return "openclaw", tokens
+    return None, tokens
+
+
+def _collapse_process_trees(
+    items: list[tuple[int, int, str]],
+    all_ppids: dict[int, int],
+) -> list[dict[str, Any]]:
+    """Collapse parent/child wrapper chains into logical service instances."""
+    matched_by_pid = {pid: (pid, ppid, cmd) for pid, ppid, cmd in items}
+
+    def _find_root(pid: int) -> int:
+        root = pid
+        cur = all_ppids.get(pid)
+        seen = {pid}
+        for _ in range(16):
+            if cur is None or cur <= 1 or cur in seen:
+                break
+            seen.add(cur)
+            if cur in matched_by_pid:
+                root = cur
+            cur = all_ppids.get(cur)
+        return root
+
+    groups: dict[int, list[tuple[int, int, str]]] = {}
+    for item in items:
+        root = _find_root(item[0])
+        groups.setdefault(root, []).append(item)
+
+    trees: list[dict[str, Any]] = []
+    for root_pid in sorted(groups):
+        members = sorted(groups[root_pid], key=lambda x: x[0])
+        trees.append({
+            "root_pid": root_pid,
+            "pids": [m[0] for m in members],
+            "root_ppid": matched_by_pid[root_pid][1],
+            "cmd": matched_by_pid[root_pid][2],
+        })
+    return trees
+
+
+def _is_tree_supervised(
+    tree: dict[str, Any],
+    *,
+    plat: str,
+    daemon_files: list[str],
+    cgroup_reader: Callable[[int], str | None],
+) -> bool:
+    """Verify real daemon supervision (never treats bare `nohup` ppid==1 as supervised)."""
+    if plat == "darwin":
+        return bool(daemon_files)
+    saw_cgroup = False
+    for pid in tree["pids"]:
+        cg = cgroup_reader(pid)
+        if cg is not None:
+            saw_cgroup = True
+            if _cgroup_has_service_unit(cg):
+                return True
+    if saw_cgroup:
+        return False
+    return bool(daemon_files)
+
+
 def scan_local_receivers(
     *,
     config_path: str | Path | None = None,
     agent: str | None = None,
     process_lister: Callable[[], list[tuple[int, int, str]]] | None = None,
+    cgroup_reader: Callable[[int], str | None] | None = None,
     home_dir: Path | None = None,
     platform: str | None = None,
     current_pid: int | None = None,
 ) -> list[dict[str, Any]]:
     """Inspect local Feishu receiver processes for duplicate-WS risk and daemon supervision."""
     lister = process_lister or _default_process_lister
+    cg_read = cgroup_reader or _default_cgroup_reader
     home = (home_dir or Path.home()).expanduser().resolve()
     plat = platform or sys.platform
     my_pid = os.getpid() if current_pid is None else current_pid
 
     procs = lister()
+    all_ppids = {pid: ppid for pid, ppid, _ in procs}
     feishu_at_procs: list[tuple[int, int, str]] = []
     external_procs: dict[str, list[tuple[int, int, str]]] = {}
 
     for pid, ppid, cmd in procs:
         if pid == my_pid:
             continue
-        low = cmd.lower()
-        if any(skip in low for skip in (" doctor", " status", " check", " pytest", "grep ", "rg ")):
-            continue
-        if ("collab_probe" in low or "feishu-at" in low) and " serve" in low:
+        kind, _ = _classify_process(cmd)
+        if kind == "feishu-at":
             feishu_at_procs.append((pid, ppid, cmd))
-        elif "hermes" in low and ("gateway" in low or "feishu" in low):
-            external_procs.setdefault("hermes", []).append((pid, ppid, cmd))
-        elif "openclaw" in low and "gateway" in low:
-            external_procs.setdefault("openclaw", []).append((pid, ppid, cmd))
+        elif kind is not None:
+            external_procs.setdefault(kind, []).append((pid, ppid, cmd))
 
     results: list[dict[str, Any]] = []
 
@@ -228,48 +374,54 @@ def scan_local_receivers(
             elif same_agent and not any(tok in cmd for tok in ("--config ", "--config=")):
                 matched.append((pid, ppid, cmd))
 
+        trees = _collapse_process_trees(matched, all_ppids)
         daemon_files = _has_user_daemon_file(home, plat, (f"com.fac.{agent.lower()}", f"fac-{agent.lower()}.service"))
-        if len(matched) > 1:
-            pids = [p[0] for p in matched]
+        if len(trees) > 1:
+            root_pids = [t["root_pid"] for t in trees]
             results.append({
                 "name": "local_receivers",
                 "status": "fail",
                 "required": True,
-                "summary": f"检测到同一节点 {agent} 存在 {len(matched)} 个运行中的网关进程（PID={pids}），同一 App ID 双 WebSocket 会互相抢事件！",
+                "summary": f"检测到同一节点 {agent} 存在 {len(trees)} 个独立运行中的网关实例（PID={root_pids}），同一 App ID 双 WebSocket 会互相抢事件！",
                 "details": {
-                    "pids": pids,
-                    "fix_snippet": f"kill {' '.join(str(p) for p in pids[1:])}",
+                    "pids": root_pids,
+                    "fix_snippet": f"kill {' '.join(str(p) for p in root_pids[1:])}",
                 },
             })
-        elif len(matched) == 1:
-            pid, ppid, _ = matched[0]
-            supervised = ppid == 1 or bool(daemon_files)
+        elif len(trees) == 1:
+            tree = trees[0]
+            supervised = _is_tree_supervised(tree, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
             if supervised:
                 results.append({
                     "name": "local_receivers",
                     "status": "pass",
                     "required": False,
-                    "summary": f"本机网关单实例运行正常（PID={pid}，已配置常驻守护）",
-                    "details": {"pid": pid, "ppid": ppid, "daemon_files": daemon_files},
+                    "summary": f"本机网关单实例运行正常（PID={tree['root_pid']}，已由系统守护托管）",
+                    "details": {"pid": tree["root_pid"], "pids": tree["pids"], "daemon_files": daemon_files},
                 })
             else:
                 results.append({
                     "name": "local_receivers",
                     "status": "warn",
                     "required": False,
-                    "summary": f"检测到网关正在前台裸跑（PID={pid}，PPID={ppid}），机器重启后会失联",
+                    "summary": f"检测到网关未由系统守护托管（PID={tree['root_pid']}，如前台或 nohup 裸跑），机器重启后会失联",
                     "details": {
-                        "pid": pid,
-                        "ppid": ppid,
+                        "pid": tree["root_pid"],
+                        "pids": tree["pids"],
                         "fix_snippet": f".venv/bin/feishu-at up --config {cfg_str} --agent {agent}",
                     },
                 })
         else:
+            other_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
             results.append({
                 "name": "local_receivers",
                 "status": "warn",
                 "required": False,
-                "summary": f"本机未检测到运行中的 {agent} 网关进程" + (f"（检测到其他节点 {len(feishu_at_procs)} 个，多 App ID 共存属正常）" if feishu_at_procs else ""),
+                "summary": (
+                    f"本机未检测到运行中的 {agent} 网关进程"
+                    + (f"（检测到其他节点 {len(other_trees)} 个，多 App ID 共存属正常）；" if other_trees else "；")
+                    + "若在其他主机/容器运行仍须避免同 App ID 双开"
+                ),
                 "details": {
                     "daemon_files": daemon_files,
                     "fix_snippet": f".venv/bin/feishu-at up --config {cfg_str} --agent {agent}",
@@ -284,24 +436,30 @@ def scan_local_receivers(
             "name": "local_receivers",
             "status": "warn",
             "required": False,
-            "summary": "本机未检测到正在运行的飞书长连接进程（若运行在另一台主机或容器内可忽略）",
+            "summary": "本机进程表未匹配到已知飞书接收进程（若通过自定义脚本、容器或远程主机运行，仍须人工核实该 App ID 无其他活跃长连接，切勿盲目双开）",
         })
         return results
 
     dup_warnings: list[str] = []
     unsup_warnings: list[str] = []
-    detected_summary: dict[str, list[int]] = {}
+    detected_summary: dict[str, list[dict[str, Any]]] = {}
     for fw, items in sorted(external_procs.items()):
-        pids = [p[0] for p in items]
-        detected_summary[fw] = pids
-        if len(items) > 1:
-            dup_warnings.append(f"{fw} 检测到 {len(items)} 个进程（PID={pids}），请核实它们未使用同一个 App ID")
+        trees = _collapse_process_trees(items, all_ppids)
         daemon_files = _has_user_daemon_file(home, plat, (fw,))
-        bare_pids = [pid for pid, ppid, _ in items if ppid != 1 and not daemon_files]
-        if bare_pids:
-            unsup_warnings.append(f"{fw} 疑似前台裸跑（PID={bare_pids}，未发现用户级 systemd/launchd 守护文件），重启后会静默失联")
+        detected_summary[fw] = [{"root_pid": t["root_pid"], "pids": t["pids"]} for t in trees]
+        if len(trees) > 1:
+            root_pids = [t["root_pid"] for t in trees]
+            dup_warnings.append(f"{fw} 检测到 {len(trees)} 个独立实例（PID={root_pids}），请核实它们未使用同一个 App ID")
+        bare_roots = [
+            t["root_pid"]
+            for t in trees
+            if not _is_tree_supervised(t, plat=plat, daemon_files=daemon_files, cgroup_reader=cg_read)
+        ]
+        if bare_roots:
+            unsup_warnings.append(f"{fw} 疑似未由系统守护托管（PID={bare_roots}，如前台或 nohup 裸跑），机器重启后会静默失联")
     if feishu_at_procs:
-        detected_summary["feishu-at"] = [p[0] for p in feishu_at_procs]
+        fat_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
+        detected_summary["feishu-at"] = [{"root_pid": t["root_pid"], "pids": t["pids"]} for t in fat_trees]
 
     if dup_warnings or unsup_warnings:
         notes = dup_warnings + unsup_warnings
@@ -317,11 +475,15 @@ def scan_local_receivers(
             "details": {"detected": detected_summary, "fix_snippet": snippet},
         })
     else:
+        inst_desc = ", ".join(
+            f"{fw}({len(tlist)} 实例, PID={[t['root_pid'] for t in tlist]})"
+            for fw, tlist in detected_summary.items()
+        )
         results.append({
             "name": "local_receivers",
             "status": "pass",
             "required": False,
-            "summary": f"本机检测到飞书接收进程 {detected_summary}，未发现同类重复实例且已由守护托管",
+            "summary": f"本机检测到飞书接收实例：{inst_desc}（已按父子进程树归并，未发现同类多实例且已由系统守护托管）",
             "details": {"detected": detected_summary},
         })
     return results
@@ -384,6 +546,7 @@ def run_doctor(
     http_request: Callable[..., dict[str, Any]] | None = None,
     environ: dict[str, str] | None = None,
     process_lister: Callable[[], list[tuple[int, int, str]]] | None = None,
+    cgroup_reader: Callable[[int], str | None] | None = None,
     home_dir: Path | None = None,
     platform: str | None = None,
 ) -> dict[str, Any]:
@@ -601,6 +764,7 @@ def run_doctor(
         config_path=config_path,
         agent=agent,
         process_lister=process_lister,
+        cgroup_reader=cgroup_reader,
         home_dir=home_dir,
         platform=platform,
     ):
@@ -646,8 +810,9 @@ def run_doctor_wait_scopes(
                 "status": "warn",
                 "required": False,
                 "summary": (
-                    f"权限 Scope 已生效（共轮询 {attempts} 次）；注意飞书不提供事件订阅只读查询接口，"
-                    "im.message.receive_v1（及 L2 所需 card.action.trigger）仍需在开放平台人工确认已开启并发布。"
+                    f"已探测接口权限均已通过（共轮询 {attempts} 次，未再出现 99991672）；"
+                    "注意未实测的接口权限（如未加 --probe-send 时的发消息/表情权限）以及飞书事件/回调订阅"
+                    "（im.message.receive_v1、card.action.trigger）无法只读查询，仍需在开放平台人工确认并发布。"
                 ),
             })
             return report

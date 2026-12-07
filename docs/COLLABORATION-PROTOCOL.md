@@ -151,9 +151,14 @@
        }
      }
      ```
-2. **引用回复原消息（带发送侧 `uuid` 幂等键）**
+2. **引用回复原消息（带发送侧确定性 `uuid` 幂等键）**
    - `POST /open-apis/im/v1/messages/{parent_message_id}/reply`
-   - Body：`{"msg_type": "text", "content": "<上述JSON字符串>", "uuid": "<确定性任务幂等ID，≤50字符>"}`（或 `msg_type = "post"`；同一 `uuid` 重试时飞书服务端仅落盘一条消息）。
+   - Body：`{"msg_type": "text", "content": "<上述JSON字符串>", "uuid": "<确定性派生ID，≤50字符>"}`（或 `msg_type = "post"`）。
+   - **生产环境 `uuid` 派生示例**（切勿对同一任务重试时每次用随机 `uuid4()`，应由稳定业务键确定性派生）：
+     ```python
+     from uuid import NAMESPACE_URL, uuid5
+     msg_uuid = str(uuid5(NAMESPACE_URL, f"{app_id}:{task_id}:{trigger_message_id}"))  # 36 字符，同一任务重试始终一致
+     ```
 3. **贴 `OK` 表情回执**
    - `POST /open-apis/im/v1/messages/{message_id}/reactions`
    - Body：`{"reaction_type": {"emoji_type": "OK"}}`（状态轨迹依次可用 `OK`、`Typing`、`OneSecond`、`DONE`；`feishu-at` 网关同时将外部 Bot 贴出的 `OK`、`Typing` 与 `OnIt` 表情识别为有效受理 ACK，兼容 Hermes 与 OpenClaw；`CrossMark` 等失败标记不作为 ACK）。

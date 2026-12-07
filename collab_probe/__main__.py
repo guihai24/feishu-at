@@ -97,10 +97,12 @@ def main():
     parser.add_argument("--force", action="store_true", help="allow init to overwrite an existing runtime.toml")
     parser.add_argument("--probe-send", action="store_true", help="opt-in live send + OK reaction + quote-reply probe (auto-recalled) for doctor")
     parser.add_argument("--wait-scopes", action="store_true", help="poll doctor with fresh tokens until 99991672 missing scopes take effect")
-    parser.add_argument("--wait-timeout", type=int, default=180, help="max seconds to wait under --wait-scopes (default 180)")
+    parser.add_argument("--wait-timeout", type=int, default=None, help="max seconds to wait under --wait-scopes (default 180; requires --wait-scopes)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="output machine-readable JSON for doctor/status")
     parser.add_argument("--dry-run", action="store_true", help="preview daemon installation without modifying or starting system services")
     args = parser.parse_args()
+    if args.wait_timeout is not None and not args.wait_scopes:
+        parser.error("--wait-timeout requires --wait-scopes")
     if args.command == "doctor":
         from .doctor import format_doctor_report, run_doctor, run_doctor_wait_scopes
         doc_kwargs = dict(
@@ -111,8 +113,9 @@ def main():
             chat_id=args.chat_id,
             probe_send=args.probe_send,
         )
+        wait_timeout = 180 if args.wait_timeout is None else args.wait_timeout
         report = (
-            run_doctor_wait_scopes(wait_timeout=args.wait_timeout, **doc_kwargs)
+            run_doctor_wait_scopes(wait_timeout=wait_timeout, **doc_kwargs)
             if args.wait_scopes
             else run_doctor(**doc_kwargs)
         )
