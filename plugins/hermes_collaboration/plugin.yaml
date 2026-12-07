@@ -1,0 +1,7 @@
+name: hermes-collaboration
+version: "0.1.0"
+description: "原生飞书通道上的持久多 agent 协作任务"
+provides_tools:
+  - collab_dispatch
+  - collab_results
+  - collab_report

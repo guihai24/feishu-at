@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 330" width="1120" height="330" role="img" aria-label="feishu-at Collaboration Flows and Two-Layer Architecture">
+  <defs>
+    <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <filter id="softElev" x="-8%" y="-8%" width="116%" height="122%">
+      <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.04"/>
+    </filter>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Display", "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="1119" height="329" rx="16" fill="#FAFAFB" stroke="#E5E7EB" stroke-width="1"/>
+
+  <!-- Left Panel: Group Relay -->
+  <g transform="translate(24, 22)" filter="url(#softElev)">
+    <rect x="0" y="0" width="526" height="286" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1"/>
+    <rect x="18" y="16" width="136" height="24" rx="6" fill="#EFF6FF" stroke="#DBEAFE"/>
+    <text x="86" y="32" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#1D4ED8">群聊多跳接力</text>
+    <text x="168" y="32" class="mono" font-size="12" fill="#64748B">A → B → C → B → A</text>
+
+    <!-- Nodes -->
+    <g transform="translate(24, 68)">
+      <rect x="0" y="0" width="110" height="56" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+      <text x="55" y="24" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#0F172A">发起人 A</text>
+      <text x="55" y="42" text-anchor="middle" class="sans" font-size="11" fill="#64748B">群内下达指令</text>
+    </g>
+
+    <g transform="translate(208, 68)">
+      <rect x="0" y="0" width="110" height="56" rx="9" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+      <text x="55" y="24" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#1E40AF">Agent B</text>
+      <text x="55" y="42" text-anchor="middle" class="sans" font-size="11" fill="#3B82F6">接单并拆分</text>
+    </g>
+
+    <g transform="translate(392, 68)">
+      <rect x="0" y="0" width="110" height="56" rx="9" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+      <text x="55" y="24" text-anchor="middle" class="sans" font-size="13" font-weight="600" fill="#065F46">Agent C</text>
+      <text x="55" y="42" text-anchor="middle" class="sans" font-size="11" fill="#047857">异机节点执行</text>
+    </g>
+
+    <!-- Arrows -->
+    <line x1="134" y1="88" x2="204" y2="88" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+    <text x="169" y="79" text-anchor="middle" class="mono" font-size="10.5" fill="#2563EB">@B</text>
+
+    <line x1="318" y1="88" x2="388" y2="88" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+    <text x="353" y="79" text-anchor="middle" class="sans" font-size="10.5" fill="#2563EB">单目标 @C</text>
+
+    <line x1="392" y1="108" x2="322" y2="108" stroke="#059669" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+    <text x="357" y="144" text-anchor="middle" class="sans" font-size="10.5" fill="#047857">OK + 引用 + @B</text>
+
+    <line x1="208" y1="108" x2="138" y2="108" stroke="#059669" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+    <text x="173" y="144" text-anchor="middle" class="sans" font-size="10.5" fill="#047857">引用原消息 + @A</text>
+
+    <!-- L1 summary box -->
+    <g transform="translate(20, 170)">
+      <rect x="0" y="0" width="486" height="96" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+      <text x="16" y="24" class="sans" font-size="12" font-weight="600" fill="#0F172A">L1 通用协议（跨主机 / 跨框架，不依赖共享磁盘）</text>
+      <text x="16" y="46" class="sans" font-size="11.5" fill="#475569">• 单目标原生 @：使用自然语言派发，一条消息不同时 @ 两个 Bot</text>
+      <text x="16" y="66" class="sans" font-size="11.5" fill="#475569">• 严格归属：仅通过引用链与短任务号匹配回报，无法确认时不盲猜</text>
+      <text x="16" y="86" class="sans" font-size="11.5" fill="#475569">• 防循环限制：禁止反向派发、收口消息静默、人类锚定每轮最多 10 跳</text>
+    </g>
+  </g>
+
+  <!-- Right Panel: DM -> Group -> DM -->
+  <g transform="translate(570, 22)" filter="url(#softElev)">
+    <rect x="0" y="0" width="526" height="286" rx="12" fill="#FFFFFF" stroke="#E5E7EB" stroke-width="1"/>
+    <rect x="18" y="16" width="152" height="24" rx="6" fill="#ECFDF5" stroke="#A7F3D0"/>
+    <text x="94" y="32" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#047857">私聊跨群原路回源</text>
+    <text x="184" y="32" class="mono" font-size="12" fill="#64748B">DM → Group → DM</text>
+
+    <!-- DM container -->
+    <g transform="translate(20, 56)">
+      <rect x="0" y="0" width="214" height="102" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 3"/>
+      <text x="12" y="20" class="mono" font-size="10.5" fill="#64748B">私聊窗口 (DM)</text>
+      <rect x="12" y="30" width="190" height="27" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>
+      <text x="107" y="47.5" text-anchor="middle" class="sans" font-size="11.5" fill="#0F172A">发起人私聊给 Agent B</text>
+      <rect x="12" y="65" width="190" height="27" rx="6" fill="#ECFDF5" stroke="#6EE7B7"/>
+      <text x="107" y="82.5" text-anchor="middle" class="sans" font-size="11.5" fill="#065F46">回到原私聊引用回复结果</text>
+    </g>
+
+    <!-- Group container -->
+    <g transform="translate(292, 56)">
+      <rect x="0" y="0" width="214" height="102" rx="9" fill="#F8FAFC" stroke="#CBD5E1" stroke-dasharray="4 3"/>
+      <text x="12" y="20" class="mono" font-size="10.5" fill="#64748B">协作群 (#agent-team)</text>
+      <rect x="12" y="30" width="190" height="27" rx="6" fill="#EFF6FF" stroke="#93C5FD"/>
+      <text x="107" y="47.5" text-anchor="middle" class="sans" font-size="11.5" fill="#1E40AF">B 在群内单目标 @C 派发</text>
+      <rect x="12" y="65" width="190" height="27" rx="6" fill="#FFFBEB" stroke="#FCD34D"/>
+      <text x="107" y="82.5" text-anchor="middle" class="sans" font-size="11.5" fill="#92400E">C 经审批执行后 @B 汇报</text>
+    </g>
+
+    <!-- Cross-channel arrows -->
+    <line x1="238" y1="99" x2="288" y2="99" stroke="#2563EB" stroke-width="1.8" marker-end="url(#arrBlue)"/>
+    <line x1="288" y1="134" x2="238" y2="134" stroke="#059669" stroke-width="1.8" marker-end="url(#arrGreen)"/>
+
+    <!-- L2 summary box -->
+    <g transform="translate(20, 170)">
+      <rect x="0" y="0" width="486" height="96" rx="9" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+      <text x="16" y="24" class="sans" font-size="12" font-weight="600" fill="#0F172A">L2 持久化网关（Codex / Antigravity / Claude Code）</text>
+      <text x="16" y="46" class="sans" font-size="11.5" fill="#475569">• 宿主机本地命令解析与审批卡片：重启可恢复，沉默不超时放行</text>
+      <text x="16" y="66" class="sans" font-size="11.5" fill="#475569">• 私聊跨群控制：DM 内 <tspan class="mono" fill="#1D4ED8">/status</tspan> 查看群内子任务，<tspan class="mono" fill="#1D4ED8">/stop</tspan> 级联取消</text>
+      <text x="16" y="86" class="sans" font-size="11.5" fill="#475569">• 话题圆桌与零噪音：宿主确认卡 + 话题区折叠、支持多模态与新群启用</text>
+    </g>
+  </g>
+</svg>

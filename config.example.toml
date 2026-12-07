@@ -1,0 +1,77 @@
+# 示例配置：请替换为通过各应用自身查得的 ID（不同应用看到的 open_id 互不相同）。
+# 严禁在 TOML 中写入 app_secret；请只保存凭据文件路径引用。
+# 推荐使用 `feishu-at init` 自动生成本机配置与守护服务模板。
+
+[agents.codex]
+engine = "codex"
+display_name = "Mini-Codex"
+app_id = "cli_REPLACE_WITH_CODEX_APP_ID"
+chat_id = "oc_REPLACE_WITH_GROUP_CHAT_ID"
+state = "~/.local/state/fac/codex"
+credential_file = "~/.local/state/fac/codex/feishu.env"
+credential_prefix = "FEISHU_"
+mode = "gateway"
+# "clean"（默认推荐）：隐藏群内可见任务编号/尾标，走飞书原生引用链隐形对齐，多人派发/圆桌自动折入飞书话题区
+collab_style = "clean"
+feedback_enabled = true
+interactive_approvals = true
+dm_enabled = true
+# 加入通过本应用核验的主人 open_id（ou_...）后才能接收人类任务，严禁填 "all"
+allowed_users = []
+codex_home = "~/.codex"
+
+[agents.codex.bindings]
+codex = "ou_REPLACE_WITH_CODEX_SELF_OPEN_ID"
+agy = "ou_REPLACE_WITH_AGY_OPEN_ID_IN_CODEX_APP"
+
+[agents.codex.binding_app_ids]
+codex = "cli_REPLACE_WITH_CODEX_APP_ID"
+agy = "cli_REPLACE_WITH_AGY_APP_ID"
+
+[agents.agy]
+engine = "agy"
+display_name = "Mini-AGY"
+app_id = "cli_REPLACE_WITH_AGY_APP_ID"
+chat_id = "oc_REPLACE_WITH_GROUP_CHAT_ID"
+state = "~/.local/state/fac/agy"
+credential_file = "~/.local/state/fac/agy/feishu.env"
+credential_prefix = "FEISHU_"
+mode = "gateway"
+# "clean"（默认推荐）：隐藏群内可见任务编号/尾标，走飞书原生引用链隐形对齐，多人派发/圆桌自动折入飞书话题区
+collab_style = "clean"
+feedback_enabled = true
+interactive_approvals = true
+dm_enabled = true
+allowed_users = []
+
+[agents.agy.bindings]
+agy = "ou_REPLACE_WITH_AGY_SELF_OPEN_ID"
+codex = "ou_REPLACE_WITH_CODEX_OPEN_ID_IN_AGY_APP"
+
+[agents.agy.binding_app_ids]
+agy = "cli_REPLACE_WITH_AGY_APP_ID"
+codex = "cli_REPLACE_WITH_CODEX_APP_ID"
+
+[agents.claude]
+engine = "claude"
+display_name = "Claude-Code"
+app_id = "cli_REPLACE_WITH_CLAUDE_APP_ID"
+chat_id = "oc_REPLACE_WITH_GROUP_CHAT_ID"
+state = "~/.local/state/fac/claude"
+credential_file = "~/.local/state/fac/claude/feishu.env"
+credential_prefix = "FEISHU_"
+mode = "gateway"
+# "clean"（默认推荐）：隐藏群内可见任务编号/尾标，走飞书原生引用链隐形对齐，多人派发/圆桌自动折入飞书话题区
+collab_style = "clean"
+feedback_enabled = true
+interactive_approvals = true
+dm_enabled = true
+allowed_users = []
+
+[agents.claude.bindings]
+claude = "ou_REPLACE_WITH_CLAUDE_SELF_OPEN_ID"
+codex = "ou_REPLACE_WITH_CODEX_OPEN_ID_IN_CLAUDE_APP"
+
+[agents.claude.binding_app_ids]
+claude = "cli_REPLACE_WITH_CLAUDE_APP_ID"
+codex = "cli_REPLACE_WITH_CODEX_APP_ID"

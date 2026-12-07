@@ -1,0 +1,163 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="feishu-at — Multi-agent collaboration on Feishu">
+  <defs>
+    <linearGradient id="paperBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="60%" stop-color="#F9FAFB"/>
+      <stop offset="100%" stop-color="#F3F6FB"/>
+    </linearGradient>
+    <radialGradient id="softBlue" cx="82%" cy="38%" r="48%">
+      <stop offset="0%" stop-color="#3B82F6" stop-opacity="0.09"/>
+      <stop offset="70%" stop-color="#3B82F6" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1.5" cy="1.5" r="1" fill="#CBD5E1" fill-opacity="0.55"/>
+    </pattern>
+    <filter id="cardShadow" x="-10%" y="-10%" width="125%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+    <filter id="nodeShadow" x="-15%" y="-15%" width="130%" height="145%">
+      <feDropShadow dx="0" dy="3" stdDeviation="5" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+    </marker>
+    <marker id="arrowSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748B"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#059669"/>
+    </marker>
+    <clipPath id="frameClip">
+      <rect x="0" y="0" width="1200" height="280" rx="16"/>
+    </clipPath>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Display", "Segoe UI", Roboto, sans-serif; }
+      .mono { font-family: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace; }
+      .flow-fwd {
+        stroke-dasharray: 5 5;
+        animation: dashFwd 1.8s linear infinite;
+      }
+      .flow-ret {
+        stroke-dasharray: 4 6;
+        animation: dashRet 2.2s linear infinite;
+      }
+      @keyframes dashFwd {
+        from { stroke-dashoffset: 20; }
+        to { stroke-dashoffset: 0; }
+      }
+      @keyframes dashRet {
+        from { stroke-dashoffset: 20; }
+        to { stroke-dashoffset: 0; }
+      }
+    </style>
+  </defs>
+
+  <g clip-path="url(#frameClip)">
+    <!-- Clean light ceramic canvas -->
+    <rect x="0" y="0" width="1200" height="280" fill="url(#paperBg)"/>
+    <rect x="0" y="0" width="1200" height="280" fill="url(#dotGrid)"/>
+    <rect x="0" y="0" width="1200" height="280" fill="url(#softBlue)"/>
+
+    <!-- Left Editorial Typography -->
+    <g transform="translate(64, 52)">
+      <!-- Subtle top metadata pill -->
+      <rect x="0" y="0" width="234" height="26" rx="13" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+      <circle cx="14" cy="13" r="3.5" fill="#2563EB"/>
+      <text x="26" y="17" class="mono" font-size="11" font-weight="600" letter-spacing="0.5" fill="#475569">FEISHU / LARK · PROTOCOL</text>
+
+      <!-- Clean Brand Mark + Wordmark -->
+      <text x="0" y="98" class="sans" font-size="60" font-weight="750" letter-spacing="-1.8" fill="#0F172A">feishu<tspan fill="#2563EB">-at</tspan></text>
+
+      <!-- Restrained subtitle -->
+      <text x="2" y="138" class="sans" font-size="19" font-weight="450" fill="#475569">跨主机、跨框架的飞书 @ 多 Agent 协作协议与运行网关</text>
+
+      <!-- Subtle hairline spec tags -->
+      <g transform="translate(0, 162)">
+        <rect x="0" y="0" width="96" height="26" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+        <text x="48" y="17" text-anchor="middle" class="sans" font-size="12" font-weight="500" fill="#334155">原路回源</text>
+
+        <rect x="106" y="0" width="112" height="26" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+        <text x="162" y="17" text-anchor="middle" class="sans" font-size="12" font-weight="500" fill="#334155">高风险审批卡</text>
+
+        <rect x="228" y="0" width="108" height="26" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+        <text x="282" y="17" text-anchor="middle" class="sans" font-size="12" font-weight="500" fill="#334155">话题区圆桌</text>
+
+        <rect x="346" y="0" width="98" height="26" rx="6" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1"/>
+        <text x="395" y="17" text-anchor="middle" class="sans" font-size="12" font-weight="500" fill="#334155">跨机零耦合</text>
+      </g>
+    </g>
+
+    <!-- Right side: Strict Origin-Return Schematic (Human -> @Codex -> Peers -> @Codex -> Human) -->
+    <g transform="translate(652, 28)">
+      <rect x="0" y="0" width="484" height="224" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1" filter="url(#cardShadow)"/>
+      <!-- Minimal card header -->
+      <line x1="0" y1="34" x2="484" y2="34" stroke="#F1F5F9" stroke-width="1"/>
+      <circle cx="18" cy="17" r="3.2" fill="#CBD5E1"/>
+      <circle cx="30" cy="17" r="3.2" fill="#CBD5E1"/>
+      <circle cx="42" cy="17" r="3.2" fill="#CBD5E1"/>
+      <text x="58" y="20.5" class="mono" font-size="11" fill="#64748B">#agent-team · strict origin-return</text>
+
+      <!-- Forward: Human -> @Codex -->
+      <path d="M 118 96 C 148 96, 160 88, 192 88" fill="none" stroke="#DBEAFE" stroke-width="2.5"/>
+      <path d="M 118 96 C 148 96, 160 88, 192 88" fill="none" stroke="#2563EB" stroke-width="1.8" class="flow-fwd" marker-end="url(#arrowBlue)"/>
+
+      <!-- Forward: @Codex -> @AGY (upper lane) -->
+      <path d="M 302 78 C 328 76, 338 62, 362 62" fill="none" stroke="#DBEAFE" stroke-width="2.4"/>
+      <path d="M 302 78 C 328 76, 338 62, 362 62" fill="none" stroke="#2563EB" stroke-width="1.7" class="flow-fwd" marker-end="url(#arrowBlue)"/>
+
+      <!-- Return Hop 1a: @AGY -> @Codex (stays strictly ABOVE @Codex->@Hermes, zero crossing!) -->
+      <path d="M 366 84 C 340 84, 332 95, 306 96" fill="none" stroke="#D1FAE5" stroke-width="2.2"/>
+      <path d="M 366 84 C 340 84, 332 95, 306 96" fill="none" stroke="#059669" stroke-width="1.6" class="flow-ret" marker-end="url(#arrowGreen)"/>
+
+      <!-- Forward: @Codex -> @Hermes (lower lane, no crossing) -->
+      <path d="M 302 108 C 328 110, 338 132, 362 134" fill="none" stroke="#E2E8F0" stroke-width="2"/>
+      <path d="M 302 108 C 328 110, 338 132, 362 134" fill="none" stroke="#64748B" stroke-width="1.5" class="flow-fwd" marker-end="url(#arrowSlate)"/>
+
+      <!-- Return Hop 1b: @Hermes -> @Codex (bottom return arc) -->
+      <path d="M 366 154 C 330 164, 306 150, 282 128" fill="none" stroke="#D1FAE5" stroke-width="2.2"/>
+      <path d="M 366 154 C 330 164, 306 150, 282 128" fill="none" stroke="#059669" stroke-width="1.6" class="flow-ret" marker-end="url(#arrowGreen)"/>
+
+      <!-- Return Hop 2: @Codex -> Human (strict origin-return) -->
+      <path d="M 224 126 C 204 166, 134 172, 92 142" fill="none" stroke="#D1FAE5" stroke-width="2.5"/>
+      <path d="M 224 126 C 204 166, 134 172, 92 142" fill="none" stroke="#059669" stroke-width="1.8" class="flow-ret" marker-end="url(#arrowGreen)"/>
+
+      <!-- Bottom Return Pill -->
+      <rect x="96" y="182" width="292" height="24" rx="12" fill="#ECFDF5" stroke="#A7F3D0" stroke-width="1"/>
+      <text x="242" y="198" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#047857">原路回源：下游汇报 → @Codex 汇总 → 引用回复发起人</text>
+
+      <!-- Node: Human -->
+      <g transform="translate(22, 82)" filter="url(#nodeShadow)">
+        <rect x="0" y="0" width="96" height="54" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+        <circle cx="23" cy="27" r="10.5" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
+        <text x="23" y="31" text-anchor="middle" class="sans" font-size="10.5" font-weight="700" fill="#1D4ED8">人</text>
+        <text x="41" y="24" class="sans" font-size="12" font-weight="600" fill="#0F172A">发起人</text>
+        <text x="41" y="39" class="mono" font-size="9.5" fill="#64748B">DM / 群</text>
+      </g>
+
+      <!-- Node: Codex (Relay Hub) -->
+      <g transform="translate(198, 68)" filter="url(#nodeShadow)">
+        <rect x="0" y="0" width="104" height="54" rx="10" fill="#EFF6FF" stroke="#93C5FD" stroke-width="1.2"/>
+        <text x="52" y="23" text-anchor="middle" class="mono" font-size="12" font-weight="700" fill="#1E40AF">@Codex</text>
+        <text x="52" y="40" text-anchor="middle" class="sans" font-size="10.5" fill="#3B82F6">主网关节点</text>
+      </g>
+
+      <!-- Node: AGY -->
+      <g transform="translate(368, 48)" filter="url(#nodeShadow)">
+        <rect x="0" y="0" width="96" height="50" rx="10" fill="#ECFDF5" stroke="#6EE7B7" stroke-width="1.2"/>
+        <text x="48" y="22" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#065F46">@AGY</text>
+        <text x="48" y="37" text-anchor="middle" class="sans" font-size="10" fill="#047857">审批保护</text>
+      </g>
+
+      <!-- Node: External Framework (Hermes) -->
+      <g transform="translate(368, 118)" filter="url(#nodeShadow)">
+        <rect x="0" y="0" width="96" height="50" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2"/>
+        <text x="48" y="22" text-anchor="middle" class="mono" font-size="11.5" font-weight="700" fill="#334155">@Hermes</text>
+        <text x="48" y="37" text-anchor="middle" class="sans" font-size="10" fill="#64748B">外部框架</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- Crisp outer hairline -->
+  <rect x="0.5" y="0.5" width="1199" height="279" rx="16" fill="none" stroke="#E2E8F0" stroke-width="1"/>
+</svg>

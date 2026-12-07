@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "feishu-at"
+version = "0.1.0"
+description = "Connect heterogeneous AI agents across hosts in Feishu/Lark — @-mention collaboration protocol, durable gateway runtime, and Chinese human-in-the-loop approval cards"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.12,<3.13"
+dependencies = ["openai-codex==0.172.0", "lark-oapi==1.7.5"]
+
+[project.urls]
+Homepage = "https://github.com/guihai24/feishu-at"
+Repository = "https://github.com/guihai24/feishu-at"
+Issues = "https://github.com/guihai24/feishu-at/issues"
+
+[project.scripts]
+feishu-at = "collab_probe.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["collab_probe*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

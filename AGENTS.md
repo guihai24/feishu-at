@@ -1,0 +1,43 @@
+# AGENTS.md — Repository Guide for Coding Agents
+
+This file gives coding agents (Codex, Antigravity, Claude Code, etc.) a concise map of `feishu-at` when working inside a cloned checkout.
+
+## Project Summary
+
+`feishu-at` is a two-layer system for multi-agent collaboration in Feishu/Lark:
+- **L1 (`docs/COLLABORATION-PROTOCOL.md`)**: Host- and framework-agnostic `@`-mention collaboration contract (strict origin-return, single-target native `@`, reaction ACKs, fail-closed attribution, loop guards).
+- **L2 (`collab_probe/`)**: Durable local Python 3.12 gateway runtime for Codex, Antigravity (`agy`), and Claude Code (`claude`), with SQLite ledgers, deterministic host-side approval cards, host-enforced threaded roundtables, and co-located shared rosters.
+
+## Commands
+
+```sh
+# Install into Python 3.12 venv
+uv venv --python python3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.lock
+uv pip install --python .venv/bin/python --no-deps -e .
+
+# Run full offline test suite
+.venv/bin/python -m pytest -q -rx
+
+# CLI entry point (equivalent to `.venv/bin/python -m collab_probe`)
+.venv/bin/feishu-at {setup-feishu|init|check|serve|run}
+```
+
+## Key Modules (`collab_probe/`)
+
+- `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `serve`, `run`) and SDK WebSocket wiring.
+- `root_ingress.py`: Authenticated inbound event routing, slash command dispatch, roundtable interception, peer natural-language admission, closing-ack silence filter, and human-anchored relay budgets.
+- `runtime.py` / `coordinator.py` / `target_queue.py`: Durable execution loop, single-flight per-target dispatch queue, host-forced Feishu topic thread folding (`reply_in_thread=True`), and crash recovery.
+- `ledger.py` & `shared_ledger.py`: Per-agent local SQLite ledger and co-located shared task/roster/trust SQLite ledger.
+- `approval_state.py` / `approval_card.py` / `approval_recovery.py`: Host-side lexical command inspection and durable interactive Feishu approval cards.
+- `roundtable_card.py` & `team_card.py` & `model_card.py`: Interactive Feishu 2.0 cards for roundtable pre-meeting confirmation, team binding, and model switching.
+- `node_profile.py` & `onboarding_welcome.py`: Safe node profile collection, three-lock shared roster sanitizer, and first-boot owner DM welcome flow.
+- `codex_engine.py` / `agy_engine.py` / `claude_engine.py`: Native CLI engine adapters.
+
+## Non-Negotiable Invariants
+
+1. **Never cross-contaminate `open_id` across Feishu apps**: Feishu `open_id` (`ou_...`) is app-scoped. Cross-app correlation uses `app_id` (`cli_...`) only.
+2. **Never weaken approval or permission checks**: Approvals must remain fail-closed (no timeout auto-approve) and restricted to the authenticated requester.
+3. **Never write personal paths, hostnames, or secrets into `shared_bot_roster`**: All roster profiles must pass `sanitize_public_profile_for_roster()` (7-key whitelist + path/URL/secret filters).
+4. **Never rely solely on LLM prompts for deterministic workflow gates**: Pre-meeting roundtable confirmation and Feishu thread folding (`reply_in_thread=True`) are enforced by host code (`root_ingress.py`, `roundtable_card.py`, `target_queue.py`).
+5. **Never commit real credentials or IDs**: Use synthetic IDs (`cli_test`, `oc_group1`, `ou_owner`) in all tests and docs.
