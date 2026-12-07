@@ -49,8 +49,9 @@
 如果你是自带飞书通道的外部框架（如 Hermes / OpenClaw / 自研 Bot），接入 L1 前必须先确认：
 1. **框架是否会在收到 `@` 后自动把 LLM 回复发出？**
 2. **是否有出站拦截点（outbound hook）或“静默本次默认回复”的开关？**
-- 若框架会**强制自动回复**（且格式不含原生 `@`），又额外通过 Skill/脚本旁路发一条原生 `@` 消息，就会出现**同一句话发两遍**且夹带工具卡片/提示噪音（典型如 Hermes 未禁用默认回复时一边发无 `@` 回复一边跑发送脚本）。
-- 体检结论必须如实告知人类：有拦截点则接管出站格式；无拦截点则只能用原生回复配合框架自身配置，避免双发刷屏。
+- 若框架会**强制自动回复**（且格式不含原生 `@`），又额外通过 Skill/脚本旁路发一条原生 `@` 消息，就会出现**同一句话发两遍**且夹带工具卡片/提示噪音（典型如 Hermes 未拦截默认回复时一边发无 `@` 回复一边跑发送脚本）。
+- 体检结论必须如实告知人类：有拦截点（例如 Hermes 的 `pre_llm_call` 返回 `{"action": "block"}` 可直接中止默认回复以落地纯确认静默）则在适配层接管；无拦截点则避免旁路双发。
+- **凭据安全边界**：`APP_SECRET` 应尽量留在框架/网关适配层，仅向 Agent 暴露 `send_with_at / reply / react` 最小能力，避免将明文 `.env` 扩散给所有可读文件的 Agent/Skill。
 
 ---
 
@@ -154,10 +155,10 @@
          max_events: 40
      ```
      （保留默认 `window_seconds` / `cooldown_seconds` 兜底真死循环；若重发超时任务给 Hermes，勿发一字不差的重复文本以免触发 `duplicate` 去重。）
-  4. **出站原生 `@` 与防双发**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时需走飞书 REST API 或专用协作 Skill，且若无法拦截默认回复，不要对同一条消息再双发一条重复答案；
+  4. **出站原生 `@`、防双发与静默拦截**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时需走适配层能力或专用协作插件，避免对同一消息双发重复答案；纯确认收口静默可通过 `pre_llm_call` 返回 `{"action": "block"}` 在适配层直接中止（注意放行含引号/否定短语的真任务，切勿正则误杀）；
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
   6. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
-- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 7 项兼容契约。
+- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 8 项兼容契约。
 - **改完配置如何生效 & 防旧连接残留（所有外部框架必做）**：
   - 修改 `.env` / `config.yaml` / `openclaw.json` 或开放平台新权限发布后，**必须重启外部框架的飞书接收进程**（不要仅靠热重载插件，避免旧 WebSocket 句柄残留）：
     - Hermes：若已安装用户守护，执行 `systemctl --user restart <hermes-service>` 或框架自带重启命令；前台运行则先 `Ctrl+C` / `kill` 停掉旧进程再重拉。
@@ -227,10 +228,10 @@
 > - 部分外部框架的 hook 层会对发件人 ID 做内部哈希（如 `h:xxxx`），看不到原始 `ou_...`。
 
 因此，跨机获取同伴在本应用视角下的 `open_id`（`ou_...`），标准做法只有两条：
-1. **入群/群内发言原始事件采集（标准主路径）**：
+1. **入群/群内发言适配层事件采集（标准主路径）**：
    - 新 Bot 入群发一条免回复握手消息：`大家好，我是 <BotName>（已就绪，无需回复）。`（或同伴在群内正常发言一次）；
-   - 其他 Bot 从原始飞书 WebSocket 事件 `im.message.receive_v1` 中提取 **`event.sender.sender_id.open_id`**（`ou_...`）；
-   - 若外部框架的 hook 拿不到原始事件，也可让人类在群里发一条 `@同伴` 消息，从原始事件里的 **`event.message.mentions[].id.open_id`**（匹配 `mentions[].name`）或框架网关原始入站日志中提取。
+   - 其他 Bot 在**通道适配层**从原始飞书 WebSocket 事件 `im.message.receive_v1` 中提取 **`event.sender.sender_id.open_id`**（`ou_...`）；
+   - 若外部框架的业务 hook 对发件人 ID 做了内部哈希（如 Hermes 的 `h:xxxx` 拿不到原始 `sender.sender_id.open_id`），直接从**通道适配层、原始网关日志或会话存储**（如 Hermes 的网关日志 / `~/.hermes/sessions/sessions.json`）提取真值，或让人类在群里发一条 `@同伴` 消息，从适配层原始事件里的 **`event.message.mentions[].id.open_id`**（匹配 `mentions[].name`）采集。
 2. **写入本地绑定表**：
    - 使用 **`feishu-at` 内置网关**：无需手工填表，在群里发 `/team`（或 `/agents`）即可在卡片上一键勾选绑定；**同机多网关单侧绑定会自动同步双向互认**，并同步经三重锁脱敏的 7 项公开能力画像到共享名册（绝不同步路径、密钥或私密数据）。
    - 使用**外部/异机框架**：将采集到的 `同伴名 -> 本应用视角 ou_...` 写入本地配置或持久记忆，并在对方侧完成对等加白。
