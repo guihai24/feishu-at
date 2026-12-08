@@ -144,8 +144,8 @@
   3. `channels.defaults.botLoopProtection` 保持开启（默认 60s 内每 Bot 对 20 次事件、冷却 60s）；
   4. 避免用**流式 CardKit 卡片**发送 L1 终态回报（飞书只在建卡瞬间推送一次事件，后续 patch 不重推）；主动 `@` 同伴 Bot 时勿依赖 `renderMode: "card"`，应改用 `renderMode: "raw"` 或飞书原生 `text`/`post` API/Skill。
 - **Hermes 必查项**（`.env` + `config.yaml`）：
-  1. `FEISHU_ALLOW_BOTS=mentions`（默认 `none` 会直接拒收所有同伴 Bot！），并在 `.env` 中显式配置 `FEISHU_BOT_OPEN_ID=<本Bot的ou_...>` 兜底（避免启动瞬间探测失败导致永久 `self_ids_unknown` 吞消息）；
-  2. 群白名单与提及策略：`GROUP_POLICY=allowlist`、`REQUIRE_MENTION=true`；若提示 `No home channel is set`，在目标群/私聊执行一次 `/sethome` 或明确告知用户忽略，避免群内噪音；
+  1. `FEISHU_ALLOW_BOTS=mentions`（默认 `none` 会直接拒收所有同伴 Bot！）；建议在 `.env` 中显式配置 `FEISHU_BOT_OPEN_ID=<本Bot的ou_...>` 作兜底（适配器虽会自动调 `/bot/v3/info` 探测，但加兜底可防止启动瞬间网络抖动导致永久 `self_ids_unknown` 吞消息）；
+  2. 群白名单与提及策略：`FEISHU_GROUP_POLICY=allowlist`、`FEISHU_REQUIRE_MENTION=true`（注意均带 `FEISHU_` 前缀）；若提示 `No home channel is set`，在目标群/私聊执行一次 `/sethome` 或明确告知用户忽略，避免群内噪音；
   3. Hermes 默认 `bot_replies_expect_reply: false` 会直接吞掉第二轮引用追问，且在 `require_mention: true` 下人类不直接 `@Hermes` 时不会重置 `max_hops`，必须在 `config.yaml` 中显式配置：
      ```yaml
      gateway:

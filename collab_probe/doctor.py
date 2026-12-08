@@ -171,21 +171,39 @@ def describe_feishu_error(
     return info
 
 
-def _has_user_daemon_file(home: Path, plat: str, keywords: tuple[str, ...]) -> list[str]:
+def _has_user_daemon_file(
+    home: Path,
+    plat: str,
+    keywords: tuple[str, ...],
+    *,
+    content_needles: tuple[str, ...] = (),
+) -> list[str]:
     dirs = (
         [home / "Library" / "LaunchAgents", Path("/Library/LaunchDaemons")]
         if plat == "darwin"
         else [home / ".config" / "systemd" / "user", Path("/etc/systemd/system")]
     )
     found: list[str] = []
+    seen: set[str] = set()
     for d in dirs:
         if not d.is_dir():
             continue
         try:
             for child in sorted(d.iterdir()):
                 low = child.name.lower()
-                if any(kw in low for kw in keywords):
-                    found.append(str(child))
+                matched = any(kw in low for kw in keywords)
+                if not matched and content_needles and child.is_file() and child.suffix in {".plist", ".service"}:
+                    try:
+                        body = child.read_text(encoding="utf-8", errors="ignore")
+                        if any(needle and needle in body for needle in content_needles):
+                            matched = True
+                    except OSError:
+                        pass
+                if matched:
+                    s = str(child)
+                    if s not in seen:
+                        seen.add(s)
+                        found.append(s)
         except OSError:
             continue
     return found
@@ -519,7 +537,12 @@ def scan_local_receivers(
                 matched.append((pid, ppid, cmd))
 
         trees = _collapse_process_trees(matched, all_ppids)
-        daemon_files = _has_user_daemon_file(home, plat, (f"com.fac.{agent.lower()}", f"fac-{agent.lower()}.service"))
+        daemon_files = _has_user_daemon_file(
+            home,
+            plat,
+            (f"com.fac.{agent.lower()}", f"fac-{agent.lower()}.service"),
+            content_needles=(cfg_str, str(config_path)),
+        )
         if len(trees) > 1:
             root_pids = [t["root_pid"] for t in trees]
             results.append({
@@ -617,7 +640,15 @@ def scan_local_receivers(
             container_notes.append(f"{fw}（PID={container_roots}）运行在容器内，守护由编排层负责，请确认已配置 restart=always")
     if feishu_at_procs:
         fat_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
-        detected_summary["feishu-at"] = [{"root_pid": t["root_pid"], "pids": t["pids"]} for t in fat_trees]
+        fat_entries: list[dict[str, Any]] = []
+        for t in fat_trees:
+            m_agent = re.search(r"--agent(?:\s+|=)([A-Za-z0-9_-]+)", t["cmd"])
+            fat_entries.append({
+                "root_pid": t["root_pid"],
+                "pids": t["pids"],
+                "agent": m_agent.group(1) if m_agent else "unknown",
+            })
+        detected_summary["feishu-at"] = fat_entries
 
     if dup_warnings or unsup_warnings:
         notes = dup_warnings + unsup_warnings + container_notes
@@ -641,15 +672,18 @@ def scan_local_receivers(
             "details": {"detected": detected_summary, "supervision": "container"},
         })
     else:
-        inst_desc = ", ".join(
-            f"{fw}({len(tlist)} 实例, PID={[t['root_pid'] for t in tlist]})"
-            for fw, tlist in detected_summary.items()
-        )
+        parts: list[str] = []
+        for fw, tlist in detected_summary.items():
+            if fw == "feishu-at":
+                labels = [f"{t.get('agent', '?')}:PID={t['root_pid']}" for t in tlist]
+                parts.append(f"同机共存 feishu-at 网关({', '.join(labels)})")
+            else:
+                parts.append(f"{fw}({len(tlist)} 实例, PID={[t['root_pid'] for t in tlist]})")
         results.append({
             "name": "local_receivers",
             "status": "pass",
             "required": False,
-            "summary": f"本机检测到飞书接收实例：{inst_desc}（已按父子进程树归并，未发现同类多实例且已由系统守护托管）",
+            "summary": f"本机检测到飞书接收实例：{'；'.join(parts)}（已按父子进程树归并，外部框架未发现重复实例且已由系统守护托管；不同节点须使用各自独立 App ID）",
             "details": {"detected": detected_summary},
         })
     return results

@@ -436,6 +436,43 @@ def test_classify_process_launchers_modules_and_control_subcmds(tmp_path):
     assert "未由系统守护托管" in res_mixed[0]["summary"]
 
 
+def test_macos_custom_launchagent_plist_matched_by_config_and_colocated_summary(tmp_path):
+    cfg = tmp_path / "mini-codex" / "runtime.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("", encoding="utf-8")
+    la_dir = tmp_path / "Library" / "LaunchAgents"
+    la_dir.mkdir(parents=True)
+    # Custom plist filename (`com.fac.mini-codex.plist` instead of `com.fac.codex.plist`) referencing cfg
+    (la_dir / "com.fac.mini-codex.plist").write_text(
+        f"<plist><dict><string>{cfg}</string></dict></plist>", encoding="utf-8"
+    )
+    (la_dir / "ai.hermes.gateway.plist").write_text("<plist><dict/></plist>", encoding="utf-8")
+
+    procs = [
+        (1668, 1, "/Users/demo/.hermes/bin/hermes gateway run --external-supervisor"),
+        (26478, 1, f"/venv/bin/python -m collab_probe serve --config {cfg} --agent codex --receiver-owner"),
+        (26476, 1, "/venv/bin/python -m collab_probe serve --config /other/agy.toml --agent agy --receiver-owner"),
+    ]
+    res_codex = scan_local_receivers(
+        config_path=cfg,
+        agent="codex",
+        process_lister=lambda: procs,
+        home_dir=tmp_path,
+        platform="darwin",
+    )
+    assert res_codex[0]["status"] == "pass"
+
+    res_ext = scan_local_receivers(
+        process_lister=lambda: procs,
+        home_dir=tmp_path,
+        platform="darwin",
+    )
+    assert res_ext[0]["status"] == "pass"
+    assert "同机共存 feishu-at 网关" in res_ext[0]["summary"]
+    assert "codex:PID=26478" in res_ext[0]["summary"]
+    assert "agy:PID=26476" in res_ext[0]["summary"]
+
+
 def test_doctor_wait_scopes_succeeds_after_refresh_and_warns_event_subscription(tmp_path):
     env_file = _write_env(tmp_path / "ext.env", mode=0o600)
     token_calls = 0
