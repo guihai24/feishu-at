@@ -65,7 +65,7 @@ class MuseAdapter:
             with self.ledger.transaction():
                 old = self.ledger.db.execute("SELECT binding FROM muse_identity").fetchone()
                 if old and old["binding"] != binding:
-                    raise LedgerError("state belongs to another roster")
+                    raise LedgerError("state belongs to another roster (only delete/recreate an empty state_file if chat_id changed before any task)")
                 self.ledger.bind_runtime(endpoint.scope)
                 self.ledger.db.execute("INSERT OR IGNORE INTO muse_identity VALUES (?)", (binding,))
                 from .muse_acceptance import initialize

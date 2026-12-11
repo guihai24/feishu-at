@@ -221,6 +221,10 @@ def main(argv=None):
         if args.command == 'feedback-status':
             print(json.dumps(read_feedback_status(endpoint, state), ensure_ascii=False))
             return 0
+        if args.command == 'status' and not state.exists():
+            # Do not create or scope-bind a new ledger on a read-only status probe.
+            print(json.dumps({"scope": endpoint.scope, "tasks": [], "outbox": [], "quarantined": 0}, ensure_ascii=False))
+            return 0
         acceptance_enabled = load_acceptance_config(args.config)
         if args.command in {'describe', 'activation-status'}:
             from .muse_receipts import read_description, read_activation_status

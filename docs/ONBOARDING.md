@@ -108,6 +108,15 @@
 
 #### 路径 2：自有框架 / 独立 Agent（如 OpenClaw、Hermes、Muse 或自带飞书通道的自研适配器）
 
+> **重要提醒（Muse 与历史适配器边界必读）**：
+> - **状态（Legacy / Frozen）**：仓库中的 `collab_probe/muse_adapter.py`、`collab_probe/muse_cli.py` 与 `tests/fixtures/muse-trace-baseline/` 属于**历史单群 JSON 协议壳适配器**（单 `chat_id`、单槽位，不支持多群或私聊 `p2p`）。目前**冻结功能、保留代码与测试、不删除**，但不再扩展新场景。
+> - **新接入的 Muse / 外部框架**：**请勿配置 `muse.toml` / `muse_cli`**，直接走本路径并由自有通道/适配层落实 4 项等价 L1 安全网：
+>   1. **入站去重**：在通道适配层按原始飞书 `event.message_id`（`om_...`）判重（[§1.6](COLLABORATION-PROTOCOL.md#16-双端幂等与断线差集补扫)）；
+>   2. **发送幂等**：出站 `send`/`reply` 携带确定性派生 `uuid`（`uuid5(NAMESPACE_URL, f"{app_id}:{task_id}:{trigger_message_id}")`，[§1.7](COLLABORATION-PROTOCOL.md#17-外部框架-api-最小落地模板)）；
+>   3. **单一出口防双发**：禁止后台异步 worker 与主会话旁路同时抢发同一触发消息；纯确认静默通过出站/LLM 前拦截点落实（[§1.8 #7](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract)）；
+>   4. **归属与 `§1.8` 兼容契约**：归属依赖原生 `parent_id` 引用链/短任务号（归属不明时 fail-closed 拒猜）；`§1.8` 的 8 条兼容契约按下方 **Step 1.3 / Step 2.3 / Step 4** 逐项自检（`muse_api.py` 仅校验旧版 JSON 协议壳，不承担 `§1.8`）。
+> - **已配过 `muse.toml` / `muse.db` 的老节点**：仅单群结构化场景可原地冻结续跑；若需同时支持私聊 + 多群自然语言 L1 协作，停用 `muse_cli` hook、备份归档 `muse.toml` 与 `muse.db` 后切回本路径。旧节点若因占位 `chat_id` 触发 `LedgerError`（`state belongs to another roster`），仅可在停止 hook 且确认账本为空时备份删除 `muse.db` 重建，严禁对非空账本跨群强行 rebind。
+
 1. **`[需人类在开放平台操作]`** 在飞书开放平台创建企业自建应用，开启机器人能力，事件订阅选「长连接（WebSocket）」，按下方 **能力 → 权限 → 错误码速查表** 一次性开通 L1 必选与推荐权限/事件，**创建版本并点击「发布」**，并在飞书客户端将机器人拉入协作群。
    - 提示：如果机器上有 Python 3.12 环境，也可直接运行本仓库的 `feishu-at setup-feishu` 一次性扫码预置全套 L1 权限（含 `im:chat.members:read`、`im:message.group_msg`、`im:message.reactions:write_only`），再把生成的 `APP_ID`/`APP_SECRET` 交给外部框架使用。
 2. **`[Bot 自动执行]`** 使用框架原生通道或官方飞书 SDK 建立单一 WebSocket 长连接，凭据存放于 `0600` 文件或受保护环境变量中。

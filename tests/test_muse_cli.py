@@ -175,3 +175,17 @@ def test_feedback_status_is_readonly_for_attempting_and_expired_claim(tmp_path):
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)['items'][0]['state'] == 'attempting'
         assert list(a.ledger.db.iterdump()) == before
+
+
+def test_cli_status_does_not_create_db_so_chat_id_can_change_before_first_task(tmp_path):
+    config = config_in(tmp_path)
+    config.write_text(config.read_text().replace('chat_id = "oc_team"', 'chat_id = "oc_PENDING_1"'))
+    first = cli(config, ["status"])
+    assert first.returncode == 0, first.stderr
+    assert json.loads(first.stdout)["tasks"] == []
+    assert not (tmp_path / "state/muse.db").exists()
+    # Updating chat_id before any real state is written succeeds without LedgerError.
+    config.write_text(config.read_text().replace('chat_id = "oc_PENDING_1"', 'chat_id = "oc_real_group"'))
+    second = cli(config, ["status"])
+    assert second.returncode == 0, second.stderr
+    assert json.loads(second.stdout)["scope"] == "cli_muse:oc_real_group"

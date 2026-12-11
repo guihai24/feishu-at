@@ -86,3 +86,97 @@ def test_close_timeout_allows_retry_after_sdk_thread_finishes(tmp_path, monkeypa
         receiver.close()
     with FeishuReceiver("cli_blocking", "no-secret", lambda _: None, factory=BlockingClient, lease_dir=tmp_path) as replacement:
         assert replacement.connected.wait(1)
+
+
+def test_resolve_ws_proxy_priority_no_proxy_loopback_and_socks_guard():
+    from collab_probe.receiver import UnsupportedProxyError, resolve_ws_proxy
+
+    # HTTPS_PROXY wins over WSS_PROXY and ALL_PROXY for wss://
+    env = {
+        "HTTPS_PROXY": "http://proxy.corp:8080",
+        "WSS_PROXY": "http://wss.corp:8443",
+        "ALL_PROXY": "socks5://127.0.0.1:7890",
+    }
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", env, socks_supported=False) == "http://proxy.corp:8080"
+
+    # Falls back to WSS_PROXY, then ALL_PROXY; bare host:port gets http:// scheme
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {"wss_proxy": "proxy.local:3128"}, socks_supported=False) == "http://proxy.local:3128"
+
+    # SOCKS-only config fails closed cleanly when python-socks is absent, and never leaks proxy URL
+    with pytest.raises(UnsupportedProxyError) as exc_info:
+        resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {"ALL_PROXY": "socks5h://user:secret@127.0.0.1:1080"}, socks_supported=False)
+    assert "secret" not in str(exc_info.value)
+    assert "1080" not in str(exc_info.value)
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {"ALL_PROXY": "socks5h://127.0.0.1:1080"}, socks_supported=True) == "socks5h://127.0.0.1:1080"
+
+    # Loopback always bypasses proxy
+    for uri in ("wss://localhost/ws", "ws://127.0.0.1:8080/ws", "ws://127.0.1.1/ws", "ws://[::1]:9000/ws"):
+        assert resolve_ws_proxy(uri, env, socks_supported=True) is None
+
+    # NO_PROXY supports exact host, domain suffix, port, wildcard, and Linux CIDR
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {**env, "NO_PROXY": ".feishu.cn"}, socks_supported=False) is None
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {**env, "NO_PROXY": "feishu.cn"}, socks_supported=False) is None
+    assert resolve_ws_proxy("wss://notfeishu.cn/ws", {**env, "NO_PROXY": "feishu.cn"}, socks_supported=False) == "http://proxy.corp:8080"
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {**env, "NO_PROXY": "msg-frontier.feishu.cn:443"}, socks_supported=False) is None
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {**env, "NO_PROXY": "msg-frontier.feishu.cn:8443"}, socks_supported=False) == "http://proxy.corp:8080"
+    assert resolve_ws_proxy("wss://10.20.30.40/ws", {**env, "NO_PROXY": "10.0.0.0/8,172.16.0.0/12"}, socks_supported=False) is None
+    assert resolve_ws_proxy("wss://msg-frontier.feishu.cn/ws", {**env, "NO_PROXY": "*"}, socks_supported=False) is None
+
+
+def test_receiver_injects_env_proxy_and_restores_websockets_module(tmp_path, monkeypatch):
+    import importlib
+    import inspect
+    import lark_oapi as lark
+
+    ws_mod = importlib.import_module("lark_oapi.ws.client")
+    orig_websockets = ws_mod.websockets
+    seen = {}
+
+    class FakeWebsockets:
+        @staticmethod
+        async def connect(uri, *, proxy=None, additional_headers=None):
+            seen["uri"] = uri
+            seen["proxy"] = proxy
+            seen["additional_headers"] = additional_headers
+            return object()
+
+    monkeypatch.setattr(ws_mod, "websockets", FakeWebsockets)
+    monkeypatch.setenv("HTTPS_PROXY", "http://user:secret@proxy.internal:8080")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    class ProxyAwareClient(lark.ws.Client):
+        async def _connect(self):
+            kwargs = ws_mod._ws_connect_kwargs({"X-Test": "1"})
+            assert "proxy" in inspect.signature(ws_mod.websockets.connect).parameters
+            assert kwargs.get("proxy") is None
+            self._conn = await ws_mod.websockets.connect("wss://msg-frontier.feishu.cn/ws", **kwargs)
+
+        async def _disconnect(self):
+            self._conn = None
+
+        async def _ping_loop(self):
+            await asyncio.Event().wait()
+
+    with FeishuReceiver("cli_proxy_test", "no-secret", lambda _: None, factory=ProxyAwareClient, lease_dir=tmp_path) as receiver:
+        assert receiver.connected.wait(1)
+        assert receiver.ready()
+        assert receiver.last_error is None
+    assert seen["uri"] == "wss://msg-frontier.feishu.cn/ws"
+    assert seen["proxy"] == "http://user:secret@proxy.internal:8080"
+    assert ws_mod.websockets is FakeWebsockets
+    # Restore real module cleanly (monkeypatch also restores after test)
+    monkeypatch.setattr(ws_mod, "websockets", orig_websockets)
+
+
+def test_receiver_records_sanitized_last_error_without_leaking_proxy_url(tmp_path):
+    import lark_oapi as lark
+
+    class ProxyFailClient(lark.ws.Client):
+        async def _connect(self):
+            raise ConnectionError("cannot reach http://user:topsecret@proxy.internal:8080")
+
+    with FeishuReceiver("cli_err_test", "no-secret", lambda _: None, factory=ProxyFailClient, lease_dir=tmp_path) as receiver:
+        assert receiver.failed.wait(1)
+        assert receiver.last_error == "ConnectionError"
+        assert "topsecret" not in (receiver.last_error or "")
