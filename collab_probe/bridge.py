@@ -1,0 +1,2198 @@
+"""Thin transport-only local HTTP bridge (`feishu-at bridge`) for autonomous L1 hosts.
+
+Responsibilities (strictly transport plane — zero LLM scheduling or routing):
+1. Sole Feishu WebSocket receiver (`FeishuReceiver`) with kernel `flock` ownership.
+2. In-process cached `tenant_access_token` + reusable `requests.Session` with
+   fresh-session 1x retry on proxy/connection blips and structured `code`/`msg` logs.
+3. SQLite WAL persistence for deduplicated inbound events (Long-Poll `GET /events`
+   + optional `--webhook-url` push), atomic claims (`POST /claim` with free-form `extra`),
+   and idempotent reactions (`POST /react`).
+4. Single outbound exit (`POST /send`) with 3-layer double-send protection:
+   completed-claim short-circuit + atomic claim completion + deterministic `uuid5`
+   (aligned with `collab_probe/transport.py`: 7500-char Markdown chunking,
+   `:chunk:{idx}`, `:reply-fallback`, and single-target native `@`).
+5. Read-only Feishu proxies (`GET /messages`, `GET /messages/{id}`,
+   `GET /messages/{id}/resources/{file_key}`) so `APP_SECRET` never leaves Bridge.
+6. Fail-closed loopback binding (`127.0.0.1` / `localhost` / `::1` only) and
+   `0600` Bearer token with hot reload (`SIGHUP` or file mtime) + 60s grace window.
+"""
+from __future__ import annotations
+
+import fcntl
+from hashlib import sha256
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import logging
+import os
+from pathlib import Path
+import queue
+import re
+import secrets
+import signal
+import sqlite3
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import parse_qs, quote, unquote, urlparse
+from uuid import NAMESPACE_URL, UUID, uuid5
+
+import requests
+
+from .bridge_fixtures import build_synthetic_bridge_fixtures
+from .config import read_env
+from .feishu_format import (
+    MAX_FEISHU_POST_CHARS,
+    build_human_reply_post,
+    chunk_markdown_text,
+    strip_markdown_plain,
+)
+
+logger = logging.getLogger("collab_probe.bridge")
+
+BRIDGE_VERSION = "0.2.0"
+DEFAULT_BRIDGE_HOST = "127.0.0.1"
+DEFAULT_BRIDGE_PORT = 18790
+DEFAULT_RETENTION_HOURS = 24.0
+DEFAULT_STALE_SECONDS = 1800.0
+DEFAULT_WAIT_MAX_SECONDS = 25.0
+TOKEN_GRACE_SECONDS = 60.0
+MAX_EXTRA_BYTES = 16 * 1024
+MAX_MEDIA_BYTES = 25 * 1024 * 1024
+MAX_HTTP_BODY_BYTES = 2 * 1024 * 1024
+FEISHU_API_BASE = "https://open.feishu.cn"
+
+ALLOWED_BIND_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+VALID_CLAIM_DECISIONS = frozenset({"fast", "escalated", "silent", "blocked"})
+_SAFE_PATH_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,160}$")
+_TRANSIENT_HTTP_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    ConnectionError,
+    TimeoutError,
+    OSError,
+    http.client.RemoteDisconnected,
+    http.client.HTTPException,
+)
+_FEISHU_TOKEN_EXPIRED_CODES = frozenset({99991663, 99991664, 99991661})
+_FEISHU_REACTION_EXISTS_CODES = frozenset({231003})
+
+
+class BridgeError(RuntimeError):
+    """Base error for bridge operations."""
+
+
+class BridgeFeishuError(BridgeError):
+    """Structured Feishu OpenAPI rejection with code, msg, and request_id."""
+
+    def __init__(
+        self,
+        code: int | None,
+        msg: str,
+        *,
+        request_id: str | None = None,
+        http_status: int = 502,
+    ) -> None:
+        super().__init__(f"Feishu API error code={code} msg={msg}")
+        self.code = code
+        self.msg = msg
+        self.request_id = request_id
+        self.http_status = http_status
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": "feishu_api_error",
+            "feishu_code": self.code,
+            "feishu_msg": self.msg,
+            "request_id": self.request_id,
+        }
+
+
+# ---------------------------------------------------------------------------
+# Deterministic UUID helpers (aligned verbatim with collab_probe/transport.py)
+# ---------------------------------------------------------------------------
+
+
+def derive_reply_uuid(app_id: str, origin_message_id: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"{app_id}:reply:{origin_message_id}"))
+
+
+def derive_send_uuid(app_id: str, idempotency_key: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"{app_id}:send:{idempotency_key}"))
+
+
+def derive_chunk_uuid(base_uuid: str, idx: int) -> str:
+    return base_uuid if idx == 0 else str(uuid5(NAMESPACE_URL, f"{base_uuid}:chunk:{idx}"))
+
+
+def derive_reply_fallback_uuid(chunk_uuid: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"{chunk_uuid}:reply-fallback"))
+
+
+def validate_bind_host(host: str) -> str:
+    cleaned = (host or "").strip()
+    if cleaned not in ALLOWED_BIND_HOSTS:
+        raise ValueError(
+            f"bridge --host must be loopback only ({sorted(ALLOWED_BIND_HOSTS)}); refusing {host!r}"
+        )
+    return cleaned
+
+
+def validate_path_token(value: str, *, field_name: str) -> str:
+    val = (value or "").strip()
+    if not _SAFE_PATH_ID_RE.fullmatch(val) or ".." in val:
+        raise ValueError(f"invalid {field_name}: {value!r}")
+    return val
+
+
+def ensure_private_dir(path: str | Path) -> Path:
+    resolved = Path(path).expanduser()
+    resolved.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(resolved, 0o700)
+    return resolved.resolve()
+
+
+def write_private_text(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        tmp.unlink(missing_ok=True)
+        raise
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+    return path
+
+
+def load_bridge_credentials(
+    env_file: str | Path,
+    *,
+    env_prefix: str = "FEISHU_",
+) -> tuple[str, str]:
+    path = Path(env_file).expanduser().resolve()
+    data = read_env(path)
+    app_id = (data.get(env_prefix + "APP_ID") or "").strip()
+    app_secret = (data.get(env_prefix + "APP_SECRET") or "").strip()
+    if not app_id or not app_secret:
+        raise ValueError(
+            f"missing {env_prefix}APP_ID or {env_prefix}APP_SECRET in {path}"
+        )
+    return app_id, app_secret
+
+
+# ---------------------------------------------------------------------------
+# Exclusive process lock for Bridge state directory
+# ---------------------------------------------------------------------------
+
+
+class BridgeProcessLock:
+    """Kernel-enforced exclusive lock (`bridge.lock`) preventing dual bridge daemons."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.path = ensure_private_dir(state_dir) / "bridge.lock"
+        self._fh: Any = None
+
+    def acquire(self) -> None:
+        fh = self.path.open("a+")
+        os.chmod(self.path, 0o600)
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            fh.close()
+            raise BridgeError(f"another feishu-at bridge instance already holds {self.path}") from exc
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+        self._fh = fh
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+        finally:
+            self._fh.close()
+            self._fh = None
+
+
+# ---------------------------------------------------------------------------
+# 0600 Bearer token auth with hot reload + 60s grace window
+# ---------------------------------------------------------------------------
+
+
+class BridgeTokenAuth:
+    """Manages `0600` Bearer token with SIGHUP/mtime hot reload and grace period."""
+
+    def __init__(
+        self,
+        token_path: Path,
+        *,
+        grace_seconds: float = TOKEN_GRACE_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.token_path = Path(token_path)
+        self.grace_seconds = float(grace_seconds)
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._current: str = ""
+        self._previous: str | None = None
+        self._previous_until: float = 0.0
+        self._stat_sig: tuple[int, int, int] | None = None
+        self._ensure_loaded()
+
+    def _ensure_loaded(self) -> None:
+        self.token_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not self.token_path.exists():
+            token = secrets.token_urlsafe(32)
+            write_private_text(self.token_path, token + "\n")
+        else:
+            os.chmod(self.token_path, 0o600)
+        self.reload(force=True)
+
+    def _read_stat_sig(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.token_path.stat()
+            return (st.st_mtime_ns, st.st_ino, st.st_size)
+        except OSError:
+            return None
+
+    def reload(self, *, force: bool = False) -> bool:
+        with self._lock:
+            sig = self._read_stat_sig()
+            if not force and sig == self._stat_sig:
+                return False
+            try:
+                raw = self.token_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                return False
+            if not raw:
+                return False
+            changed = bool(self._current and raw != self._current)
+            if changed:
+                self._previous = self._current
+                self._previous_until = self._clock() + self.grace_seconds
+            self._current = raw
+            self._stat_sig = sig
+            return changed
+
+    @property
+    def current_token(self) -> str:
+        self.reload(force=False)
+        with self._lock:
+            return self._current
+
+    def verify(self, auth_header: str | None) -> bool:
+        if not auth_header or not auth_header.startswith("Bearer "):
+            return False
+        candidate = auth_header[7:].strip()
+        if not candidate:
+            return False
+        self.reload(force=False)
+        with self._lock:
+            if self._current and hmac.compare_digest(candidate, self._current):
+                return True
+            if (
+                self._previous
+                and self._clock() <= self._previous_until
+                and hmac.compare_digest(candidate, self._previous)
+            ):
+                return True
+            return False
+
+
+# ---------------------------------------------------------------------------
+# SQLite WAL Store: events + claims + reactions
+# ---------------------------------------------------------------------------
+
+
+def _parse_create_time_ms(raw: dict[str, Any]) -> int | None:
+    event = raw.get("event") if isinstance(raw, dict) else None
+    msg = event.get("message") if isinstance(event, dict) else None
+    header = raw.get("header") if isinstance(raw, dict) else None
+    val = None
+    if isinstance(msg, dict) and msg.get("create_time") not in (None, ""):
+        val = msg.get("create_time")
+    elif isinstance(header, dict) and header.get("create_time") not in (None, ""):
+        val = header.get("create_time")
+    if val is None:
+        return None
+    try:
+        num = int(str(val).strip())
+    except (TypeError, ValueError):
+        return None
+    # Normalize seconds (10 digits) to milliseconds if needed.
+    if 0 < num < 10_000_000_000:
+        num *= 1000
+    return num if num > 0 else None
+
+
+class BridgeStore:
+    """Thread-safe SQLite WAL persistence for events, atomic claims, and reactions."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        retention_hours: float = DEFAULT_RETENTION_HOURS,
+        stale_seconds: float = DEFAULT_STALE_SECONDS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path).expanduser().resolve()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.db_path.parent, 0o700)
+        self.retention_seconds = max(60.0, float(retention_hours) * 3600.0)
+        self.stale_seconds = max(0.0, float(stale_seconds))
+        self._clock = clock or time.time
+        self._lock = threading.RLock()
+        self._event_cond = threading.Condition(self._lock)
+        self._last_prune_at = 0.0
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=10.0,
+            isolation_level=None,
+            check_same_thread=False,
+        )
+        self._conn.row_factory = sqlite3.Row
+        os.chmod(self.db_path, 0o600)
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS bridge_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dedupe_key TEXT UNIQUE NOT NULL,
+                    event_id TEXT,
+                    event_type TEXT NOT NULL,
+                    message_id TEXT,
+                    chat_id TEXT,
+                    chat_type TEXT,
+                    create_time_ms INTEGER,
+                    received_at REAL NOT NULL,
+                    event_age_seconds REAL,
+                    stale INTEGER NOT NULL DEFAULT 0,
+                    raw_json TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_events_received
+                    ON bridge_events(received_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_claims (
+                    message_id TEXT PRIMARY KEY,
+                    decision TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    owner TEXT,
+                    reason TEXT,
+                    extra_json TEXT NOT NULL DEFAULT '{}',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL,
+                    sent_message_ids_json TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_claims_state_decision
+                    ON bridge_claims(state, decision, updated_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_reactions (
+                    message_id TEXT NOT NULL,
+                    emoji_type TEXT NOT NULL,
+                    reaction_id TEXT,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (message_id, emoji_type)
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_reactions_created
+                    ON bridge_reactions(created_at);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._event_cond.notify_all()
+            self._conn.close()
+
+    def _row_to_event(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "seq": int(row["seq"]),
+            "event_id": row["event_id"],
+            "event_type": row["event_type"],
+            "message_id": row["message_id"],
+            "chat_id": row["chat_id"],
+            "chat_type": row["chat_type"],
+            "create_time_ms": row["create_time_ms"],
+            "received_at": round(float(row["received_at"]), 3),
+            "event_age_seconds": (
+                round(float(row["event_age_seconds"]), 3)
+                if row["event_age_seconds"] is not None
+                else None
+            ),
+            "stale": bool(row["stale"]),
+            "raw": json.loads(row["raw_json"]),
+        }
+
+    def _row_to_claim(self, row: sqlite3.Row) -> dict[str, Any]:
+        sent_ids = (
+            json.loads(row["sent_message_ids_json"])
+            if row["sent_message_ids_json"]
+            else []
+        )
+        return {
+            "message_id": row["message_id"],
+            "decision": row["decision"],
+            "state": row["state"],
+            "owner": row["owner"],
+            "reason": row["reason"],
+            "extra": json.loads(row["extra_json"]) if row["extra_json"] else {},
+            "created_at": round(float(row["created_at"]), 3),
+            "updated_at": round(float(row["updated_at"]), 3),
+            "completed_at": (
+                round(float(row["completed_at"]), 3)
+                if row["completed_at"] is not None
+                else None
+            ),
+            "sent_message_ids": sent_ids,
+        }
+
+    def prune_expired(self, *, now: float | None = None, force: bool = False) -> dict[str, int]:
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            if not force and (ts - self._last_prune_at) < 300.0:
+                return {"events": 0, "claims": 0, "reactions": 0}
+            cutoff = ts - self.retention_seconds
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                ev_del = self._conn.execute(
+                    "DELETE FROM bridge_events WHERE received_at < ?",
+                    (cutoff,),
+                ).rowcount
+                # Never prune open claims; only prune completed claims past TTL.
+                cl_del = self._conn.execute(
+                    "DELETE FROM bridge_claims WHERE state = 'completed' AND completed_at IS NOT NULL AND completed_at < ?",
+                    (cutoff,),
+                ).rowcount
+                rx_del = self._conn.execute(
+                    "DELETE FROM bridge_reactions WHERE created_at < ?",
+                    (cutoff,),
+                ).rowcount
+                self._conn.execute("COMMIT")
+                self._last_prune_at = ts
+                return {"events": int(ev_del), "claims": int(cl_del), "reactions": int(rx_del)}
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def record_event(
+        self,
+        raw: dict[str, Any],
+        *,
+        event_type: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Persist a raw Feishu event (never drops stale events; marks `stale`).
+
+        Returns `(event_dict, inserted)`. If duplicate, returns `(existing_event, False)`.
+        """
+        ts = self._clock() if now is None else float(now)
+        header = raw.get("header") if isinstance(raw, dict) else None
+        event = raw.get("event") if isinstance(raw, dict) else None
+        msg = event.get("message") if isinstance(event, dict) else None
+
+        ev_type = (
+            (event_type or "").strip()
+            or (str(header.get("event_type")).strip() if isinstance(header, dict) and header.get("event_type") else "")
+            or "unknown"
+        )
+        event_id = (
+            str(header.get("event_id")).strip()
+            if isinstance(header, dict) and header.get("event_id")
+            else None
+        )
+        message_id = (
+            str(msg.get("message_id")).strip()
+            if isinstance(msg, dict) and msg.get("message_id")
+            else None
+        )
+        chat_id = (
+            str(msg.get("chat_id")).strip()
+            if isinstance(msg, dict) and msg.get("chat_id")
+            else (
+                str(event.get("chat_id")).strip()
+                if isinstance(event, dict) and event.get("chat_id")
+                else None
+            )
+        )
+        chat_type = (
+            str(msg.get("chat_type")).strip()
+            if isinstance(msg, dict) and msg.get("chat_type")
+            else None
+        )
+        raw_json = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+        if message_id:
+            dedupe_key = f"msg:{message_id}"
+        elif event_id:
+            dedupe_key = f"ev:{event_id}"
+        else:
+            dedupe_key = "sha:" + sha256(raw_json.encode("utf-8")).hexdigest()
+
+        create_time_ms = _parse_create_time_ms(raw)
+        event_age_seconds: float | None = None
+        stale = False
+        if create_time_ms is not None:
+            event_age_seconds = max(0.0, ts - (create_time_ms / 1000.0))
+            stale = event_age_seconds > self.stale_seconds
+
+        with self._lock:
+            self.prune_expired(now=ts)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO bridge_events (
+                        dedupe_key, event_id, event_type, message_id, chat_id,
+                        chat_type, create_time_ms, received_at, event_age_seconds,
+                        stale, raw_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        dedupe_key,
+                        event_id,
+                        ev_type,
+                        message_id,
+                        chat_id,
+                        chat_type,
+                        create_time_ms,
+                        ts,
+                        event_age_seconds,
+                        1 if stale else 0,
+                        raw_json,
+                    ),
+                )
+                inserted = cur.rowcount == 1
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_events WHERE dedupe_key = ?",
+                    (dedupe_key,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            record = self._row_to_event(row) if row is not None else None
+            if inserted:
+                self._event_cond.notify_all()
+            return record, inserted
+
+    def list_events(
+        self,
+        *,
+        since_id: int = 0,
+        limit: int = 50,
+        wait_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        capped_limit = max(1, min(int(limit), 200))
+        since = max(0, int(since_id))
+        wait = max(0.0, min(float(wait_seconds), DEFAULT_WAIT_MAX_SECONDS))
+        deadline = time.monotonic() + wait
+
+        with self._event_cond:
+            while True:
+                rows = self._conn.execute(
+                    "SELECT * FROM bridge_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+                    (since, capped_limit),
+                ).fetchall()
+                if rows or wait <= 0.0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._event_cond.wait(timeout=remaining)
+
+            meta = self._conn.execute(
+                "SELECT MIN(seq) AS oldest_seq, MAX(seq) AS latest_seq FROM bridge_events"
+            ).fetchone()
+            oldest_seq = int(meta["oldest_seq"]) if meta and meta["oldest_seq"] is not None else None
+            latest_seq = int(meta["latest_seq"]) if meta and meta["latest_seq"] is not None else 0
+            truncated = bool(since > 0 and oldest_seq is not None and since < (oldest_seq - 1))
+            return {
+                "events": [self._row_to_event(r) for r in rows],
+                "latest_seq": latest_seq,
+                "oldest_seq": oldest_seq,
+                "truncated": truncated,
+            }
+
+    def claim(
+        self,
+        *,
+        message_id: str,
+        decision: str,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+        allow_escalate_from: str | None = None,
+        now: float | None = None,
+    ) -> tuple[bool, int, dict[str, Any]]:
+        mid = validate_path_token(message_id, field_name="message_id")
+        if decision not in VALID_CLAIM_DECISIONS:
+            raise ValueError(f"decision must be one of {sorted(VALID_CLAIM_DECISIONS)}")
+        if extra is None:
+            extra_obj: dict[str, Any] = {}
+        elif isinstance(extra, dict):
+            extra_obj = extra
+        else:
+            raise ValueError("extra must be a JSON object")
+        extra_json = json.dumps(extra_obj, ensure_ascii=False)
+        if len(extra_json.encode("utf-8")) > MAX_EXTRA_BYTES:
+            raise ValueError(f"extra exceeds max size ({MAX_EXTRA_BYTES} bytes)")
+
+        ts = self._clock() if now is None else float(now)
+        initial_state = "completed" if decision in {"silent", "blocked"} else "open"
+        completed_at = ts if initial_state == "completed" else None
+
+        with self._lock:
+            self.prune_expired(now=ts)
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bridge_claims (
+                            message_id, decision, state, owner, reason, extra_json,
+                            created_at, updated_at, completed_at, sent_message_ids_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            mid,
+                            decision,
+                            initial_state,
+                            owner,
+                            reason,
+                            extra_json,
+                            ts,
+                            ts,
+                            completed_at,
+                            None,
+                        ),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM bridge_claims WHERE message_id = ?",
+                        (mid,),
+                    ).fetchone()
+                    self._conn.execute("COMMIT")
+                    return True, 201, self._row_to_claim(row)
+
+                # Atomic one-way escalation fast -> escalated when explicitly requested.
+                if (
+                    allow_escalate_from == "fast"
+                    and decision == "escalated"
+                    and existing["decision"] == "fast"
+                    and existing["state"] == "open"
+                ):
+                    merged_extra = json.loads(existing["extra_json"] or "{}")
+                    if extra_obj:
+                        merged_extra.update(extra_obj)
+                    merged_json = json.dumps(merged_extra, ensure_ascii=False)
+                    if len(merged_json.encode("utf-8")) > MAX_EXTRA_BYTES:
+                        raise ValueError(f"merged extra exceeds max size ({MAX_EXTRA_BYTES} bytes)")
+                    self._conn.execute(
+                        """
+                        UPDATE bridge_claims
+                        SET decision = ?, owner = ?, reason = ?, extra_json = ?, updated_at = ?
+                        WHERE message_id = ?
+                        """,
+                        (
+                            "escalated",
+                            owner if owner is not None else existing["owner"],
+                            reason if reason is not None else existing["reason"],
+                            merged_json,
+                            ts,
+                            mid,
+                        ),
+                    )
+                    row = self._conn.execute(
+                        "SELECT * FROM bridge_claims WHERE message_id = ?",
+                        (mid,),
+                    ).fetchone()
+                    self._conn.execute("COMMIT")
+                    return True, 200, self._row_to_claim(row)
+
+                self._conn.execute("COMMIT")
+                return False, 409, self._row_to_claim(existing)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_claim(self, message_id: str) -> dict[str, Any] | None:
+        mid = validate_path_token(message_id, field_name="message_id")
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bridge_claims WHERE message_id = ?",
+                (mid,),
+            ).fetchone()
+            return self._row_to_claim(row) if row is not None else None
+
+    def list_claims(
+        self,
+        *,
+        state: str | None = None,
+        decision: str | None = None,
+        stale_seconds: float | None = None,
+        limit: int = 100,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        ts = self._clock() if now is None else float(now)
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state:
+            clauses.append("state = ?")
+            params.append(state)
+        if decision:
+            clauses.append("decision = ?")
+            params.append(decision)
+        if stale_seconds is not None:
+            clauses.append("updated_at <= ?")
+            params.append(ts - float(stale_seconds))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM bridge_claims {where} ORDER BY updated_at ASC LIMIT ?",
+                params,
+            ).fetchall()
+            return [self._row_to_claim(r) for r in rows]
+
+    def complete_claim(
+        self,
+        message_id: str,
+        *,
+        sent_message_ids: list[str] | None = None,
+        owner: str | None = None,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        mid = validate_path_token(message_id, field_name="message_id")
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                merged_sent = sent_message_ids
+                if merged_sent is None and existing["sent_message_ids_json"]:
+                    merged_sent = json.loads(existing["sent_message_ids_json"])
+                self._conn.execute(
+                    """
+                    UPDATE bridge_claims
+                    SET state = 'completed',
+                        owner = COALESCE(?, owner),
+                        reason = COALESCE(?, reason),
+                        updated_at = ?,
+                        completed_at = COALESCE(completed_at, ?),
+                        sent_message_ids_json = ?
+                    WHERE message_id = ?
+                    """,
+                    (
+                        owner,
+                        reason,
+                        ts,
+                        ts,
+                        json.dumps(merged_sent, ensure_ascii=False) if merged_sent is not None else None,
+                        mid,
+                    ),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return self._row_to_claim(row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def mark_sent_claim(
+        self,
+        origin_message_id: str,
+        *,
+        sent_message_ids: list[str],
+        owner: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        mid = validate_path_token(origin_message_id, field_name="origin_message_id")
+        ts = self._clock() if now is None else float(now)
+        sent_json = json.dumps(list(sent_message_ids), ensure_ascii=False)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bridge_claims (
+                            message_id, decision, state, owner, reason, extra_json,
+                            created_at, updated_at, completed_at, sent_message_ids_json
+                        ) VALUES (?, 'fast', 'completed', ?, 'direct_send', '{}', ?, ?, ?, ?)
+                        """,
+                        (mid, owner or "direct", ts, ts, ts, sent_json),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        UPDATE bridge_claims
+                        SET state = 'completed',
+                            updated_at = ?,
+                            completed_at = COALESCE(completed_at, ?),
+                            sent_message_ids_json = ?
+                        WHERE message_id = ?
+                        """,
+                        (ts, ts, sent_json, mid),
+                    )
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return self._row_to_claim(row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def get_reaction(self, message_id: str, emoji_type: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM bridge_reactions WHERE message_id = ? AND emoji_type = ?",
+                (message_id, emoji_type),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "message_id": row["message_id"],
+                "emoji_type": row["emoji_type"],
+                "reaction_id": row["reaction_id"],
+                "created_at": round(float(row["created_at"]), 3),
+            }
+
+    def record_reaction(
+        self,
+        message_id: str,
+        emoji_type: str,
+        *,
+        reaction_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            self.prune_expired(now=ts)
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO bridge_reactions (
+                    message_id, emoji_type, reaction_id, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (message_id, emoji_type, reaction_id, ts),
+            )
+
+    def stats(self, *, stale_escalated_seconds: float = 120.0, now: float | None = None) -> dict[str, int]:
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            latest_seq = self._conn.execute("SELECT COALESCE(MAX(seq), 0) FROM bridge_events").fetchone()[0]
+            open_claims = self._conn.execute(
+                "SELECT COUNT(*) FROM bridge_claims WHERE state = 'open'"
+            ).fetchone()[0]
+            stale_escalated = self._conn.execute(
+                "SELECT COUNT(*) FROM bridge_claims WHERE state = 'open' AND decision = 'escalated' AND updated_at <= ?",
+                (ts - stale_escalated_seconds,),
+            ).fetchone()[0]
+            return {
+                "latest_seq": int(latest_seq),
+                "open_claims": int(open_claims),
+                "stale_escalated_claims": int(stale_escalated),
+            }
+
+
+# ---------------------------------------------------------------------------
+# Feishu REST API Client (in-process token cache + fresh-session 1x retry)
+# ---------------------------------------------------------------------------
+
+
+class FeishuBridgeApi:
+    """Thread-safe Feishu OpenAPI client owning `APP_SECRET` inside Bridge."""
+
+    def __init__(
+        self,
+        app_id: str,
+        app_secret: str,
+        *,
+        api_base: str = FEISHU_API_BASE,
+        session_factory: Callable[[], requests.Session] | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.app_id = app_id
+        self._app_secret = app_secret
+        self.api_base = api_base.rstrip("/")
+        self._session_factory = session_factory or requests.Session
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._session: requests.Session = self._session_factory()
+        self._tenant_token: str | None = None
+        self._token_expires_at: float = 0.0
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
+    def _reset_session(self) -> requests.Session:
+        with self._lock:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+            self._session = self._session_factory()
+            return self._session
+
+    def _get_session(self) -> requests.Session:
+        with self._lock:
+            return self._session
+
+    def _invalidate_token(self) -> None:
+        with self._lock:
+            self._tenant_token = None
+            self._token_expires_at = 0.0
+
+    def get_tenant_access_token(self, *, force_refresh: bool = False) -> str:
+        now = self._clock()
+        with self._lock:
+            if not force_refresh and self._tenant_token and now < self._token_expires_at:
+                return self._tenant_token
+
+        url = f"{self.api_base}/open-apis/auth/v3/tenant_access_token/internal"
+        body = {"app_id": self.app_id, "app_secret": self._app_secret}
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            sess = self._get_session() if attempt == 0 else self._reset_session()
+            try:
+                resp = sess.post(url, json=body, timeout=15.0)
+                data = resp.json()
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                last_exc = exc
+                logger.warning("feishu_bridge_token_retry attempt=%s err=%s", attempt + 1, type(exc).__name__)
+                continue
+            code = data.get("code")
+            if code != 0 or not data.get("tenant_access_token"):
+                msg = str(data.get("msg") or "failed to fetch tenant_access_token")
+                logger.warning("feishu_bridge_api_error path=/auth/v3/tenant_access_token code=%s msg=%s", code, msg)
+                raise BridgeFeishuError(code, msg, request_id=resp.headers.get("X-Tt-Logid"))
+            token = str(data["tenant_access_token"])
+            expire = max(60, int(data.get("expire", 7200)))
+            with self._lock:
+                self._tenant_token = token
+                self._token_expires_at = self._clock() + max(30, expire - 120)
+            return token
+        raise BridgeError(f"failed to obtain tenant_access_token after retry: {last_exc}")
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 15.0,
+        allow_error_codes: frozenset[int] = frozenset(),
+    ) -> dict[str, Any]:
+        url = f"{self.api_base}{path}"
+        token_retried = False
+        net_retried = False
+        while True:
+            token = self.get_tenant_access_token(force_refresh=token_retried)
+            headers = {"Authorization": f"Bearer {token}"}
+            sess = self._get_session()
+            try:
+                resp = sess.request(
+                    method,
+                    url,
+                    headers=headers,
+                    params=params,
+                    json=json_body,
+                    timeout=timeout,
+                )
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                if not net_retried:
+                    net_retried = True
+                    logger.warning(
+                        "feishu_bridge_fresh_session_retry method=%s path=%s err=%s",
+                        method, path, type(exc).__name__,
+                    )
+                    self._reset_session()
+                    continue
+                raise BridgeError(f"Feishu request failed after fresh-session retry ({path}): {exc}") from exc
+
+            request_id = resp.headers.get("X-Tt-Logid")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                logger.warning(
+                    "feishu_bridge_non_json_response method=%s path=%s status=%s request_id=%s",
+                    method, path, resp.status_code, request_id,
+                )
+                raise BridgeFeishuError(
+                    None,
+                    f"non-JSON response (HTTP {resp.status_code})",
+                    request_id=request_id,
+                ) from exc
+
+            code = payload.get("code")
+            if code in _FEISHU_TOKEN_EXPIRED_CODES and not token_retried:
+                self._invalidate_token()
+                token_retried = True
+                continue
+            if code != 0 and code not in allow_error_codes:
+                msg = str(payload.get("msg") or "unknown Feishu API error")
+                logger.warning(
+                    "feishu_bridge_api_error method=%s path=%s code=%s msg=%s request_id=%s",
+                    method, path, code, msg, request_id,
+                )
+                raise BridgeFeishuError(code, msg, request_id=request_id)
+            return payload
+
+    def get_bot_info(self) -> dict[str, Any]:
+        payload = self._request_json("GET", "/open-apis/bot/v3/info", timeout=10.0)
+        return payload.get("bot") if isinstance(payload.get("bot"), dict) else {}
+
+    def _send_single_chunk(
+        self,
+        *,
+        chat_id: str,
+        msg_type: str,
+        content_json: str,
+        chunk_uuid: str,
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        fallback_plain_text: str | None = None,
+    ) -> str:
+        if reply_to_message_id:
+            body: dict[str, Any] = {
+                "msg_type": msg_type,
+                "content": content_json,
+                "uuid": chunk_uuid,
+            }
+            if reply_in_thread:
+                body["reply_in_thread"] = True
+            try:
+                payload = self._request_json(
+                    "POST",
+                    f"/open-apis/im/v1/messages/{quote(reply_to_message_id, safe='')}/reply",
+                    json_body=body,
+                )
+                mid = ((payload.get("data") or {}).get("message_id"))
+                if mid:
+                    return str(mid)
+            except BridgeFeishuError as exc:
+                logger.warning(
+                    "feishu_bridge_reply_fallback reply_to=%s code=%s msg=%s",
+                    reply_to_message_id, exc.code, exc.msg,
+                )
+                # Synchronous Feishu rejection on quote-reply (e.g. recalled source):
+                # fall back once to create message with deterministic :reply-fallback uuid.
+                fb_uuid = derive_reply_fallback_uuid(chunk_uuid)
+                payload = self._request_json(
+                    "POST",
+                    "/open-apis/im/v1/messages",
+                    params={"receive_id_type": "chat_id"},
+                    json_body={
+                        "receive_id": chat_id,
+                        "msg_type": msg_type,
+                        "content": content_json,
+                        "uuid": fb_uuid,
+                    },
+                )
+                mid = ((payload.get("data") or {}).get("message_id"))
+                if not mid:
+                    raise BridgeFeishuError(None, "missing message_id in Feishu fallback response")
+                return str(mid)
+
+        try:
+            payload = self._request_json(
+                "POST",
+                "/open-apis/im/v1/messages",
+                params={"receive_id_type": "chat_id"},
+                json_body={
+                    "receive_id": chat_id,
+                    "msg_type": msg_type,
+                    "content": content_json,
+                    "uuid": chunk_uuid,
+                },
+            )
+        except BridgeFeishuError:
+            if msg_type == "post" and fallback_plain_text:
+                plain_content = json.dumps({"text": strip_markdown_plain(fallback_plain_text)}, ensure_ascii=False)
+                fb_uuid = derive_reply_fallback_uuid(chunk_uuid)
+                payload = self._request_json(
+                    "POST",
+                    "/open-apis/im/v1/messages",
+                    params={"receive_id_type": "chat_id"},
+                    json_body={
+                        "receive_id": chat_id,
+                        "msg_type": "text",
+                        "content": plain_content,
+                        "uuid": fb_uuid,
+                    },
+                )
+            else:
+                raise
+
+        mid = ((payload.get("data") or {}).get("message_id"))
+        if not mid:
+            raise BridgeFeishuError(None, "missing message_id in Feishu send response")
+        return str(mid)
+
+    def send_message(
+        self,
+        *,
+        chat_id: str,
+        text: str,
+        base_uuid: str,
+        msg_type: str = "post",
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        mention_user_id: str | None = None,
+    ) -> dict[str, Any]:
+        if msg_type not in {"post", "text"}:
+            raise ValueError("msg_type must be 'post' or 'text'")
+        if mention_user_id is not None:
+            if not isinstance(mention_user_id, str) or not mention_user_id.startswith("ou_") or "," in mention_user_id:
+                raise ValueError(
+                    "mention_user_id must be a single application-scoped open_id starting with 'ou_' (L1 §1.2)"
+                )
+
+        chunks = chunk_markdown_text(text, MAX_FEISHU_POST_CHARS)
+        sent_ids: list[str] = []
+        for idx, chunk in enumerate(chunks):
+            chunk_uuid = derive_chunk_uuid(base_uuid, idx)
+            chunk_mention = mention_user_id if idx == 0 else None
+            if msg_type == "post":
+                content_json = build_human_reply_post(chunk, mention_user_id=chunk_mention)
+            else:
+                body_text = f'<at user_id="{chunk_mention}"></at> {chunk}' if chunk_mention else chunk
+                content_json = json.dumps({"text": body_text}, ensure_ascii=False)
+            mid = self._send_single_chunk(
+                chat_id=chat_id,
+                msg_type=msg_type,
+                content_json=content_json,
+                chunk_uuid=chunk_uuid,
+                reply_to_message_id=reply_to_message_id if (idx == 0 or reply_in_thread) else None,
+                reply_in_thread=reply_in_thread,
+                fallback_plain_text=chunk if msg_type == "post" else None,
+            )
+            sent_ids.append(mid)
+        return {"message_ids": sent_ids, "chunks": len(chunks), "uuid": base_uuid}
+
+    def add_reaction(self, message_id: str, emoji_type: str) -> dict[str, Any]:
+        mid = validate_path_token(message_id, field_name="message_id")
+        emoji = validate_path_token(emoji_type, field_name="emoji_type")
+        payload = self._request_json(
+            "POST",
+            f"/open-apis/im/v1/messages/{quote(mid, safe='')}/reactions",
+            json_body={"reaction_type": {"emoji_type": emoji}},
+            allow_error_codes=_FEISHU_REACTION_EXISTS_CODES,
+        )
+        already = payload.get("code") in _FEISHU_REACTION_EXISTS_CODES
+        reaction_id = ((payload.get("data") or {}).get("reaction_id"))
+        return {
+            "reaction_id": str(reaction_id) if reaction_id else None,
+            "already_exists": already,
+        }
+
+    def get_message(self, message_id: str) -> dict[str, Any]:
+        mid = validate_path_token(message_id, field_name="message_id")
+        payload = self._request_json(
+            "GET",
+            f"/open-apis/im/v1/messages/{quote(mid, safe='')}",
+        )
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    def list_messages(
+        self,
+        *,
+        chat_id: str,
+        page_size: int = 20,
+        sort_type: str = "ByCreateTimeDesc",
+        start_time: str | None = None,
+        end_time: str | None = None,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        cid = validate_path_token(chat_id, field_name="chat_id")
+        params: dict[str, Any] = {
+            "container_id_type": "chat",
+            "container_id": cid,
+            "page_size": max(1, min(int(page_size), 50)),
+            "sort_type": sort_type,
+        }
+        if start_time:
+            params["start_time"] = str(start_time)
+        if end_time:
+            params["end_time"] = str(end_time)
+        if page_token:
+            params["page_token"] = str(page_token)
+        payload = self._request_json("GET", "/open-apis/im/v1/messages", params=params)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    def download_message_resource(
+        self,
+        *,
+        message_id: str,
+        file_key: str,
+        resource_type: str = "image",
+        max_bytes: int = MAX_MEDIA_BYTES,
+    ) -> tuple[bytes, str]:
+        mid = validate_path_token(message_id, field_name="message_id")
+        fkey = validate_path_token(file_key, field_name="file_key")
+        if resource_type not in {"image", "file"}:
+            raise ValueError("type must be 'image' or 'file'")
+        path = f"/open-apis/im/v1/messages/{quote(mid, safe='')}/resources/{quote(fkey, safe='')}"
+        url = f"{self.api_base}{path}"
+        token_retried = False
+        net_retried = False
+        while True:
+            token = self.get_tenant_access_token(force_refresh=token_retried)
+            sess = self._get_session()
+            try:
+                resp = sess.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={"type": resource_type},
+                    stream=True,
+                    timeout=30.0,
+                )
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                if not net_retried:
+                    net_retried = True
+                    logger.warning("feishu_bridge_media_retry path=%s err=%s", path, type(exc).__name__)
+                    self._reset_session()
+                    continue
+                raise BridgeError(f"Feishu media download failed after retry: {exc}") from exc
+
+            ctype = (resp.headers.get("Content-Type") or "application/octet-stream").split(";", 1)[0].strip()
+            request_id = resp.headers.get("X-Tt-Logid")
+            if ctype == "application/json" or resp.status_code >= 400:
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    raise BridgeFeishuError(None, f"media HTTP {resp.status_code}", request_id=request_id)
+                code = payload.get("code")
+                if code in _FEISHU_TOKEN_EXPIRED_CODES and not token_retried:
+                    self._invalidate_token()
+                    token_retried = True
+                    continue
+                msg = str(payload.get("msg") or f"media HTTP {resp.status_code}")
+                logger.warning("feishu_bridge_media_error path=%s code=%s msg=%s", path, code, msg)
+                raise BridgeFeishuError(code, msg, request_id=request_id)
+
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                for piece in resp.iter_content(chunk_size=65536):
+                    if not piece:
+                        continue
+                    total += len(piece)
+                    if total > max_bytes:
+                        resp.close()
+                        raise ValueError(f"media resource exceeds max size ({max_bytes} bytes)")
+                    chunks.append(piece)
+            finally:
+                resp.close()
+            return b"".join(chunks), ctype
+
+
+# ---------------------------------------------------------------------------
+# Optional Webhook Push Dispatcher (best-effort; SQLite /events is always truth)
+# ---------------------------------------------------------------------------
+
+
+class _WebhookDispatcher:
+    def __init__(self, webhook_url: str, token_auth: BridgeTokenAuth) -> None:
+        parsed = urlparse(webhook_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"invalid --webhook-url: {webhook_url!r}")
+        self.webhook_url = webhook_url
+        self.token_auth = token_auth
+        self._queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=256)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="bridge-webhook", daemon=True)
+        self._thread.start()
+
+    def enqueue(self, event_record: dict[str, Any]) -> None:
+        if self._stop.is_set():
+            return
+        try:
+            self._queue.put_nowait(event_record)
+        except queue.Full:
+            logger.warning("bridge webhook queue full; host can catch up via GET /events seq=%s", event_record.get("seq"))
+
+    def _run(self) -> None:
+        sess = requests.Session()
+        parsed_host = (urlparse(self.webhook_url).hostname or "").strip().lower()
+        if parsed_host in {"127.0.0.1", "localhost", "::1"}:
+            sess.trust_env = False
+        try:
+            while not self._stop.is_set():
+                try:
+                    item = self._queue.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Bridge-Token": self.token_auth.current_token,
+                }
+                for attempt in range(3):
+                    try:
+                        resp = sess.post(self.webhook_url, json=item, headers=headers, timeout=5.0)
+                        if resp.status_code < 400:
+                            break
+                    except Exception as exc:
+                        if attempt == 2:
+                            logger.warning(
+                                "bridge webhook delivery failed seq=%s err=%s (catch up via GET /events)",
+                                item.get("seq"), type(exc).__name__,
+                            )
+                        else:
+                            time.sleep(0.5 * (attempt + 1))
+        finally:
+            sess.close()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._queue.put_nowait(None)
+        except queue.Full:
+            pass
+        self._thread.join(timeout=3.0)
+
+
+# ---------------------------------------------------------------------------
+# Local Loopback HTTP Server
+# ---------------------------------------------------------------------------
+
+
+class BridgeService:
+    """Core bridge controller combining Store, FeishuBridgeApi, Auth, and Receiver health."""
+
+    def __init__(
+        self,
+        *,
+        app_id: str,
+        store: BridgeStore,
+        api: FeishuBridgeApi,
+        auth: BridgeTokenAuth,
+        receiver_health_fn: Callable[[], dict[str, Any]] | None = None,
+        bot_open_id: str | None = None,
+        webhook_url: str | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.app_id = app_id
+        self.store = store
+        self.api = api
+        self.auth = auth
+        self._receiver_health_fn = receiver_health_fn
+        self.bot_open_id = bot_open_id
+        self._clock = clock or time.monotonic
+        self._started_at = self._clock()
+        self._webhook = _WebhookDispatcher(webhook_url, auth) if webhook_url else None
+
+    def close(self) -> None:
+        if self._webhook is not None:
+            self._webhook.close()
+
+    def ingest_raw_event(self, raw: dict[str, Any], *, event_type: str | None = None) -> tuple[dict[str, Any] | None, bool]:
+        record, inserted = self.store.record_event(raw, event_type=event_type)
+        if inserted and record is not None and self._webhook is not None:
+            self._webhook.enqueue(record)
+        return record, inserted
+
+    def health_payload(self) -> dict[str, Any]:
+        rx = (
+            self._receiver_health_fn()
+            if self._receiver_health_fn is not None
+            else {
+                "connected": False,
+                "failed": False,
+                "last_error": None,
+                "connected_since": None,
+                "last_event_at": None,
+            }
+        )
+        st = self.store.stats()
+        return {
+            "ok": bool(rx.get("connected") and not rx.get("failed")),
+            "version": BRIDGE_VERSION,
+            "app_id": self.app_id,
+            "bot_open_id": self.bot_open_id,
+            "uptime_seconds": round(max(0.0, self._clock() - self._started_at), 1),
+            # Exact 5 fields matching FeishuReceiver.health_snapshot()
+            "connected": bool(rx.get("connected", False)),
+            "failed": bool(rx.get("failed", False)),
+            "last_error": rx.get("last_error"),
+            "connected_since": rx.get("connected_since"),
+            "last_event_at": rx.get("last_event_at"),
+            "latest_seq": st["latest_seq"],
+            "open_claims": st["open_claims"],
+            "stale_escalated_claims": st["stale_escalated_claims"],
+        }
+
+    def handle_send(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        chat_id = validate_path_token(str(payload.get("chat_id") or ""), field_name="chat_id")
+        text = payload.get("text")
+        if not isinstance(text, str) or not text:
+            raise ValueError("text must be a non-empty string")
+        msg_type = str(payload.get("msg_type") or "post")
+        reply_to = payload.get("reply_to_message_id")
+        if reply_to is not None:
+            reply_to = validate_path_token(str(reply_to), field_name="reply_to_message_id")
+        reply_in_thread = bool(payload.get("reply_in_thread", False))
+        mention_user_id = payload.get("mention_user_id")
+        origin_mid = payload.get("origin_message_id")
+        idempotency_key = payload.get("idempotency_key")
+        explicit_uuid = payload.get("uuid")
+        owner = payload.get("owner")
+        strict_owner = bool(payload.get("strict_owner", False))
+
+        if origin_mid is not None and str(origin_mid).strip():
+            origin_mid = validate_path_token(str(origin_mid), field_name="origin_message_id")
+            base_uuid = derive_reply_uuid(self.app_id, origin_mid)
+            existing = self.store.get_claim(origin_mid)
+            if existing is not None:
+                if existing["state"] == "completed" and existing.get("sent_message_ids"):
+                    return 200, {
+                        "ok": True,
+                        "message_ids": existing["sent_message_ids"],
+                        "chunks": len(existing["sent_message_ids"]),
+                        "uuid": base_uuid,
+                        "deduped": True,
+                        "claim_completed": True,
+                    }
+                if strict_owner and owner and existing.get("owner") and existing["owner"] != owner:
+                    return 409, {
+                        "ok": False,
+                        "error": "claim_owner_mismatch",
+                        "claim": existing,
+                    }
+        elif idempotency_key is not None and str(idempotency_key).strip():
+            origin_mid = None
+            base_uuid = derive_send_uuid(self.app_id, str(idempotency_key).strip())
+        elif explicit_uuid is not None and str(explicit_uuid).strip():
+            origin_mid = None
+            base_uuid = str(UUID(str(explicit_uuid).strip()))
+        else:
+            raise ValueError("origin_message_id, idempotency_key, or uuid is required")
+
+        res = self.api.send_message(
+            chat_id=chat_id,
+            text=text,
+            base_uuid=base_uuid,
+            msg_type=msg_type,
+            reply_to_message_id=reply_to,
+            reply_in_thread=reply_in_thread,
+            mention_user_id=mention_user_id,
+        )
+        claim_completed = False
+        if origin_mid:
+            self.store.mark_sent_claim(
+                origin_mid,
+                sent_message_ids=res["message_ids"],
+                owner=str(owner) if owner else None,
+            )
+            claim_completed = True
+        return 200, {
+            "ok": True,
+            "message_ids": res["message_ids"],
+            "chunks": res["chunks"],
+            "uuid": res["uuid"],
+            "deduped": False,
+            "claim_completed": claim_completed,
+        }
+
+    def handle_react(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        mid = validate_path_token(str(payload.get("message_id") or ""), field_name="message_id")
+        emoji = validate_path_token(str(payload.get("emoji_type") or ""), field_name="emoji_type")
+        cached = self.store.get_reaction(mid, emoji)
+        if cached is not None:
+            return 200, {
+                "ok": True,
+                "message_id": mid,
+                "emoji_type": emoji,
+                "reaction_id": cached.get("reaction_id"),
+                "deduped": True,
+            }
+        res = self.api.add_reaction(mid, emoji)
+        self.store.record_reaction(mid, emoji, reaction_id=res.get("reaction_id"))
+        return 200, {
+            "ok": True,
+            "message_id": mid,
+            "emoji_type": emoji,
+            "reaction_id": res.get("reaction_id"),
+            "deduped": bool(res.get("already_exists", False)),
+        }
+
+
+class BridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, server_address: tuple[str, int], service: BridgeService) -> None:
+        self.service = service
+        super().__init__(server_address, _BridgeRequestHandler)
+
+
+class _BridgeRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        logger.debug("bridge_http %s", format % args)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, status: int, data: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _check_auth(self) -> bool:
+        svc: BridgeService = self.server.service  # type: ignore[attr-defined]
+        if not svc.auth.verify(self.headers.get("Authorization")):
+            self._send_json(401, {"ok": False, "error": "unauthorized"})
+            return False
+        return True
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw_len = self.headers.get("Content-Length")
+        if not raw_len:
+            return {}
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("invalid Content-Length") from exc
+        if length < 0 or length > MAX_HTTP_BODY_BYTES:
+            raise ValueError(f"request body exceeds max size ({MAX_HTTP_BODY_BYTES} bytes)")
+        if length == 0:
+            return {}
+        raw = self.rfile.read(length)
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON body must be an object")
+        return parsed
+
+    def do_GET(self) -> None:  # noqa: N802
+        if not self._check_auth():
+            return
+        svc: BridgeService = self.server.service  # type: ignore[attr-defined]
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        qs = parse_qs(parsed.query)
+
+        def _q(name: str, default: str | None = None) -> str | None:
+            vals = qs.get(name)
+            return vals[0] if vals else default
+
+        try:
+            if path == "/health":
+                self._send_json(200, svc.health_payload())
+                return
+
+            if path == "/events":
+                since_id = int(_q("since_id", "0") or "0")
+                limit = int(_q("limit", "50") or "50")
+                wait_seconds = float(_q("wait_seconds", "0") or "0")
+                data = svc.store.list_events(since_id=since_id, limit=limit, wait_seconds=wait_seconds)
+                self._send_json(200, data)
+                return
+
+            if path == "/claims":
+                stale_raw = _q("stale_seconds")
+                stale_val = float(stale_raw) if stale_raw is not None else None
+                limit = int(_q("limit", "100") or "100")
+                items = svc.store.list_claims(
+                    state=_q("state"),
+                    decision=_q("decision"),
+                    stale_seconds=stale_val,
+                    limit=limit,
+                )
+                self._send_json(200, {"claims": items, "count": len(items)})
+                return
+
+            if path.startswith("/claims/"):
+                parts = [unquote(p) for p in path.strip("/").split("/")]
+                if len(parts) == 2:
+                    claim = svc.store.get_claim(parts[1])
+                    if claim is None:
+                        self._send_json(404, {"ok": False, "error": "claim_not_found"})
+                        return
+                    self._send_json(200, {"claim": claim})
+                    return
+
+            if path == "/messages":
+                chat_id = _q("chat_id")
+                if not chat_id:
+                    raise ValueError("chat_id query parameter is required")
+                page_size = int(_q("page_size", "20") or "20")
+                sort_type = _q("sort_type", "ByCreateTimeDesc") or "ByCreateTimeDesc"
+                data = svc.api.list_messages(
+                    chat_id=chat_id,
+                    page_size=page_size,
+                    sort_type=sort_type,
+                    start_time=_q("start_time"),
+                    end_time=_q("end_time"),
+                    page_token=_q("page_token"),
+                )
+                self._send_json(200, {"ok": True, "data": data})
+                return
+
+            if path.startswith("/messages/"):
+                parts = [unquote(p) for p in path.strip("/").split("/")]
+                if len(parts) == 2:
+                    data = svc.api.get_message(parts[1])
+                    self._send_json(200, {"ok": True, "data": data})
+                    return
+                if len(parts) == 4 and parts[2] == "resources":
+                    res_type = _q("type", "image") or "image"
+                    blob, ctype = svc.api.download_message_resource(
+                        message_id=parts[1],
+                        file_key=parts[3],
+                        resource_type=res_type,
+                    )
+                    self._send_bytes(200, blob, ctype)
+                    return
+
+            self._send_json(404, {"ok": False, "error": "not_found"})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "bad_request", "detail": str(exc)})
+        except BridgeFeishuError as exc:
+            self._send_json(exc.http_status, exc.to_payload())
+        except Exception as exc:
+            logger.exception("bridge GET %s failed", path)
+            self._send_json(500, {"ok": False, "error": "internal_error", "detail": str(exc)})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if not self._check_auth():
+            return
+        svc: BridgeService = self.server.service  # type: ignore[attr-defined]
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+
+        try:
+            body = self._read_json_body()
+
+            if path == "/claim":
+                claimed, status, claim_obj = svc.store.claim(
+                    message_id=str(body.get("message_id") or ""),
+                    decision=str(body.get("decision") or ""),
+                    owner=body.get("owner"),
+                    reason=body.get("reason"),
+                    extra=body.get("extra"),
+                    allow_escalate_from=body.get("allow_escalate_from"),
+                )
+                self._send_json(status, {"claimed": claimed, "claim": claim_obj})
+                return
+
+            if path.startswith("/claims/"):
+                parts = [unquote(p) for p in path.strip("/").split("/")]
+                if len(parts) == 3 and parts[2] == "complete":
+                    sent_ids = body.get("sent_message_ids")
+                    if sent_ids is not None and not isinstance(sent_ids, list):
+                        raise ValueError("sent_message_ids must be a list of strings")
+                    completed = svc.store.complete_claim(
+                        parts[1],
+                        sent_message_ids=[str(x) for x in sent_ids] if sent_ids is not None else None,
+                        owner=body.get("owner"),
+                        reason=body.get("reason"),
+                    )
+                    if completed is None:
+                        self._send_json(404, {"ok": False, "error": "claim_not_found"})
+                        return
+                    self._send_json(200, {"ok": True, "claim": completed})
+                    return
+
+            if path == "/send":
+                status, res = svc.handle_send(body)
+                self._send_json(status, res)
+                return
+
+            if path == "/react":
+                status, res = svc.handle_react(body)
+                self._send_json(status, res)
+                return
+
+            self._send_json(404, {"ok": False, "error": "not_found"})
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": "bad_request", "detail": str(exc)})
+        except BridgeFeishuError as exc:
+            self._send_json(exc.http_status, exc.to_payload())
+        except Exception as exc:
+            logger.exception("bridge POST %s failed", path)
+            self._send_json(500, {"ok": False, "error": "internal_error", "detail": str(exc)})
+
+
+# ---------------------------------------------------------------------------
+# Thin Local Client (`BridgeClient`) for CLI & Host Scripts
+# ---------------------------------------------------------------------------
+
+
+class BridgeClient:
+    """Thin loopback HTTP client reading `bridge.addr` + `bridge.token` from `state_dir`."""
+
+    def __init__(
+        self,
+        *,
+        state_dir: str | Path | None = None,
+        base_url: str | None = None,
+        token: str | None = None,
+        token_file: str | Path | None = None,
+    ) -> None:
+        resolved_state = Path(state_dir).expanduser().resolve() if state_dir else None
+        if base_url:
+            self.base_url = base_url.rstrip("/")
+        elif resolved_state and (resolved_state / "bridge.addr").is_file():
+            self.base_url = (resolved_state / "bridge.addr").read_text(encoding="utf-8").strip().rstrip("/")
+        else:
+            self.base_url = f"http://{DEFAULT_BRIDGE_HOST}:{DEFAULT_BRIDGE_PORT}"
+
+        if token:
+            self._token = token.strip()
+        else:
+            tpath = (
+                Path(token_file).expanduser().resolve()
+                if token_file
+                else (resolved_state / "bridge.token" if resolved_state else None)
+            )
+            if tpath is None or not tpath.is_file():
+                raise FileNotFoundError(
+                    "bridge token file not found (pass --state-dir or --token-file)"
+                )
+            self._token = tpath.read_text(encoding="utf-8").strip()
+        self._session = requests.Session()
+        # Loopback traffic must never traverse an outbound corporate HTTP_PROXY.
+        self._session.trust_env = False
+
+    def close(self) -> None:
+        self._session.close()
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+    def request_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: float = 35.0,
+    ) -> tuple[int, dict[str, Any]]:
+        resp = self._session.request(
+            method,
+            f"{self.base_url}{path}",
+            headers=self._headers(),
+            params=params,
+            json=json_body,
+            timeout=timeout,
+        )
+        return resp.status_code, resp.json()
+
+    def health(self) -> tuple[int, dict[str, Any]]:
+        return self.request_json("GET", "/health", timeout=10.0)
+
+    def events(
+        self,
+        *,
+        since_id: int = 0,
+        limit: int = 50,
+        wait_seconds: float = 0.0,
+    ) -> tuple[int, dict[str, Any]]:
+        timeout = max(15.0, float(wait_seconds) + 15.0)
+        return self.request_json(
+            "GET",
+            "/events",
+            params={"since_id": since_id, "limit": limit, "wait_seconds": wait_seconds},
+            timeout=timeout,
+        )
+
+    def claim(
+        self,
+        *,
+        message_id: str,
+        decision: str,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+        allow_escalate_from: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "message_id": message_id,
+            "decision": decision,
+            "owner": owner,
+            "reason": reason,
+            "extra": extra,
+            "allow_escalate_from": allow_escalate_from,
+        }
+        return self.request_json("POST", "/claim", json_body=body, timeout=15.0)
+
+    def get_claim(self, message_id: str) -> tuple[int, dict[str, Any]]:
+        return self.request_json("GET", f"/claims/{quote(message_id, safe='')}", timeout=15.0)
+
+    def list_claims(
+        self,
+        *,
+        state: str | None = None,
+        decision: str | None = None,
+        stale_seconds: float | None = None,
+        limit: int = 100,
+    ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, Any] = {"limit": limit}
+        if state:
+            params["state"] = state
+        if decision:
+            params["decision"] = decision
+        if stale_seconds is not None:
+            params["stale_seconds"] = stale_seconds
+        return self.request_json("GET", "/claims", params=params, timeout=15.0)
+
+    def complete_claim(
+        self,
+        message_id: str,
+        *,
+        sent_message_ids: list[str] | None = None,
+        owner: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {}
+        if sent_message_ids is not None:
+            body["sent_message_ids"] = sent_message_ids
+        if owner is not None:
+            body["owner"] = owner
+        if reason is not None:
+            body["reason"] = reason
+        return self.request_json(
+            "POST",
+            f"/claims/{quote(message_id, safe='')}/complete",
+            json_body=body,
+            timeout=15.0,
+        )
+
+    def send(
+        self,
+        *,
+        chat_id: str,
+        text: str,
+        msg_type: str = "post",
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        mention_user_id: str | None = None,
+        origin_message_id: str | None = None,
+        idempotency_key: str | None = None,
+        uuid: str | None = None,
+        owner: str | None = None,
+        strict_owner: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "msg_type": msg_type,
+            "reply_to_message_id": reply_to_message_id,
+            "reply_in_thread": reply_in_thread,
+            "mention_user_id": mention_user_id,
+            "origin_message_id": origin_message_id,
+            "idempotency_key": idempotency_key,
+            "uuid": uuid,
+            "owner": owner,
+            "strict_owner": strict_owner,
+        }
+        return self.request_json("POST", "/send", json_body=body, timeout=30.0)
+
+    def react(self, *, message_id: str, emoji_type: str) -> tuple[int, dict[str, Any]]:
+        return self.request_json(
+            "POST",
+            "/react",
+            json_body={"message_id": message_id, "emoji_type": emoji_type},
+            timeout=15.0,
+        )
+
+    def get_message(self, message_id: str) -> tuple[int, dict[str, Any]]:
+        return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=15.0)
+
+    def list_messages(
+        self,
+        *,
+        chat_id: str,
+        page_size: int = 20,
+        sort_type: str = "ByCreateTimeDesc",
+        start_time: str | None = None,
+        end_time: str | None = None,
+        page_token: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, Any] = {
+            "chat_id": chat_id,
+            "page_size": page_size,
+            "sort_type": sort_type,
+        }
+        if start_time:
+            params["start_time"] = start_time
+        if end_time:
+            params["end_time"] = end_time
+        if page_token:
+            params["page_token"] = page_token
+        return self.request_json("GET", "/messages", params=params, timeout=20.0)
+
+    def download_media(
+        self,
+        *,
+        message_id: str,
+        file_key: str,
+        resource_type: str = "image",
+    ) -> tuple[int, bytes, str]:
+        resp = self._session.get(
+            f"{self.base_url}/messages/{quote(message_id, safe='')}/resources/{quote(file_key, safe='')}",
+            headers=self._headers(),
+            params={"type": resource_type},
+            timeout=35.0,
+        )
+        ctype = resp.headers.get("Content-Type", "application/octet-stream")
+        return resp.status_code, resp.content, ctype
+
+
+# ---------------------------------------------------------------------------
+# Offline Fixture Self-Test Runner
+# ---------------------------------------------------------------------------
+
+
+def run_bridge_fixture_selftest() -> dict[str, Any]:
+    """Run all 11 offline synthetic fixtures through an isolated BridgeStore."""
+    now = time.time()
+    fixtures = build_synthetic_bridge_fixtures(now=now)
+    results: list[dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="feishu-bridge-selftest-") as tmp:
+        store = BridgeStore(Path(tmp) / "bridge.db", stale_seconds=DEFAULT_STALE_SECONDS, clock=lambda: now)
+        try:
+            for case in fixtures:
+                recorded: list[dict[str, Any]] = []
+                deduped_ok = True
+                for raw in case["events"]:
+                    rec, inserted = store.record_event(raw, event_type=case["event_type"], now=now)
+                    _, inserted_dup = store.record_event(raw, event_type=case["event_type"], now=now)
+                    if not inserted or inserted_dup or rec is None:
+                        deduped_ok = False
+                    if rec is not None:
+                        recorded.append(rec)
+                stale_match = all(r["stale"] is case["expected_stale"] for r in recorded)
+                create_ms_ok = (
+                    all(isinstance(r["create_time_ms"], int) for r in recorded)
+                    if case["event_type"] == "im.message.receive_v1"
+                    else True
+                )
+                passed = bool(recorded) and deduped_ok and stale_match and create_ms_ok
+                results.append({
+                    "id": case["id"],
+                    "description": case["description"],
+                    "events_ingested": len(recorded),
+                    "expected_host_action": case["expected_host_action"],
+                    "expected_stale": case["expected_stale"],
+                    "passed": passed,
+                })
+        finally:
+            store.close()
+    all_passed = all(r["passed"] for r in results)
+    return {
+        "ok": all_passed,
+        "total_cases": len(results),
+        "passed_cases": sum(1 for r in results if r["passed"]),
+        "results": results,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Daemon Entrypoint (`feishu-at bridge serve`)
+# ---------------------------------------------------------------------------
+
+
+def serve_bridge(
+    *,
+    env_file: str | Path,
+    state_dir: str | Path,
+    env_prefix: str = "FEISHU_",
+    host: str = DEFAULT_BRIDGE_HOST,
+    port: int = DEFAULT_BRIDGE_PORT,
+    retention_hours: float = DEFAULT_RETENTION_HOURS,
+    stale_seconds: float = DEFAULT_STALE_SECONDS,
+    webhook_url: str | None = None,
+) -> int:
+    """Run the resident `feishu-at bridge` daemon (Feishu WS + loopback HTTP)."""
+    import lark_oapi as lark
+    from .receiver import FeishuReceiver
+
+    bind_host = validate_bind_host(host)
+    state = ensure_private_dir(state_dir)
+    app_id, app_secret = load_bridge_credentials(env_file, env_prefix=env_prefix)
+
+    lock = BridgeProcessLock(state)
+    lock.acquire()
+    store = BridgeStore(
+        state / "bridge.db",
+        retention_hours=retention_hours,
+        stale_seconds=stale_seconds,
+    )
+    auth = BridgeTokenAuth(state / "bridge.token")
+    api = FeishuBridgeApi(app_id, app_secret)
+    bot_open_id: str | None = None
+    try:
+        info = api.get_bot_info()
+        bot_open_id = info.get("open_id") or None
+    except Exception as exc:
+        logger.warning("bridge startup bot_info lookup failed (non-fatal): %s", exc)
+
+    stop = threading.Event()
+    receiver_ref: dict[str, Any] = {"rx": None}
+
+    def _rx_health() -> dict[str, Any]:
+        rx = receiver_ref["rx"]
+        if rx is None:
+            return {
+                "connected": False,
+                "failed": False,
+                "last_error": None,
+                "connected_since": None,
+                "last_event_at": None,
+            }
+        return rx.health_snapshot()
+
+    service = BridgeService(
+        app_id=app_id,
+        store=store,
+        api=api,
+        auth=auth,
+        receiver_health_fn=_rx_health,
+        bot_open_id=bot_open_id,
+        webhook_url=webhook_url,
+    )
+
+    httpd = BridgeHTTPServer((bind_host, int(port)), service)
+    actual_port = httpd.server_address[1]
+    addr_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    write_private_text(state / "bridge.addr", f"http://{addr_host}:{actual_port}\n")
+
+    def _on_stop(*_: Any) -> None:
+        stop.set()
+
+    def _on_sighup(*_: Any) -> None:
+        if auth.reload(force=True):
+            logger.info("bridge token reloaded via SIGHUP (60s grace window active)")
+
+    signal.signal(signal.SIGINT, _on_stop)
+    signal.signal(signal.SIGTERM, _on_stop)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _on_sighup)
+
+    def _on_message(data: Any) -> None:
+        try:
+            raw = json.loads(lark.JSON.marshal(data))
+            rec, inserted = service.ingest_raw_event(raw, event_type="im.message.receive_v1")
+            if rec is not None:
+                logger.info(
+                    "bridge_event seq=%s inserted=%s type=%s message_id=%s chat_type=%s stale=%s",
+                    rec["seq"], inserted, rec["event_type"], rec["message_id"], rec["chat_type"], rec["stale"],
+                )
+        except Exception:
+            logger.exception("bridge message callback failed")
+
+    def _on_bot_added(data: Any) -> None:
+        try:
+            raw = json.loads(lark.JSON.marshal(data))
+            rec, inserted = service.ingest_raw_event(raw, event_type="im.chat.member.bot.added_v1")
+            if rec is not None:
+                logger.info(
+                    "bridge_event seq=%s inserted=%s type=im.chat.member.bot.added_v1 chat_id=%s",
+                    rec["seq"], inserted, rec["chat_id"],
+                )
+        except Exception:
+            logger.exception("bridge bot_added callback failed")
+
+    def _on_reaction(data: Any) -> None:
+        try:
+            raw = json.loads(lark.JSON.marshal(data))
+            service.ingest_raw_event(raw, event_type="im.message.reaction.created_v1")
+        except Exception:
+            logger.exception("bridge reaction callback failed")
+
+    http_thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.5}, daemon=True)
+    http_thread.start()
+    logger.info(
+        "feishu-at bridge v%s listening on http://%s:%s app_id=%s state=%s",
+        BRIDGE_VERSION, addr_host, actual_port, app_id, state,
+    )
+
+    try:
+        with FeishuReceiver(
+            app_id,
+            app_secret,
+            _on_message,
+            on_reaction_created=_on_reaction,
+            on_bot_added=_on_bot_added,
+        ) as receiver:
+            receiver_ref["rx"] = receiver
+            deadline = time.monotonic() + 30.0
+            while not receiver.ready():
+                if receiver.failed.is_set() or stop.is_set() or time.monotonic() >= deadline:
+                    raise RuntimeError(
+                        f"bridge Feishu WebSocket did not become ready (last_error={receiver.last_error})"
+                    )
+                time.sleep(0.1)
+            logger.info("feishu-at bridge WebSocket connected app_id=%s bot_open_id=%s", app_id, bot_open_id)
+            while not stop.is_set():
+                if receiver.failed.is_set():
+                    raise RuntimeError(f"bridge Feishu WebSocket failed: {receiver.last_error}")
+                time.sleep(0.5)
+    finally:
+        receiver_ref["rx"] = None
+        httpd.shutdown()
+        httpd.server_close()
+        http_thread.join(timeout=5.0)
+        service.close()
+        api.close()
+        store.close()
+        lock.release()
+    return 0

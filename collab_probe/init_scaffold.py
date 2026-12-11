@@ -177,6 +177,70 @@ def render_systemd_unit(
     ])
 
 
+def render_bridge_systemd_unit(
+    *,
+    name: str,
+    python_exe: Path,
+    repo_root: Path,
+    env_file: Path,
+    state_dir: Path,
+    host: str = "127.0.0.1",
+    port: int = 18790,
+    env_prefix: str = "FEISHU_",
+    tz: str = "Asia/Shanghai",
+    proxy_env_file: Path | None = None,
+    require_proxy_env: bool = False,
+    system_unit: bool = True,
+    retention_hours: float = 24.0,
+    stale_seconds: float = 1800.0,
+    webhook_url: str | None = None,
+) -> str:
+    """Render a systemd unit for `feishu-at bridge serve` (system or user manager)."""
+    log_path = state_dir / "bridge.log"
+    proxy_path = proxy_env_file if proxy_env_file is not None else (state_dir / "proxy.env")
+    exec_parts = [
+        f"{python_exe} -m collab_probe bridge serve",
+        f"--env-file {env_file}",
+        f"--env-prefix {env_prefix}",
+        f"--state-dir {state_dir}",
+        f"--host {host}",
+        f"--port {int(port)}",
+        f"--retention-hours {retention_hours:g}",
+        f"--stale-seconds {stale_seconds:g}",
+    ]
+    if webhook_url:
+        exec_parts.append(f"--webhook-url {webhook_url}")
+    env_file_line = f"EnvironmentFile={proxy_path}" if require_proxy_env else f"EnvironmentFile=-{proxy_path}"
+    wanted_by = "multi-user.target" if system_unit else "default.target"
+    return "\n".join([
+        "[Unit]",
+        f"Description=Feishu Agent Collaboration L1 Bridge ({name})",
+        "After=network-online.target",
+        "Wants=network-online.target",
+        "StartLimitIntervalSec=300",
+        "StartLimitBurst=5",
+        "",
+        "[Service]",
+        "Type=simple",
+        f"WorkingDirectory={repo_root}",
+        f"ExecStart={' '.join(exec_parts)}",
+        "ExecReload=/bin/kill -HUP $MAINPID",
+        "Restart=on-failure",
+        "RestartSec=5",
+        "Environment=PYTHONUNBUFFERED=1",
+        f"Environment=TZ={tz}",
+        "# Proxy env file (chmod 0600, e.g. HTTPS_PROXY=... / NO_PROXY=127.0.0.1,localhost).",
+        "# Pass --require-proxy-env (no leading '-') on proxy-only hosts to fail fast if missing.",
+        env_file_line,
+        f"StandardOutput=append:{log_path}",
+        f"StandardError=append:{log_path}",
+        "",
+        "[Install]",
+        f"WantedBy={wanted_by}",
+        "",
+    ])
+
+
 def run_init_scaffold(
     *,
     agent: str,

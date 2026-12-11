@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.9-0F172A?style=flat-square" alt="v0.1.1.9" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.0-0F172A?style=flat-square" alt="v0.2.0" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -87,7 +87,8 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 ### 前置条件
 
 - **内置 L2 网关**：Python 3.12、[uv](https://docs.astral.sh/uv/)，以及本机已安装并登录的 `codex` / `agy` / `claude` CLI 之一；
-- **已有飞书通道的外部 Bot**：零 Python 依赖，只需具备飞书收发能力并按 L1 协议配置即可；
+- **无原生飞书通道的自治宿主（如 Meta Muse）**：直接运行 `feishu-at bridge`（`v0.2.0` 轻量回环 HTTP 传输桥，内置单 WS、代理、token 缓存、Long-Poll 事件流、SQLite 原子认领、统一 `uuid5` 单一出口与只读消息/图片代理）；
+- **已有飞书通道的外部 Bot（Hermes / OpenClaw 等）**：零 Python 依赖，只需保留原生通道并按 L1 协议配置即可；
 - **飞书环境**：一个可创建企业自建应用的飞书组织（或现成 Bot 凭据）。
 
 ### 一键提示词接入（自动分流）

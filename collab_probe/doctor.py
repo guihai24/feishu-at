@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Any, Callable
 from urllib.parse import quote
 from uuid import uuid4
@@ -377,7 +378,18 @@ def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[st
             if tok.startswith("-"):
                 j += 2 if "=" not in tok and tok in {"--config", "--agent", "--env-file", "--env-out", "--env-prefix", "--chat-id", "--wait-timeout", "--timeout", "--engine", "--name", "--desc", "--app-id", "--self-open-id", "--owner-open-id", "--state-dir", "--workspace", "--service", "--prompt"} else 1
                 continue
-            return ("feishu-at", tokens) if tok == "serve" else (None, tokens)
+            if tok == "serve":
+                return ("feishu-at", tokens)
+            if tok == "bridge":
+                k = j + 1
+                while k < len(rest):
+                    btok = rest[k]
+                    if btok.startswith("-"):
+                        k += 2 if "=" not in btok and btok in {"--env-file", "--env-prefix", "--state-dir", "--host", "--port", "--webhook-url", "--retention-hours", "--stale-seconds"} else 1
+                        continue
+                    return ("feishu-at-bridge", tokens) if btok == "serve" else (None, tokens)
+                return (None, tokens)
+            return (None, tokens)
         return None, tokens
 
     # 2. External frameworks (Hermes / OpenClaw): inspect argv tokens strictly, treating
@@ -502,18 +514,81 @@ def _tree_supervision_state(
     return "supervised" if daemon_files else "unsupervised"
 
 
+def _read_public_app_id_from_env(env_path: Path, prefix: str = "FEISHU_") -> str | None:
+    """Read ONLY the public `APP_ID` (`cli_...`) from an env file; never reads or returns `APP_SECRET`."""
+    try:
+        if not env_path.is_file():
+            return None
+        target_key = f"{prefix}APP_ID"
+        for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == target_key:
+                val = v.strip().strip('"').strip("'")
+                return val if val.startswith("cli_") else None
+    except Exception:
+        return None
+    return None
+
+
+def _read_raw_toml_agent_meta(cfg_resolved: Path, agent: str) -> tuple[str | None, str | None, str]:
+    """Lightweight TOML reader fallback when full `load_config()` fails validation.
+
+    Returns `(mode, public_app_id, credential_file)` without reading `APP_SECRET`.
+    """
+    try:
+        if not cfg_resolved.is_file():
+            return None, None, ""
+        data = tomllib.loads(cfg_resolved.read_text(encoding="utf-8"))
+        agents_tbl = data.get("agents")
+        if not isinstance(agents_tbl, dict):
+            return None, None, ""
+        section = agents_tbl.get(agent)
+        if not isinstance(section, dict):
+            return None, None, ""
+        mode = str(section.get("mode") or "").strip() or None
+        cred_file = str(section.get("credential_file") or "").strip()
+        cred_prefix = str(section.get("credential_prefix") or "FEISHU_").strip() or "FEISHU_"
+        raw_app = str(section.get("app_id") or "").strip()
+        app_id = raw_app if raw_app.startswith("cli_") else None
+        if not app_id and cred_file:
+            cp = Path(cred_file).expanduser()
+            if not cp.is_absolute():
+                cp = (cfg_resolved.parent / cp).resolve()
+            app_id = _read_public_app_id_from_env(cp, cred_prefix)
+        return mode, app_id, cred_file
+    except Exception:
+        return None, None, ""
+
+
 def _read_feishu_at_proc_app_id(cmd: str) -> str | None:
     """Safely extract public `app_id` from a running `feishu-at serve` process's `--config`/`--agent`."""
     m_cfg = re.search(r"--config(?:\s+|=)(\S+)", cmd)
     m_agent = re.search(r"--agent(?:\s+|=)([A-Za-z0-9_-]+)", cmd)
     if not m_cfg or not m_agent:
         return None
+    cfg_path = Path(m_cfg.group(1)).expanduser()
     try:
-        cfg = load_config(Path(m_cfg.group(1)).expanduser(), m_agent.group(1))
+        cfg = load_config(cfg_path, m_agent.group(1))
         app_id = (cfg.endpoint.app_id or "").strip()
-        return app_id if app_id.startswith("cli_") else None
+        if app_id.startswith("cli_"):
+            return app_id
     except Exception:
+        pass
+    _, fallback_app_id, _ = _read_raw_toml_agent_meta(cfg_path.resolve(), m_agent.group(1))
+    return fallback_app_id
+
+
+def _read_bridge_proc_app_id(cmd: str) -> str | None:
+    """Safely extract public `app_id` from a running `feishu-at bridge serve` process's `--env-file`."""
+    m_env = re.search(r"--env-file(?:\s+|=)(\S+)", cmd)
+    if not m_env:
         return None
+    m_prefix = re.search(r"--env-prefix(?:\s+|=)([A-Za-z0-9_]+)", cmd)
+    prefix = m_prefix.group(1) if m_prefix else "FEISHU_"
+    return _read_public_app_id_from_env(Path(m_env.group(1)).expanduser(), prefix)
 
 
 def _read_external_framework_app_id(
@@ -577,6 +652,7 @@ def scan_local_receivers(
     procs = lister()
     all_ppids = {pid: ppid for pid, ppid, _ in procs}
     feishu_at_procs: list[tuple[int, int, str]] = []
+    bridge_procs: list[tuple[int, int, str]] = []
     external_procs: dict[str, list[tuple[int, int, str]]] = {}
 
     for pid, ppid, cmd in procs:
@@ -585,6 +661,8 @@ def scan_local_receivers(
         kind, _ = _classify_process(cmd)
         if kind == "feishu-at":
             feishu_at_procs.append((pid, ppid, cmd))
+        elif kind == "feishu-at-bridge":
+            bridge_procs.append((pid, ppid, cmd))
         elif kind is not None:
             external_procs.setdefault(kind, []).append((pid, ppid, cmd))
 
@@ -595,6 +673,7 @@ def scan_local_receivers(
         cfg_str = str(cfg_resolved)
         cfg_mode: str | None = None
         cfg_cred_file: str = ""
+        config_parse_failed = False
         resolved_app_id = (target_app_id or "").strip() or None
         try:
             loaded_cfg = load_config(cfg_resolved, agent)
@@ -603,7 +682,12 @@ def scan_local_receivers(
             if not resolved_app_id:
                 resolved_app_id = (loaded_cfg.endpoint.app_id or "").strip() or None
         except Exception:
-            pass
+            config_parse_failed = True
+            raw_mode, raw_app_id, raw_cred = _read_raw_toml_agent_meta(cfg_resolved, agent)
+            cfg_mode = raw_mode
+            cfg_cred_file = raw_cred
+            if not resolved_app_id and raw_app_id:
+                resolved_app_id = raw_app_id
 
         matched: list[tuple[int, int, str]] = []
         for pid, ppid, cmd in feishu_at_procs:
@@ -619,21 +703,36 @@ def scan_local_receivers(
 
         trees = _collapse_process_trees(matched, all_ppids)
 
-        # Match external framework receivers by exact App ID (never by blind cross-agent flag),
-        # falling back to framework name/credential-path only when external app_id is unavailable on disk.
+        # Match external framework receivers by exact App ID (never by blind cross-agent flag).
+        # If config failed to parse and we still have no app_id, warn instead of fabricating a false FAIL.
         matching_ext: list[tuple[str, list[dict[str, Any]], str | None]] = []
+        unverified_ext: list[tuple[str, list[dict[str, Any]], str | None]] = []
         for fw, items in sorted(external_procs.items()):
             ext_trees = _collapse_process_trees(items, all_ppids)
             ext_app_id = _read_external_framework_app_id(fw, home=home, environ=environ)
             if resolved_app_id and ext_app_id:
                 is_same_app = ext_app_id == resolved_app_id
+                if is_same_app:
+                    matching_ext.append((fw, ext_trees, ext_app_id))
+            elif config_parse_failed and not resolved_app_id:
+                if fw in agent.lower() or (cfg_cred_file and f".{fw}" in cfg_cred_file.lower()):
+                    unverified_ext.append((fw, ext_trees, ext_app_id))
             else:
                 is_same_app = (
                     fw in agent.lower()
                     or (cfg_cred_file and f".{fw}" in cfg_cred_file.lower())
                 )
-            if is_same_app:
-                matching_ext.append((fw, ext_trees, ext_app_id))
+                if is_same_app:
+                    matching_ext.append((fw, ext_trees, ext_app_id))
+
+        if bridge_procs and resolved_app_id:
+            same_app_bridges = [
+                p for p in bridge_procs if _read_bridge_proc_app_id(p[2]) == resolved_app_id
+            ]
+            if same_app_bridges:
+                matching_ext.append(
+                    ("feishu-at-bridge", _collapse_process_trees(same_app_bridges, all_ppids), resolved_app_id)
+                )
 
         if cfg_mode == "native":
             ext_count = sum(len(et) for _, et, _ in matching_ext)
@@ -762,6 +861,25 @@ def scan_local_receivers(
             })
             return results
 
+        if unverified_ext:
+            ext_desc = "、".join(
+                f"{fw}(根 PID={[t['root_pid'] for t in et]})" for fw, et, _ in unverified_ext
+            )
+            results.append({
+                "name": "local_receivers",
+                "status": "warn",
+                "required": False,
+                "summary": (
+                    f"配置文件 {cfg_str} 无法解析且未能读取 App ID，无法确认是否与本机 {ext_desc} 冲突；"
+                    "请先修复配置并人工核实两者未使用同一 App ID"
+                ),
+                "details": {
+                    "config_parse_failed": True,
+                    "external_pids": [t["root_pid"] for _, et, _ in unverified_ext for t in et],
+                },
+            })
+            return results
+
         daemon_files = _has_user_daemon_file(
             home,
             plat,
@@ -829,9 +947,9 @@ def scan_local_receivers(
             })
         return results
 
-    # Standalone / external framework mode
+    # Standalone / external framework / bridge mode
     total_ext = sum(len(v) for v in external_procs.values())
-    if total_ext == 0 and not feishu_at_procs:
+    if total_ext == 0 and not feishu_at_procs and not bridge_procs:
         results.append({
             "name": "local_receivers",
             "status": "warn",
@@ -844,6 +962,9 @@ def scan_local_receivers(
     unsup_warnings: list[str] = []
     container_notes: list[str] = []
     detected_summary: dict[str, list[dict[str, Any]]] = {}
+    same_app_fail_entries: list[str] = []
+    target_aid = (target_app_id or "").strip() or None
+
     for fw, items in sorted(external_procs.items()):
         trees = _collapse_process_trees(items, all_ppids)
         daemon_files = _has_user_daemon_file(home, plat, (fw,))
@@ -863,6 +984,53 @@ def scan_local_receivers(
             unsup_warnings.append(f"{fw} 疑似未由系统守护托管（PID={bare_roots}，如前台或 nohup 裸跑），机器重启后会静默失联")
         if container_roots:
             container_notes.append(f"{fw}（PID={container_roots}）运行在容器内，守护由编排层负责，请确认已配置 restart=always")
+
+    if bridge_procs:
+        br_trees = _collapse_process_trees(bridge_procs, all_ppids)
+        br_daemons = _has_user_daemon_file(home, plat, ("bridge", "fac-bridge", "feishu-bridge"))
+        br_entries: list[dict[str, Any]] = []
+        app_to_pids: dict[str, list[int]] = {}
+        bare_roots = []
+        container_roots = []
+        for t in br_trees:
+            aid = _read_bridge_proc_app_id(t["cmd"])
+            br_entries.append({"root_pid": t["root_pid"], "pids": t["pids"], "app_id": aid})
+            if aid:
+                app_to_pids.setdefault(aid, []).append(t["root_pid"])
+            st = _tree_supervision_state(t, plat=plat, daemon_files=br_daemons, cgroup_reader=cg_read)
+            if st == "unsupervised":
+                bare_roots.append(t["root_pid"])
+            elif st == "container":
+                container_roots.append(t["root_pid"])
+        detected_summary["feishu-at-bridge"] = br_entries
+        for aid, pids in app_to_pids.items():
+            if len(pids) > 1:
+                same_app_fail_entries.append(f"feishu-at-bridge 同一 App ID（{aid}）存在 {len(pids)} 个实例（PID={pids}）")
+        if len(br_trees) > 1 and not app_to_pids:
+            dup_warnings.append(
+                f"feishu-at-bridge 检测到 {len(br_trees)} 个独立实例（PID={[t['root_pid'] for t in br_trees]}），请核实它们未使用同一个 App ID"
+            )
+        if bare_roots:
+            unsup_warnings.append(
+                f"feishu-at-bridge 疑似未由系统守护托管（PID={bare_roots}，如前台或 nohup 裸跑），机器重启后会静默失联"
+            )
+        if container_roots:
+            container_notes.append(
+                f"feishu-at-bridge（PID={container_roots}）运行在容器内，守护由编排层负责，请确认已配置 restart=always"
+            )
+        if target_aid and target_aid in app_to_pids:
+            # Also verify no feishu-at gateway or external framework shares this exact target_aid
+            for p_pid, _, p_cmd in feishu_at_procs:
+                if _read_feishu_at_proc_app_id(p_cmd) == target_aid:
+                    same_app_fail_entries.append(
+                        f"feishu-at-bridge(PID={app_to_pids[target_aid]}) 与 feishu-at serve(PID={p_pid}) 占用了同一 App ID（{target_aid}）"
+                    )
+            for fw, items in external_procs.items():
+                if _read_external_framework_app_id(fw, home=home, environ=environ) == target_aid:
+                    same_app_fail_entries.append(
+                        f"feishu-at-bridge(PID={app_to_pids[target_aid]}) 与 {fw} 占用了同一 App ID（{target_aid}）"
+                    )
+
     if feishu_at_procs:
         fat_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
         fat_entries: list[dict[str, Any]] = []
@@ -874,6 +1042,16 @@ def scan_local_receivers(
                 "agent": m_agent.group(1) if m_agent else "unknown",
             })
         detected_summary["feishu-at"] = fat_entries
+
+    if same_app_fail_entries:
+        results.append({
+            "name": "local_receivers",
+            "status": "fail",
+            "required": True,
+            "summary": "；".join(same_app_fail_entries) + "，同一 App ID 双 WebSocket 会互相抢事件！",
+            "details": {"detected": detected_summary},
+        })
+        return results
 
     if dup_warnings or unsup_warnings:
         notes = dup_warnings + unsup_warnings + container_notes

@@ -72,9 +72,273 @@ def configure_approval_recovery(runtime, config, engine, sender):
     return handler
 
 
+def _run_bridge_cli(argv: list[str]) -> int:
+    """Subcommand dispatcher for `feishu-at bridge ...` (transport-only L1 bridge)."""
+    from pathlib import Path
+    from .bridge import (
+        BridgeClient,
+        DEFAULT_BRIDGE_HOST,
+        DEFAULT_BRIDGE_PORT,
+        DEFAULT_RETENTION_HOURS,
+        DEFAULT_STALE_SECONDS,
+        run_bridge_fixture_selftest,
+        serve_bridge,
+    )
+    from .bridge_fixtures import build_synthetic_bridge_fixtures
+    from .init_scaffold import render_bridge_systemd_unit
+
+    bp = argparse.ArgumentParser(prog="feishu-at bridge", description="Transport-only L1 Feishu bridge daemon & thin CLI")
+    sub = bp.add_subparsers(dest="bridge_cmd", required=True)
+
+    def _add_client_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--state-dir", help="bridge state dir containing bridge.addr and bridge.token")
+        p.add_argument("--url", help="explicit bridge base URL (e.g. http://127.0.0.1:18790)")
+        p.add_argument("--token-file", help="explicit 0600 bridge.token file path")
+
+    p_serve = sub.add_parser("serve", help="run resident Feishu WS + loopback HTTP bridge daemon")
+    p_serve.add_argument("--env-file", required=True, help="0600 credential env file containing APP_ID/APP_SECRET")
+    p_serve.add_argument("--env-prefix", default="FEISHU_", help="credential key prefix (default FEISHU_)")
+    p_serve.add_argument("--state-dir", required=True, help="0700 bridge state directory (bridge.db, bridge.token, bridge.lock)")
+    p_serve.add_argument("--host", default=DEFAULT_BRIDGE_HOST, help="loopback bind host (127.0.0.1, localhost, or ::1 ONLY)")
+    p_serve.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help=f"TCP port (default {DEFAULT_BRIDGE_PORT}; 0 for ephemeral)")
+    p_serve.add_argument("--retention-hours", type=float, default=DEFAULT_RETENTION_HOURS, help="retention TTL in hours (default 24)")
+    p_serve.add_argument("--stale-seconds", type=float, default=DEFAULT_STALE_SECONDS, help="event age threshold for stale=true flag (default 1800)")
+    p_serve.add_argument("--webhook-url", help="optional best-effort push webhook URL (SQLite /events remains primary)")
+
+    p_health = sub.add_parser("health", help="fetch bridge health snapshot")
+    _add_client_args(p_health)
+
+    p_events = sub.add_parser("events", help="pull / long-poll inbound events from bridge")
+    _add_client_args(p_events)
+    p_events.add_argument("--since-id", type=int, default=0)
+    p_events.add_argument("--limit", type=int, default=50)
+    p_events.add_argument("--wait-seconds", type=float, default=0.0)
+
+    p_claim = sub.add_parser("claim", help="atomically claim a message_id")
+    _add_client_args(p_claim)
+    p_claim.add_argument("--message-id", required=True)
+    p_claim.add_argument("--decision", required=True, choices=["fast", "escalated", "silent", "blocked"])
+    p_claim.add_argument("--owner")
+    p_claim.add_argument("--reason")
+    p_claim.add_argument("--extra", help="JSON object stored verbatim with the claim (e.g. chat_id/chat_type/reply_mention_user_id)")
+    p_claim.add_argument("--allow-escalate-from", choices=["fast"])
+
+    p_claims = sub.add_parser("claims", help="query a single claim or list open/stale claims")
+    _add_client_args(p_claims)
+    p_claims.add_argument("--message-id")
+    p_claims.add_argument("--state", choices=["open", "completed"])
+    p_claims.add_argument("--decision", choices=["fast", "escalated", "silent", "blocked"])
+    p_claims.add_argument("--stale-seconds", type=float)
+    p_claims.add_argument("--limit", type=int, default=100)
+
+    p_complete = sub.add_parser("complete-claim", help="explicitly mark a claim completed")
+    _add_client_args(p_complete)
+    p_complete.add_argument("--message-id", required=True)
+    p_complete.add_argument("--owner")
+    p_complete.add_argument("--reason")
+    p_complete.add_argument("--sent-message-id", action="append", dest="sent_message_ids")
+
+    p_send = sub.add_parser("send", help="send message through bridge single outbound exit")
+    _add_client_args(p_send)
+    p_send.add_argument("--chat-id", required=True)
+    p_send.add_argument("--text", required=True)
+    p_send.add_argument("--msg-type", default="post", choices=["post", "text"])
+    p_send.add_argument("--reply-to", dest="reply_to_message_id")
+    p_send.add_argument("--reply-in-thread", action="store_true")
+    p_send.add_argument("--mention", dest="mention_user_id", help="single target open_id (ou_...)")
+    p_send.add_argument("--origin-message-id", help="anchor for deterministic reply uuid5 & claim completion")
+    p_send.add_argument("--idempotency-key", help="deterministic key for proactive non-reply sends")
+    p_send.add_argument("--uuid", help="explicit UUID override")
+    p_send.add_argument("--owner")
+    p_send.add_argument("--strict-owner", action="store_true")
+
+    p_react = sub.add_parser("react", help="add idempotent emoji reaction (works in both DM and group)")
+    _add_client_args(p_react)
+    p_react.add_argument("--message-id", required=True)
+    p_react.add_argument("--emoji", required=True)
+
+    p_msgs = sub.add_parser("messages", help="read-only Feishu message or chat history proxy")
+    _add_client_args(p_msgs)
+    p_msgs.add_argument("--message-id")
+    p_msgs.add_argument("--chat-id")
+    p_msgs.add_argument("--page-size", type=int, default=20)
+    p_msgs.add_argument("--sort-type", default="ByCreateTimeDesc")
+    p_msgs.add_argument("--start-time")
+    p_msgs.add_argument("--end-time")
+    p_msgs.add_argument("--page-token")
+
+    p_media = sub.add_parser("media", help="download Feishu message image/file resource via bridge")
+    _add_client_args(p_media)
+    p_media.add_argument("--message-id", required=True)
+    p_media.add_argument("--file-key", required=True)
+    p_media.add_argument("--type", dest="resource_type", default="image", choices=["image", "file"])
+    p_media.add_argument("--out", required=True, help="output file path to write downloaded bytes")
+
+    p_fix = sub.add_parser("selftest-fixtures", help="run or export the 11 offline synthetic bridge fixtures")
+    p_fix.add_argument("--dump", action="store_true", help="dump raw synthetic fixture JSON instead of running selftest")
+
+    p_unit = sub.add_parser("render-systemd", help="render a ready-to-install systemd unit for `feishu-at bridge serve`")
+    p_unit.add_argument("--name", default="muse", help="human-friendly node label (default muse)")
+    p_unit.add_argument("--env-file", required=True)
+    p_unit.add_argument("--env-prefix", default="FEISHU_")
+    p_unit.add_argument("--state-dir", required=True)
+    p_unit.add_argument("--host", default=DEFAULT_BRIDGE_HOST)
+    p_unit.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT)
+    p_unit.add_argument("--proxy-env-file")
+    p_unit.add_argument("--require-proxy-env", action="store_true", help="omit leading '-' on EnvironmentFile to fail fast when proxy.env is missing")
+    p_unit.add_argument("--user-unit", action="store_true", help="render WantedBy=default.target for systemd --user instead of system manager")
+    p_unit.add_argument("--tz", default="Asia/Shanghai")
+    p_unit.add_argument("--retention-hours", type=float, default=DEFAULT_RETENTION_HOURS)
+    p_unit.add_argument("--stale-seconds", type=float, default=DEFAULT_STALE_SECONDS)
+    p_unit.add_argument("--webhook-url")
+
+    bargs = bp.parse_args(argv)
+
+    if bargs.bridge_cmd == "serve":
+        logging.basicConfig(level=logging.INFO)
+        return serve_bridge(
+            env_file=bargs.env_file,
+            state_dir=bargs.state_dir,
+            env_prefix=bargs.env_prefix,
+            host=bargs.host,
+            port=bargs.port,
+            retention_hours=bargs.retention_hours,
+            stale_seconds=bargs.stale_seconds,
+            webhook_url=bargs.webhook_url,
+        )
+
+    if bargs.bridge_cmd == "selftest-fixtures":
+        if bargs.dump:
+            print(json.dumps(build_synthetic_bridge_fixtures(), ensure_ascii=False, indent=2), flush=True)
+            return 0
+        report = run_bridge_fixture_selftest()
+        print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
+        return 0 if report["ok"] else 1
+
+    if bargs.bridge_cmd == "render-systemd":
+        import os
+        repo_root = Path(__file__).resolve().parents[1]
+        unit_text = render_bridge_systemd_unit(
+            name=bargs.name,
+            python_exe=Path(os.path.abspath(sys.executable)),
+            repo_root=repo_root,
+            env_file=Path(bargs.env_file).expanduser().resolve(),
+            state_dir=Path(bargs.state_dir).expanduser().resolve(),
+            host=bargs.host,
+            port=bargs.port,
+            env_prefix=bargs.env_prefix,
+            tz=bargs.tz,
+            proxy_env_file=Path(bargs.proxy_env_file).expanduser().resolve() if bargs.proxy_env_file else None,
+            require_proxy_env=bargs.require_proxy_env,
+            system_unit=not bargs.user_unit,
+            retention_hours=bargs.retention_hours,
+            stale_seconds=bargs.stale_seconds,
+            webhook_url=bargs.webhook_url,
+        )
+        print(unit_text, end="", flush=True)
+        return 0
+
+    client = BridgeClient(
+        state_dir=bargs.state_dir,
+        base_url=bargs.url,
+        token_file=bargs.token_file,
+    )
+    try:
+        if bargs.bridge_cmd == "health":
+            status, data = client.health()
+        elif bargs.bridge_cmd == "events":
+            status, data = client.events(
+                since_id=bargs.since_id,
+                limit=bargs.limit,
+                wait_seconds=bargs.wait_seconds,
+            )
+        elif bargs.bridge_cmd == "claim":
+            extra_obj = json.loads(bargs.extra) if bargs.extra else None
+            status, data = client.claim(
+                message_id=bargs.message_id,
+                decision=bargs.decision,
+                owner=bargs.owner,
+                reason=bargs.reason,
+                extra=extra_obj,
+                allow_escalate_from=bargs.allow_escalate_from,
+            )
+        elif bargs.bridge_cmd == "claims":
+            if bargs.message_id:
+                status, data = client.get_claim(bargs.message_id)
+            else:
+                status, data = client.list_claims(
+                    state=bargs.state,
+                    decision=bargs.decision,
+                    stale_seconds=bargs.stale_seconds,
+                    limit=bargs.limit,
+                )
+        elif bargs.bridge_cmd == "complete-claim":
+            status, data = client.complete_claim(
+                bargs.message_id,
+                sent_message_ids=bargs.sent_message_ids,
+                owner=bargs.owner,
+                reason=bargs.reason,
+            )
+        elif bargs.bridge_cmd == "send":
+            status, data = client.send(
+                chat_id=bargs.chat_id,
+                text=bargs.text,
+                msg_type=bargs.msg_type,
+                reply_to_message_id=bargs.reply_to_message_id,
+                reply_in_thread=bargs.reply_in_thread,
+                mention_user_id=bargs.mention_user_id,
+                origin_message_id=bargs.origin_message_id,
+                idempotency_key=bargs.idempotency_key,
+                uuid=bargs.uuid,
+                owner=bargs.owner,
+                strict_owner=bargs.strict_owner,
+            )
+        elif bargs.bridge_cmd == "react":
+            status, data = client.react(message_id=bargs.message_id, emoji_type=bargs.emoji)
+        elif bargs.bridge_cmd == "messages":
+            if bargs.message_id:
+                status, data = client.get_message(bargs.message_id)
+            elif bargs.chat_id:
+                status, data = client.list_messages(
+                    chat_id=bargs.chat_id,
+                    page_size=bargs.page_size,
+                    sort_type=bargs.sort_type,
+                    start_time=bargs.start_time,
+                    end_time=bargs.end_time,
+                    page_token=bargs.page_token,
+                )
+            else:
+                bp.error("messages requires --message-id or --chat-id")
+                return 2
+        elif bargs.bridge_cmd == "media":
+            status, blob, ctype = client.download_media(
+                message_id=bargs.message_id,
+                file_key=bargs.file_key,
+                resource_type=bargs.resource_type,
+            )
+            if status == 200:
+                out_path = Path(bargs.out).expanduser().resolve()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(blob)
+                print(json.dumps({"ok": True, "path": str(out_path), "bytes": len(blob), "content_type": ctype}, ensure_ascii=False), flush=True)
+                return 0
+            print(blob.decode("utf-8", errors="replace"), flush=True)
+            return 1
+        else:
+            bp.error(f"unknown bridge subcommand: {bargs.bridge_cmd}")
+            return 2
+
+        print(json.dumps(data, ensure_ascii=False, indent=2), flush=True)
+        return 0 if 200 <= status < 300 else 1
+    finally:
+        client.close()
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "bridge":
+        return _run_bridge_cli(sys.argv[2:])
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["check", "serve", "run", "setup-feishu", "init", "doctor", "status", "up"])
+    parser.add_argument("command", choices=["check", "serve", "run", "setup-feishu", "init", "doctor", "status", "up", "bridge"])
     parser.add_argument("--config")
     parser.add_argument("--agent")
     parser.add_argument("--receiver-owner", action="store_true", help="assert previous receiver stopped; own sole SDK connection")

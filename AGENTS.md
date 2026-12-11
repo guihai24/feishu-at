@@ -20,13 +20,14 @@ uv pip install --python .venv/bin/python --no-deps -e .
 .venv/bin/python -m pytest -q -rx
 
 # CLI entry point (equivalent to `.venv/bin/python -m collab_probe`)
-.venv/bin/feishu-at {setup-feishu|init|check|doctor|up|status|serve|run}
+.venv/bin/feishu-at {setup-feishu|init|check|doctor|up|status|serve|run|bridge}
 ```
 
 ## Key Modules (`collab_probe/`)
 
-- `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `doctor`, `up`, `status`, `serve`, `run`) and SDK WebSocket wiring.
-- `doctor.py` & `health.py`: Standalone live Feishu API self-test (`feishu-at doctor`, with `99991672` scope extraction & auto-recalled `--probe-send`), `owner.lock` + `health.json` gateway liveness inspection (`feishu-at status`), and launchd/systemd installer (`feishu-at up`).
+- `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `doctor`, `up`, `status`, `serve`, `run`, `bridge`) and SDK WebSocket wiring.
+- `bridge.py` & `bridge_fixtures.py`: Thin transport-only local L1 HTTP bridge daemon (`feishu-at bridge serve`, strictly loopback `127.0.0.1`/`localhost`/`::1` + `0600` rotatable Bearer token with 60s grace window, in-process `tenant_access_token` cache, fresh-session retry, SQLite WAL events/Long-Poll/atomic claims with `extra`/idempotent reactions, single outbound exit with deterministic `uuid5` + 7500-char chunking, read-only message & media resource proxies, and 11 offline synthetic test fixtures).
+- `doctor.py` & `health.py`: Standalone live Feishu API self-test (`feishu-at doctor`, with `99991672` scope extraction, auto-recalled `--probe-send`, `feishu-at-bridge` & exact `app_id` local receiver scan), `owner.lock` + `health.json` gateway liveness inspection (`feishu-at status`), and launchd/systemd installer (`feishu-at up`).
 - `root_ingress.py`: Authenticated inbound event routing, slash command dispatch, roundtable interception, peer natural-language admission, closing-ack silence filter, stale redelivered-event guard (`max_event_age_seconds=1800`), and human-anchored relay budgets.
 - `runtime.py` / `coordinator.py` / `target_queue.py`: Durable execution loop, single-flight per-target dispatch queue, host-forced Feishu topic thread folding (`reply_in_thread=True`), and crash recovery.
 - `ledger.py` & `shared_ledger.py`: Per-agent local SQLite ledger and co-located shared task/roster/trust SQLite ledger.
@@ -35,7 +36,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 - `node_profile.py` & `onboarding_welcome.py`: Safe node profile collection, three-lock shared roster sanitizer, and first-boot owner DM welcome flow.
 - `receiver.py`: Owned `lark-oapi` WebSocket lifecycle wrapper with exclusive lease locks, explicit env-var proxy resolution (`HTTPS_PROXY`/`WSS_PROXY`/`ALL_PROXY`, `NO_PROXY`, loopback bypass, fail-closed `UnsupportedProxyError` on missing `python-socks`), and read-only `health_snapshot()` (including `last_event_at`).
 - `codex_engine.py` / `agy_engine.py` / `claude_engine.py`: Native CLI engine adapters.
-- `muse_adapter.py` / `muse_cli.py` *(legacy / frozen)*: Historical single-group structured-envelope adapter (frozen, kept for backward compatibility and tests, not deleted); new Muse nodes with native Feishu channels should use the L1 external-channel onboarding path (adapter-layer `message_id` dedupe + deterministic `uuid` + single outbound exit + `§1.8` checklist).
+- `muse_adapter.py` / `muse_cli.py` *(legacy / frozen)*: Historical single-group structured-envelope adapter (frozen, kept for backward compatibility and tests, not deleted); new Muse and other autonomous hosts without a native Feishu channel should use **`feishu-at bridge`** (`v0.2.0`) so `APP_SECRET`, WebSocket, token caching, atomic claims, and single outbound `uuid5` exit are handled out of the box.
 
 ## Non-Negotiable Invariants
 

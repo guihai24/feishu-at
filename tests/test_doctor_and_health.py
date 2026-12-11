@@ -786,3 +786,137 @@ codex = "ou_c"
     )
     assert res_native_dup[0]["status"] == "fail"
     assert "同一 App ID 双 WebSocket 会互相抢事件" in res_native_dup[0]["summary"]
+
+
+def test_doctor_broken_toml_uses_raw_app_id_and_warns_when_unparseable(tmp_path):
+    """Regression for Mini-Hermes P3 finding: never fabricate same-App FAIL on broken TOML."""
+    home = tmp_path / "home"
+    (home / ".hermes").mkdir(parents=True)
+    hermes_env = home / ".hermes" / ".env"
+    hermes_env.write_text("FEISHU_APP_ID=cli_hermes_real\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+
+    # Case A: config fails full load_config (missing self binding) but has DIFFERENT app_id in TOML
+    broken_crossapp = tmp_path / "runtime-crossapp.toml"
+    broken_crossapp.write_text(
+        """
+[agents.hermes-shadow]
+mode = "gateway"
+engine = "codex"
+app_id = "cli_codex_different"
+chat_id = "oc_g1"
+[agents.hermes-shadow.bindings]
+other_bot = "ou_other"
+""",
+        encoding="utf-8",
+    )
+    procs = [(36331, 1, "/opt/hermes/bin/hermes gateway run")]
+    res_cross = scan_local_receivers(
+        config_path=broken_crossapp,
+        agent="hermes-shadow",
+        environ={},
+        process_lister=lambda: procs,
+        home_dir=home,
+        platform="linux",
+        cgroup_reader=lambda pid: "0::/system.slice/hermes-gateway.service",
+        current_pid=99999,
+    )
+    assert res_cross[0]["status"] != "fail"
+
+    # Case B: completely unparseable TOML -> WARN (never fabricate "占用同一 App ID" FAIL)
+    corrupt_toml = tmp_path / "runtime-corrupt.toml"
+    corrupt_toml.write_text("[[[not valid toml", encoding="utf-8")
+    res_corrupt = scan_local_receivers(
+        config_path=corrupt_toml,
+        agent="hermes-shadow",
+        environ={},
+        process_lister=lambda: procs,
+        home_dir=home,
+        platform="linux",
+        cgroup_reader=lambda pid: "0::/system.slice/hermes-gateway.service",
+        current_pid=99999,
+    )
+    assert res_corrupt[0]["status"] == "warn"
+    assert "无法解析" in res_corrupt[0]["summary"]
+
+
+def test_doctor_recognizes_feishu_at_bridge_and_detects_same_app_conflict(tmp_path):
+    assert _classify_process("/opt/fac/.venv/bin/feishu-at bridge serve --env-file /x.env --state-dir /s")[0] == "feishu-at-bridge"
+    assert _classify_process("/opt/fac/.venv/bin/python -m collab_probe bridge serve --env-file /x.env --state-dir /s")[0] == "feishu-at-bridge"
+    assert _classify_process("/opt/fac/.venv/bin/feishu-at bridge health --state-dir /s")[0] is None
+    assert _classify_process("/opt/fac/.venv/bin/feishu-at bridge send --state-dir /s --chat-id oc_1 --text hi")[0] is None
+
+    env1 = tmp_path / "muse1.env"
+    env1.write_text("FEISHU_APP_ID=cli_muse_one\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    env2 = tmp_path / "muse2.env"
+    env2.write_text("FEISHU_APP_ID=cli_muse_two\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+
+    # Two bridges with DIFFERENT App IDs under systemd -> PASS
+    procs_distinct = [
+        (7001, 1, f"/opt/fac/.venv/bin/feishu-at bridge serve --env-file {env1} --state-dir /st1 --port 18790"),
+        (7002, 1, f"/opt/fac/.venv/bin/feishu-at bridge serve --env-file {env2} --state-dir /st2 --port 18791"),
+    ]
+    res_ok = scan_local_receivers(
+        target_app_id="cli_muse_one",
+        process_lister=lambda: procs_distinct,
+        cgroup_reader=lambda pid: "0::/system.slice/fac-bridge.service",
+        home_dir=tmp_path,
+        platform="linux",
+        current_pid=99999,
+    )
+    assert res_ok[0]["status"] == "pass"
+    assert "feishu-at-bridge" in res_ok[0]["summary"]
+
+    # Two bridges with SAME App ID -> hard FAIL
+    procs_dup = [
+        (7001, 1, f"/opt/fac/.venv/bin/feishu-at bridge serve --env-file {env1} --state-dir /st1 --port 18790"),
+        (7003, 1, f"/opt/fac/.venv/bin/feishu-at bridge serve --env-file {env1} --state-dir /st3 --port 18792"),
+    ]
+    res_dup = scan_local_receivers(
+        target_app_id="cli_muse_one",
+        process_lister=lambda: procs_dup,
+        cgroup_reader=lambda pid: "0::/system.slice/fac-bridge.service",
+        home_dir=tmp_path,
+        platform="linux",
+        current_pid=99999,
+    )
+    assert res_dup[0]["status"] == "fail"
+    assert "同一 App ID" in res_dup[0]["summary"]
+
+
+def test_up_linux_missing_user_bus_error_is_actionable(tmp_path):
+    import pytest
+
+    env = _write_env(tmp_path / "codex.env", app_id="cli_codex_up", secret="sec_up")
+    cfg = tmp_path / "runtime.toml"
+    cfg.write_text(
+        f"""
+[agents.codex]
+mode = "gateway"
+engine = "codex"
+app_id = "cli_codex_up"
+chat_id = "oc_g1"
+state = "{tmp_path / 'st_codex'}"
+credential_file = "{env}"
+credential_prefix = "FEISHU_"
+[agents.codex.bindings]
+codex = "ou_c"
+""",
+        encoding="utf-8",
+    )
+
+    class _FailBus:
+        returncode = 1
+        stdout = ""
+        stderr = "Failed to connect to bus: No medium found"
+
+    with pytest.raises(RuntimeError, match="systemd --user D-Bus is unavailable"):
+        install_and_start_service(
+            cfg,
+            "codex",
+            dry_run=False,
+            platform="linux",
+            home_dir=tmp_path / "home",
+            repo_root=tmp_path,
+            python_exe=tmp_path / "py",
+            runner=lambda *a, **k: _FailBus(),
+        )

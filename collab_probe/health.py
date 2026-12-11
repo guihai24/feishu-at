@@ -268,6 +268,13 @@ def install_and_start_service(
             res = exec_fn(cmd, capture_output=True, text=True, check=False)
             if res.returncode != 0 and not allow_fail:
                 stderr = (res.stderr or res.stdout or "").strip()
+                if svc_kind == "systemd" and "failed to connect to bus" in stderr.lower():
+                    raise RuntimeError(
+                        "systemd --user D-Bus is unavailable on this host (common in Linux containers/VMs without user bus). "
+                        f"Install the rendered unit ({target_path}) under /etc/systemd/system/ with system manager "
+                        "(systemctl daemon-reload && systemctl enable --now ...), or use `feishu-at bridge render-systemd` "
+                        f"for L1 bridge hosts. Original error: {stderr}"
+                    )
                 raise RuntimeError(f"service command failed ({' '.join(cmd)}): {stderr}")
 
     return {

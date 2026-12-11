@@ -13,7 +13,7 @@
 |---|---|---|---|
 | **1. L2 内置网关（本地 CLI 引擎）** | **Codex / Antigravity / Claude Code**（可由子进程调起的无状态 CLI） | `feishu-at` Python 网关内置 | 完整 **L1** + **首启自我介绍卡/速查卡**、`/team` 绑定卡、`/roundtable` 确认卡与话题折叠、宿主机审批卡、`/status` / `/stop` / `/model`、SQLite 崩溃恢复、`feishu-at up` 常驻 |
 | **2. 纯 L1（自带飞书通道的框架）** | **Hermes / OpenClaw**（框架源码原生内置飞书适配器） | 框架原生通道 | 仅 **L1 通用协议**（严格回源、单目标原生 `@`、`OK` 回执、严格归属、纯确认静默）；通过改配置 + 薄插件落地，**不会**自动获得 L2 交互卡片 |
-| **3. 纯 L1 + 最小常驻连接器（无原生通道的顶层自治宿主）** | **Meta Muse** 等云端/沙盒顶层自治 Agent（无官方飞书通道，也无外部 CLI 引擎入口） | 复用 `FeishuReceiver` 搭轻量常驻传输层 | 仅 **L1 通用协议**；不走 L2 引擎托管（控制权反转），也不用已冻结的旧 `muse_cli` 单群适配器，按下方「最小常驻连接器契约」落地 |
+| **3. 纯 L1 + `feishu-at bridge`（无原生通道的顶层自治宿主）** | **Meta Muse** 等云端/沙盒顶层自治 Agent（无官方飞书通道，也无外部 CLI 引擎入口） | 本仓库 `feishu-at bridge` 轻量传输守护进程 | 仅 **L1 通用协议** + **开箱即用的传输底座**（单 WS + 代理 + 进程内 token 缓存 + Long-Poll 事件流 + SQLite 原子认领 + 统一 `uuid5` 单一出口 + 只读消息/图片代理 + systemd 模板）；不走 L2 引擎托管，也不用已冻结的旧 `muse_cli` |
 
 ---
 
@@ -111,34 +111,65 @@
 > **重要提醒（历史 `muse_adapter` / `muse_cli` 冻结说明）**：
 > 仓库中的 `collab_probe/muse_adapter.py`、`collab_probe/muse_cli.py` 与 `tests/fixtures/muse-trace-baseline/` 属于**历史单群 JSON 协议壳适配器**（单 `chat_id`、单槽位、不支持多群或私聊 `p2p`）。目前状态为 **Legacy / Frozen（冻结功能、保留代码与测试、不删除）**。新接入的 Muse 与其他外部节点**请勿配置 `muse.toml` / `muse_cli`**；若旧节点因占位 `chat_id` 触发 `LedgerError`（`state belongs to another roster`），仅可在停止 hook 且确认账本为空时备份删除 `muse.db` 重建，严禁对非空账本跨群强行 rebind。
 
-##### A. 无原生飞书通道的顶层自治宿主（如 Muse）最小常驻 L1 连接器契约
+##### A. 无原生飞书通道的顶层自治宿主（如 Meta Muse）：直接运行 `feishu-at bridge`（`v0.2.0` 零胶水方案）
 
-Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，**没有官方飞书通道，也不提供外部 CLI 引擎入口**（因此不适合降格为 L2 后端引擎）。自建常驻传输连接器应一次齐备以下 **7 件套契约**：
+Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，**没有官方飞书通道，也不提供外部 CLI 引擎入口**（因此不适合降格为 L2 后端引擎）。从 `v0.2.0` 起，无需再在每个新节点手抄 10+ 个连接器/认领/表情脚本，直接运行本仓库内置的 **`feishu-at bridge`**（严格只管传输、不管 LLM 调度）：
 
-1. **复用 `FeishuReceiver` 常驻监听**：自动继承环境代理（`HTTPS_PROXY` / `WSS_PROXY` / `ALL_PROXY` + `NO_PROXY` + `socks` fail-closed 保护）与独占进程锁；
-2. **进程内缓存 `tenant_access_token` 与 HTTP 连接**：避免每条消息/反应冷启子进程现换 token（将每次 8–12s 降至百毫秒级）；
-3. **适配层 `message_id` 去重 + 超陈旧重推保护**：在通道层按原始飞书 `event.message_id`（`om_...`）判重（[§1.6](COLLABORATION-PROTOCOL.md#16-双端幂等与断线差集补扫)），对超过阈值（建议 30 分钟）的断线积压旧重推仅落日志不自动执行；
-4. **全 writer 统一命名空间 `uuid5` 发送幂等**：守护进程、hook worker、主会话与定时任务（cron）**必须共用同一套确定性派生 `uuid`**（如 `uuid5(NAMESPACE_URL, f"{app_id}:reply:{origin_message_id}")`，[§1.7](COLLABORATION-PROTOCOL.md#17-外部框架-api-最小落地模板)）；
-5. **单一回复出口与认领协调**：认领文件（如 `claims/<mid>.claim.json`）仅作协调、**不是原子锁**，真正防双发兜底靠所有写入方走同一出口与同一 `uuid5`；若采用“快路径直回 + 复杂任务升级 worker”两级架构，升级认领须加超时重推/告警防静默丢单，并注意**快路径几秒回但升级走 worker 时仍存在较长耗时与排队**；
-6. **常驻守护与代理环境变量注入**：用 `systemd` 托管（`Restart=on-failure`、`StartLimitIntervalSec=300`、`StartLimitBurst=5`、`TZ`）；代理 `EnvironmentFile` 权限设 `0600`——注意 `EnvironmentFile=-...` 前导 `-` 会在文件缺失时静默跳过，**在必须走代理的服务器上应确保文件存在并去掉 `-` 以 fail-fast**（受限云主机/沙盒注脚：若环境无 `systemd --user` bus 改用 system manager；若 `/etc` 易失，须在持久工作区保留 unit 副本并在恢复脚本中先检查单元文件是否存在）；
-7. **消费 `receiver.health_snapshot()`**：同时监控 `connected`、`failed`、`last_error`、`connected_since` 与 **`last_event_at`**（仅看 `connected` 无法发现“连着但不再收帧”的假活连接）。
+- **统一目录布局（推荐所有节点对齐）**：
+  - 凭据：`~/.local/state/fac/<name>/feishu.env`（`0600`，仅 Bridge 进程读取 `APP_SECRET`）
+  - 桥状态：`~/.local/state/fac/<name>/bridge/`（`0700`，自动生成 `bridge.db`、`bridge.token` (`0600`)、`bridge.addr`、`bridge.lock`）
+  - 代理配置：`~/.local/state/fac/<name>/bridge/proxy.env`（`0600`，如 `HTTPS_PROXY=...`、`NO_PROXY=127.0.0.1,localhost`）
+- **单点高可用架构声明**：Bridge 是本节点所有飞书收发的唯一单点传输平面；高可用由 **systemd 自动拉起（`Restart=on-failure`、`StartLimitIntervalSec=300`、`StartLimitBurst=5`，代理主机加 `--require-proxy-env` 去掉前导 `-` 实现 fail-fast）+ SQLite 事件日志 `since_id` 断线续拉** 共同兜底（而非双活 WS）。
+- **一键生成 systemd 单元并启动**：
+  ```sh
+  # 1. 离线验证全部 11 条合成夹具（含 11 跳防环、Bot @/非@、私聊回归、1 小时陈旧重推、bot_added）
+  .venv/bin/feishu-at bridge selftest-fixtures
+
+  # 2. 生成 systemd 单元（多实例同机共存只需改 --name / --state-dir / --port）
+  .venv/bin/feishu-at bridge render-systemd \
+    --name muse-2 \
+    --env-file "$HOME/.local/state/fac/muse-2/feishu.env" \
+    --state-dir "$HOME/.local/state/fac/muse-2/bridge" \
+    --port 18790 \
+    --require-proxy-env > /etc/systemd/system/fac-bridge-muse-2.service
+  systemctl daemon-reload && systemctl enable --now fac-bridge-muse-2.service
+
+  # 3. 探活（自动读取 bridge.addr + 0600 bridge.token）
+  .venv/bin/feishu-at bridge health --state-dir "$HOME/.local/state/fac/muse-2/bridge"
+  ```
+  *(注：受限 Linux 沙盒若无 `systemd --user` bus，默认 `render-systemd` 已生成 `WantedBy=multi-user.target` 的 system manager 单元；若 `/etc` 在虚拟机替换时会重置，请在持久工作区保留单元副本并在启动恢复脚本中先检查单元是否存在。)*
+
+- **Bridge 完整 HTTP / CLI 契约（仅绑定回环 `127.0.0.1`/`localhost`/`::1`，拒绝 `0.0.0.0`；全接口要求 `Authorization: Bearer <token>`，支持 `SIGHUP` 或改文件热轮换并保留旧 token 60s 宽限期）**：
+
+  | 端点 | 等价薄 CLI (`feishu-at bridge ...`) | 核心语义 |
+  |---|---|---|
+  | `GET /health` | `health --state-dir <dir>` | 原样包含 `FeishuReceiver.health_snapshot()` 5 字段（`connected` / `failed` / `last_error` / `connected_since` / `last_event_at`）+ `latest_seq` / `open_claims` / `stale_escalated_claims` |
+  | `GET /events?since_id=&limit=50&wait_seconds=25` | `events --since-id <N> --wait-seconds 25` | **主用入站方式（Long-Poll）**：客户端超时设 `> 30s` 并落盘 `last_seq`；每条含顶层 `create_time_ms`、`event_age_seconds`、`stale`（永不静默丢弃旧重推，由宿主决定跳过）与完整 `raw`；若 `since_id` 早于保留窗口返回 `truncated: true` + `oldest_seq`。亦支持可选 `--webhook-url` 尽力推送 |
+  | `POST /claim` | `claim --message-id <om> --decision <fast\|escalated\|silent\|blocked> --extra '{...}'` | **SQLite 原子认领**（首次 `201`，重复 `409`）；支持自由格式 `extra` JSON 对象（`<= 16 KiB`，如 `{chat_id, chat_type, reply_mention_user_id}`）原样存取，支持 `allow_escalate_from="fast"` 原子单向升级并合并 `extra` |
+  | `GET /claims/{mid}` / `GET /claims?state=open&decision=escalated&stale_seconds=120` / `POST /claims/{mid}/complete` | `claims` / `complete-claim` | 宿主定时巡查超时未结单认领并自行决定重推/告警；`state="open"` 的认领不随 24h TTL 自动清理 |
+  | `POST /send` | `send --chat-id <oc> --text ... [--reply-to <om>] [--origin-message-id <om> \| --idempotency-key <k>] [--mention <ou>]` | **唯一出站口（三层防双发）**：① `origin_message_id` 已结单直接短路回 `200 + deduped: true`；② 发送成功自动结单；③ 统一确定性 `uuid5`（回复：`{app_id}:reply:{origin_message_id}`；主动：`{app_id}:send:{idempotency_key}`；超 7500 字 Markdown 自动分片 `idx>=1` 为 `{base}:chunk:{idx}`；引用撤回降级 `{chunk}:reply-fallback`）。`post` 构造复用 `build_human_reply_post`（`at` 放首位，强制单目标 `ou_`），代理瞬断自动新建 session 重试 1 次，业务报错返回 `502` 透传 `feishu_code`/`feishu_msg` |
+  | `POST /react` | `react --message-id <om> --emoji OK` | 群聊与私聊 `p2p` 通用，复用进程内缓存 token；SQLite 幂等去重与飞书 `231003` 均返回 `200 + deduped: true` |
+  | `GET /messages/{mid}` / `GET /messages?chat_id=<oc>&page_size=20` | `messages --message-id <om>` / `messages --chat-id <oc>` | 只读单条消息/会话历史代理（供 reconcile 与启动回填最近对话，无需业务层碰 `APP_SECRET`） |
+  | `GET /messages/{mid}/resources/{file_key}?type=image\|file` | `media --message-id <om> --file-key <key> --out <path>` | 只读消息图片/附件二进制代理（上限 `25 MiB`），复用缓存 token |
+
+  > **关键字段区分**：`reply_to_message_id` 仅决定飞书引用回复目标（`reply` vs `create`），`origin_message_id` 仅决定 Bridge 的 `uuid5` 派生、已完成短路与自动结单。直接回复原消息时两者填同一个 `om_...`；跨聊派发（如 `DM → Group`）在群里发新消息时不填 `reply_to_message_id`、改传 `idempotency_key`，回原私聊汇报时两者再同填原私聊 `om_...`。
 
 > **群聊接入前必查 4 项（Muse / 自研连接器）**：
-> - 开启 `im:message.group_msg` 后会收到全群消息，连接器必须按 `mentions[]` 过滤原生自 `@`；
+> - 开启 `im:message.group_msg` 后会收到全群消息，宿主必须按 `mentions[]` 过滤原生自 `@`；
 > - 分类器必须校验 `sender_type` + 纯确认静默 + 人类锚定 10 跳中继预算，防止与同伴 Bot 互回死循环；
-> - 快路径若仅存私聊上下文，群消息默认升级完整链路处理；
-> - 群内图片/图文消息与 `im.chat.member.bot.added_v1` 事件须实测验证；另外同系统用户下 `0600` 凭据文件仅隔离外部用户、无法隔离同用户其他会话，更强隔离需由独立传输层独占 `APP_SECRET`。
->
-> **`v0.2.0` 轻量 L1 Bridge 抽取接缝注记**：若后续提炼通用 `feishu-at bridge`，**传输层**（WS 长连接、代理、独占 `APP_SECRET` 与 token 缓存、入站本地 HTTP POST 原样投递飞书原始 JSON + 持久重放日志、出站 `POST /send` / `POST /react` / `GET /health` + 薄 CLI 壳、单一写出口与统一 `uuid5`）与**调度层**（模型 turn、记忆、路由、hook、定时任务）严格解耦，确保现有常驻连接器可平滑平替传输层而无需重写调度。
+> - 快路径若仅存私聊上下文，群消息默认升级完整链路处理（通过 `POST /claim` 的 `extra` 传递路由信息）；
+> - 进群前用 `feishu-at bridge selftest-fixtures --dump` 导出 11 条合成事件喂给宿主分类器做离线回归。
 
-##### B. 已配旧 `muse.toml` / `muse.db` 老节点 → 纯 L1 迁移 6 步清单
+##### B. 老节点（旧 `muse.toml` 或自建 `listener.py`）→ `feishu-at bridge` 排空切换清单
 
-1. **排空检查（归档前必做）**：运行 `muse_cli status` 与 `muse_cli feedback-status`，确认在途 `tasks`、待发 `outbox`、待发 `feedback` 与未处理 `quarantined` 均为 0（非空则先排空或明确收口后再迁）；
-2. **停用旧 hook**：停止 `collab-ingest-batch.py` / `muse_cli` 轮询与反馈 helper，确认无残留子进程；
-3. **备份归档旧配置**：将 `muse.toml` 与 `muse.db` 移至只读归档目录（不直接删库，保留审计记录）；
-4. **切到常驻 L1 连接器**：按上方 7 件套启动单一 WebSocket 连接器与单一回复出口，确保 `APP_SECRET` 仅存于 `0600` 文件且主会话/cron 走同一发送出口与 `uuid5` 规则；
-5. **跑通 `doctor` 与守护重启验证**：执行 `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`，并按 Step 4 验证 `kill` 进程后守护自动拉起重连；
-6. **人工端到端双消息验收**：发送 1 条简单消息与 1 条复杂消息，确认仅回 1 次、带 `OK` 回执、分段耗时正常。
+1. **停旧接收端与 hook**：停止旧 `listener.py` / `collab-ingest-batch.py` / `muse_cli` 轮询，确认无残留监听进程；
+2. **确认三项归零（避免新旧 `uuid5` 公式双发）**：
+   - 未闭环的文件认领（或旧 `muse.db` 在途 `tasks`/`outbox`/`feedback`/`quarantined`）= `0`；
+   - 正在运行的 hook worker = `0`；
+   - daemon reconcile 待处理队列 = `0`；
+3. **备份归档旧配置**：将旧 `muse.toml`/`muse.db` 或旧 `claims/` 移至只读归档目录；
+4. **安静窗口启动 `feishu-at bridge` 并切全量 writer**：在私聊安静时段拉起 Bridge systemd 服务，将 daemon、hook worker、主会话与 cron 全部切到 Bridge 出口（不保留旧 `"muse-reply:"` 公式）；
+5. **跑通 `doctor` 与首条静默期测试 DM**：执行 `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（核对 `local_receivers` 识别到 `feishu-at-bridge` 单实例且由 systemd 托管），发 1 条简单测试 DM 验证新 `uuid5` + 原子认领 + `OK` 回执全链路，再恢复正常流量与 `kill` 自愈验证。
 
 1. **`[需人类在开放平台操作]`** 在飞书开放平台创建企业自建应用，开启机器人能力，事件订阅选「长连接（WebSocket）」，按下方 **能力 → 权限 → 错误码速查表** 与 **事件 → 功能对照表** 开通所需权限/事件，**创建版本并点击「发布」**，并在飞书客户端将机器人拉入协作群。
    - 提示：如果机器上有 Python 3.12 环境，也可直接运行本仓库的 `feishu-at setup-feishu` 一次性扫码预置全套 L1 权限与 `im.message.receive_v1` / `card.action.trigger`，再把生成的 `APP_ID`/`APP_SECRET` 交给外部框架使用（注意 `reaction.created_v1` 与 `bot.added_v1` 不在默认预置中，见下表）。
