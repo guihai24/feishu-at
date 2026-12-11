@@ -3,12 +3,14 @@
 The Ledger's host jobs/sessions are not used. Only its generic transactions,
 message receipts, quarantine and durable outgoing transport are reused.
 """
+import fcntl
 from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
 import secrets
+import sys
 import time
 from types import MappingProxyType
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -18,6 +20,71 @@ from .ledger import Ledger, LedgerError
 from .muse_api import APIReadError, parse_api_message, verified_ordinary_peer, verified_ordinary_user
 from .protocol import Envelope, ProtocolError
 from .transport import prepare
+
+
+class ActiveBridgeConflictError(RuntimeError):
+    """Raised fail-closed when legacy `muse_cli ingest` is invoked alongside an active `feishu-at bridge`."""
+
+
+def _is_flock_held(lock_path: Path) -> bool:
+    if not lock_path.is_file():
+        return False
+    try:
+        fh = lock_path.open("a+")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    else:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    finally:
+        fh.close()
+
+
+def check_no_active_bridge_conflict(
+    app_id: str,
+    state_path: Path,
+    *,
+    process_lister=None,
+) -> None:
+    """Fail closed if a live `feishu-at bridge` is active for this state dir or App ID.
+
+    Uses kernel `flock` probes (not stale leftover files) and exact `app_id` process scan.
+    """
+    parent = Path(state_path).expanduser().resolve().parent
+    for candidate in (parent / "bridge.lock", parent / "bridge" / "bridge.lock"):
+        if _is_flock_held(candidate):
+            msg = (
+                f"Active feishu-at bridge holds {candidate}; legacy muse_cli ingest is frozen "
+                "and must NOT run alongside feishu-at bridge. Remove collab-ingest-batch.py / muse_cli ingest from your hook."
+            )
+            print(f"[feishu-at] {msg}", file=sys.stderr)
+            raise ActiveBridgeConflictError(msg)
+
+    try:
+        from .doctor import _classify_process, _default_process_lister, _read_bridge_proc_app_id
+
+        lister = process_lister or _default_process_lister
+        for pid, _, cmd in lister():
+            kind, _ = _classify_process(cmd)
+            if kind == "feishu-at-bridge":
+                proc_aid = _read_bridge_proc_app_id(cmd)
+                if proc_aid and proc_aid == app_id:
+                    msg = (
+                        f"Active feishu-at bridge (PID={pid}) is running for App ID {app_id}; "
+                        "legacy muse_cli ingest is frozen and must NOT run alongside feishu-at bridge. "
+                        "Remove collab-ingest-batch.py / muse_cli ingest from your hook."
+                    )
+                    print(f"[feishu-at] {msg}", file=sys.stderr)
+                    raise ActiveBridgeConflictError(msg)
+    except ActiveBridgeConflictError:
+        raise
+    except Exception:
+        # Never break legacy ingest if ps is unavailable in a minimal test sandbox.
+        pass
 
 
 class MuseAdapter:
@@ -41,6 +108,7 @@ class MuseAdapter:
         self.peer_apps = MappingProxyType(dict(peer_apps))
         self.clock, self.lease_seconds = clock, lease_seconds
         path = Path(path)
+        self.state_path = path
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if path.is_symlink() or path.parent.stat().st_mode & 0o077:
             raise ValueError("private state directory and regular database required")
@@ -148,10 +216,11 @@ class MuseAdapter:
             self.ledger.db.execute("UPDATE muse_children SET terminal=? WHERE task=?",
                                    (encode(envelope), envelope.task_id))
 
-    def ingest(self, message_id, api):
+    def ingest(self, message_id, api, *, process_lister=None):
         """The api object is bound by installation code, never chosen by the model."""
         if api.app_id != self.endpoint.app_id:
             raise APIReadError("query client application mismatch")
+        check_no_active_bridge_conflict(self.endpoint.app_id, self.state_path, process_lister=process_lister)
         # A read failure must not acknowledge the file input or enter ordinary chat.
         response = api.get_message(message_id)
         try:

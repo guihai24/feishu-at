@@ -52,7 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0.1"
+BRIDGE_VERSION = "0.2.0.2"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_WAIT_MAX_SECONDS = 25.0
@@ -345,6 +345,89 @@ def _parse_create_time_ms(raw: dict[str, Any]) -> int | None:
     return num if num > 0 else None
 
 
+def normalize_mentions(
+    mentions: Any,
+    *,
+    bot_open_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize BOTH Feishu mention shapes into one flat canonical structure.
+
+    - WebSocket `im.message.receive_v1`: `{"key": "@_user_1", "id": {"open_id": "ou_..."}, "name": "..."}`
+    - REST `GET /im/v1/messages`: `{"key": "@_user_1", "id": "ou_...", "id_type": "open_id", "name": "..."}`
+
+    Note: Feishu mentions do not include a `bot`/`user` type flag, so we expose a
+    100% deterministic `is_self` boolean instead of guessing `mentioned_type`.
+    """
+    if not isinstance(mentions, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in mentions:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        oid: str | None = None
+        if isinstance(raw_id, dict):
+            cand = raw_id.get("open_id")
+            if isinstance(cand, str) and cand.strip():
+                oid = cand.strip()
+        elif isinstance(raw_id, str) and raw_id.strip():
+            id_type = item.get("id_type")
+            if id_type in (None, "", "open_id") or raw_id.strip().startswith("ou_"):
+                oid = raw_id.strip()
+        if not oid:
+            continue
+        key = str(item.get("key") or "").strip()
+        name = str(item.get("name") or "").strip()
+        out.append({
+            "key": key,
+            "open_id": oid,
+            "name": name,
+            "is_self": bool(bot_open_id and oid == bot_open_id),
+        })
+    return out
+
+
+def extract_normalized_event_fields(
+    raw: dict[str, Any],
+    *,
+    bot_open_id: str | None = None,
+) -> dict[str, Any]:
+    """Extract normalized top-level message/sender/mention fields from raw Feishu event JSON."""
+    event = raw.get("event") if isinstance(raw, dict) else None
+    msg = event.get("message") if isinstance(event, dict) else None
+    sender = event.get("sender") if isinstance(event, dict) else None
+
+    message_type = (
+        str(msg.get("message_type")).strip()
+        if isinstance(msg, dict) and msg.get("message_type")
+        else None
+    )
+    sender_type = (
+        str(sender.get("sender_type")).strip()
+        if isinstance(sender, dict) and sender.get("sender_type")
+        else None
+    )
+    sender_open_id: str | None = None
+    if isinstance(sender, dict):
+        sid = sender.get("sender_id")
+        if isinstance(sid, dict) and isinstance(sid.get("open_id"), str) and sid["open_id"].strip():
+            sender_open_id = sid["open_id"].strip()
+        elif isinstance(sender.get("id"), str) and sender["id"].strip():
+            if sender.get("id_type") in (None, "", "open_id") or sender["id"].strip().startswith("ou_"):
+                sender_open_id = sender["id"].strip()
+
+    mentions = normalize_mentions(
+        msg.get("mentions") if isinstance(msg, dict) else None,
+        bot_open_id=bot_open_id,
+    )
+    return {
+        "message_type": message_type,
+        "sender_type": sender_type,
+        "sender_open_id": sender_open_id,
+        "mentions": mentions,
+    }
+
+
 class BridgeStore:
     """Thread-safe SQLite WAL persistence for events, atomic claims, and reactions."""
 
@@ -431,7 +514,9 @@ class BridgeStore:
             self._event_cond.notify_all()
             self._conn.close()
 
-    def _row_to_event(self, row: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_event(self, row: sqlite3.Row, *, bot_open_id: str | None = None) -> dict[str, Any]:
+        raw = json.loads(row["raw_json"])
+        norm = extract_normalized_event_fields(raw, bot_open_id=bot_open_id)
         return {
             "seq": int(row["seq"]),
             "event_id": row["event_id"],
@@ -439,6 +524,10 @@ class BridgeStore:
             "message_id": row["message_id"],
             "chat_id": row["chat_id"],
             "chat_type": row["chat_type"],
+            "message_type": norm["message_type"],
+            "sender_type": norm["sender_type"],
+            "sender_open_id": norm["sender_open_id"],
+            "mentions": norm["mentions"],
             "create_time_ms": row["create_time_ms"],
             "received_at": round(float(row["received_at"]), 3),
             "event_age_seconds": (
@@ -447,7 +536,7 @@ class BridgeStore:
                 else None
             ),
             "stale": bool(row["stale"]),
-            "raw": json.loads(row["raw_json"]),
+            "raw": raw,
         }
 
     def _row_to_claim(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -507,6 +596,7 @@ class BridgeStore:
         *,
         event_type: str | None = None,
         now: float | None = None,
+        bot_open_id: str | None = None,
     ) -> tuple[dict[str, Any] | None, bool]:
         """Persist a raw Feishu event (never drops stale events; marks `stale`).
 
@@ -596,7 +686,7 @@ class BridgeStore:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
-            record = self._row_to_event(row) if row is not None else None
+            record = self._row_to_event(row, bot_open_id=bot_open_id) if row is not None else None
             if inserted:
                 self._event_cond.notify_all()
             return record, inserted
@@ -607,6 +697,7 @@ class BridgeStore:
         since_id: int = 0,
         limit: int = 50,
         wait_seconds: float = 0.0,
+        bot_open_id: str | None = None,
     ) -> dict[str, Any]:
         capped_limit = max(1, min(int(limit), 200))
         since = max(0, int(since_id))
@@ -633,11 +724,68 @@ class BridgeStore:
             latest_seq = int(meta["latest_seq"]) if meta and meta["latest_seq"] is not None else 0
             truncated = bool(since > 0 and oldest_seq is not None and since < (oldest_seq - 1))
             return {
-                "events": [self._row_to_event(r) for r in rows],
+                "events": [self._row_to_event(r, bot_open_id=bot_open_id) for r in rows],
                 "latest_seq": latest_seq,
                 "oldest_seq": oldest_seq,
                 "truncated": truncated,
             }
+
+    def list_observed_chat_bots(
+        self,
+        chat_id: str,
+        *,
+        bot_open_id: str | None = None,
+        human_open_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> dict[str, dict[str, Any]]:
+        """Return peer bot open_ids directly observed in persisted WS events for `chat_id`."""
+        cid = validate_path_token(chat_id, field_name="chat_id")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT raw_json FROM bridge_events WHERE chat_id = ? AND event_type = 'im.message.receive_v1' ORDER BY seq DESC LIMIT 200",
+                (cid,),
+            ).fetchall()
+        found: dict[str, dict[str, Any]] = {}
+        known_humans = set(human_open_ids or ())
+        if bot_open_id:
+            known_humans.add(bot_open_id)
+        for row in rows:
+            try:
+                raw = json.loads(row["raw_json"])
+            except Exception:
+                continue
+            norm = extract_normalized_event_fields(raw, bot_open_id=bot_open_id)
+            if norm["sender_type"] == "user" and norm["sender_open_id"]:
+                known_humans.add(norm["sender_open_id"])
+            if norm["sender_type"] in {"app", "bot"} and norm["sender_open_id"]:
+                oid = norm["sender_open_id"]
+                if oid.startswith("ou_") and oid != bot_open_id:
+                    found.setdefault(
+                        oid,
+                        {
+                            "open_id": oid,
+                            "app_id": None,
+                            "display_name": "",
+                            "source": "ws_event",
+                            "tentative": False,
+                        },
+                    )
+            for m in norm["mentions"]:
+                oid = m["open_id"]
+                if oid.startswith("ou_") and oid not in known_humans:
+                    entry = found.get(oid)
+                    if entry is None:
+                        found[oid] = {
+                            "open_id": oid,
+                            "app_id": None,
+                            "display_name": m["name"],
+                            "source": "ws_mention",
+                            "tentative": False,
+                        }
+                    elif m["name"] and not entry["display_name"]:
+                        entry["display_name"] = m["name"]
+        for hid in known_humans:
+            found.pop(hid, None)
+        return found
 
     def claim(
         self,
@@ -1270,6 +1418,40 @@ class FeishuBridgeApi:
         payload = self._request_json("GET", "/open-apis/im/v1/messages", params=params)
         return payload.get("data") if isinstance(payload.get("data"), dict) else {}
 
+    def list_chats(
+        self,
+        *,
+        page_size: int = 20,
+        page_token: str | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"page_size": max(1, min(int(page_size), 100))}
+        if page_token:
+            params["page_token"] = str(page_token)
+        payload = self._request_json("GET", "/open-apis/im/v1/chats", params=params)
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
+    def list_chat_members(
+        self,
+        *,
+        chat_id: str,
+        page_size: int = 50,
+        page_token: str | None = None,
+        member_id_type: str = "open_id",
+    ) -> dict[str, Any]:
+        cid = validate_path_token(chat_id, field_name="chat_id")
+        params: dict[str, Any] = {
+            "member_id_type": member_id_type,
+            "page_size": max(1, min(int(page_size), 100)),
+        }
+        if page_token:
+            params["page_token"] = str(page_token)
+        payload = self._request_json(
+            "GET",
+            f"/open-apis/im/v1/chats/{quote(cid, safe='')}/members",
+            params=params,
+        )
+        return payload.get("data") if isinstance(payload.get("data"), dict) else {}
+
     def download_message_resource(
         self,
         *,
@@ -1439,7 +1621,7 @@ class BridgeService:
             self._webhook.close()
 
     def ingest_raw_event(self, raw: dict[str, Any], *, event_type: str | None = None) -> tuple[dict[str, Any] | None, bool]:
-        record, inserted = self.store.record_event(raw, event_type=event_type)
+        record, inserted = self.store.record_event(raw, event_type=event_type, bot_open_id=self.bot_open_id)
         if inserted and record is not None and self._webhook is not None:
             self._webhook.enqueue(record)
         return record, inserted
@@ -1568,6 +1750,131 @@ class BridgeService:
             "deduped": bool(res.get("already_exists", False)),
         }
 
+    def discover_chat_peers(
+        self,
+        chat_id: str,
+        *,
+        page_size: int = 50,
+        max_pages: int = 1,
+    ) -> dict[str, Any]:
+        """Read-only group peer discovery combining human members, history mentions, and WS events.
+
+        Strictly avoids heuristic name-based merging between `mentions[]` (`open_id`) and
+        REST history Bot senders (`app_id` only). Keeps `discovered_bots` (exact `open_id`)
+        and `observed_bot_apps` (exact `app_id`) separate.
+        """
+        cid = validate_path_token(chat_id, field_name="chat_id")
+        capped_size = max(1, min(int(page_size), 50))
+        capped_pages = max(1, min(int(max_pages), 4))
+
+        humans: list[dict[str, Any]] = []
+        human_open_ids: set[str] = set()
+        members_error: dict[str, Any] | None = None
+        try:
+            mdata = self.api.list_chat_members(chat_id=cid, page_size=100)
+            for item in mdata.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                oid = str(item.get("member_id") or "").strip()
+                if oid.startswith("ou_"):
+                    human_open_ids.add(oid)
+                    humans.append({"open_id": oid, "name": str(item.get("name") or "").strip()})
+        except BridgeFeishuError as exc:
+            members_error = exc.to_payload()
+
+        scanned_messages = 0
+        history_items: list[dict[str, Any]] = []
+        page_token: str | None = None
+        for _ in range(capped_pages):
+            hdata = self.api.list_messages(
+                chat_id=cid,
+                page_size=capped_size,
+                sort_type="ByCreateTimeDesc",
+                page_token=page_token,
+            )
+            batch = hdata.get("items") or []
+            history_items.extend(batch)
+            scanned_messages += len(batch)
+            if not hdata.get("has_more") or not hdata.get("page_token"):
+                break
+            page_token = str(hdata["page_token"])
+
+        for msg in history_items:
+            if not isinstance(msg, dict):
+                continue
+            sender = msg.get("sender") or {}
+            if sender.get("sender_type") == "user" and sender.get("id_type") in (None, "", "open_id"):
+                sid = str(sender.get("id") or "").strip()
+                if sid.startswith("ou_"):
+                    human_open_ids.add(sid)
+
+        excluded = set(human_open_ids)
+        if self.bot_open_id:
+            excluded.add(self.bot_open_id)
+
+        bots_by_oid: dict[str, dict[str, Any]] = {}
+        apps_by_id: dict[str, dict[str, Any]] = {}
+
+        for msg in history_items:
+            if not isinstance(msg, dict):
+                continue
+            sender = msg.get("sender") or {}
+            if sender.get("sender_type") in {"app", "bot"}:
+                sid = str(sender.get("id") or "").strip()
+                if sid.startswith("cli_") and sid != self.app_id:
+                    apps_by_id.setdefault(sid, {"app_id": sid, "source": "history_sender"})
+            for m in normalize_mentions(msg.get("mentions"), bot_open_id=self.bot_open_id):
+                oid = m["open_id"]
+                if not oid.startswith("ou_") or oid in excluded:
+                    continue
+                cur = bots_by_oid.get(oid)
+                if cur is None:
+                    bots_by_oid[oid] = {
+                        "open_id": oid,
+                        "app_id": None,
+                        "display_name": m["name"],
+                        "source": "history_mention",
+                        "tentative": False,
+                    }
+                elif m["name"] and not cur["display_name"]:
+                    cur["display_name"] = m["name"]
+
+        # Merge live WS-observed bots strictly by exact open_id (never by display name)
+        ws_bots = self.store.list_observed_chat_bots(
+            cid,
+            bot_open_id=self.bot_open_id,
+            human_open_ids=human_open_ids,
+        )
+        for oid, wrec in ws_bots.items():
+            if oid in excluded:
+                continue
+            cur = bots_by_oid.get(oid)
+            if cur is None:
+                bots_by_oid[oid] = wrec
+            else:
+                if wrec["source"] not in cur["source"]:
+                    cur["source"] = f"{cur['source']}+{wrec['source']}"
+                if wrec["display_name"] and not cur["display_name"]:
+                    cur["display_name"] = wrec["display_name"]
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "chat_id": cid,
+            "self_bot_open_id": self.bot_open_id,
+            "scanned_messages": scanned_messages,
+            "humans": humans,
+            "discovered_bots": sorted(bots_by_oid.values(), key=lambda x: x["open_id"]),
+            "observed_bot_apps": sorted(apps_by_id.values(), key=lambda x: x["app_id"]),
+            "note": (
+                "Discovery != Trust: verify peer identity and add its app-scoped open_id to your local "
+                "trusted peer allowlist before accepting Bot @ dispatches. History app_ids and mention "
+                "open_ids are intentionally NOT merged by display name."
+            ),
+        }
+        if members_error is not None:
+            result["members_error"] = members_error
+        return result
+
 
 class BridgeHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -1647,9 +1954,55 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 since_id = int(_q("since_id", "0") or "0")
                 limit = int(_q("limit", "50") or "50")
                 wait_seconds = float(_q("wait_seconds", "0") or "0")
-                data = svc.store.list_events(since_id=since_id, limit=limit, wait_seconds=wait_seconds)
+                data = svc.store.list_events(
+                    since_id=since_id,
+                    limit=limit,
+                    wait_seconds=wait_seconds,
+                    bot_open_id=svc.bot_open_id,
+                )
                 self._send_json(200, data)
                 return
+
+            if path == "/chats":
+                page_size = int(_q("page_size", "20") or "20")
+                data = svc.api.list_chats(page_size=page_size, page_token=_q("page_token"))
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "data": data,
+                        "note": "Feishu im/v1/chats returns group chats only; p2p DMs are never listed here.",
+                    },
+                )
+                return
+
+            if path.startswith("/chats/"):
+                parts = [unquote(p) for p in path.strip("/").split("/")]
+                if len(parts) == 3 and parts[2] == "members":
+                    page_size = int(_q("page_size", "50") or "50")
+                    data = svc.api.list_chat_members(
+                        chat_id=parts[1],
+                        page_size=page_size,
+                        page_token=_q("page_token"),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "data": data,
+                            "note": (
+                                "Feishu im/v1/chats/{chat_id}/members returns human users only; "
+                                "use GET /chats/{chat_id}/peers to discover peer bots."
+                            ),
+                        },
+                    )
+                    return
+                if len(parts) == 3 and parts[2] == "peers":
+                    page_size = int(_q("page_size", "50") or "50")
+                    max_pages = int(_q("max_pages", "1") or "1")
+                    data = svc.discover_chat_peers(parts[1], page_size=page_size, max_pages=max_pages)
+                    self._send_json(200, data)
+                    return
 
             if path == "/claims":
                 stale_raw = _q("stale_seconds")

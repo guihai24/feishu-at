@@ -252,6 +252,48 @@ class BridgeClient:
             params["page_token"] = page_token
         return self.request_json("GET", "/messages", params=params, timeout=20.0)
 
+    def list_chats(
+        self,
+        *,
+        page_size: int = 20,
+        page_token: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, Any] = {"page_size": page_size}
+        if page_token:
+            params["page_token"] = page_token
+        return self.request_json("GET", "/chats", params=params, timeout=15.0)
+
+    def list_chat_members(
+        self,
+        *,
+        chat_id: str,
+        page_size: int = 50,
+        page_token: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        params: dict[str, Any] = {"page_size": page_size}
+        if page_token:
+            params["page_token"] = page_token
+        return self.request_json(
+            "GET",
+            f"/chats/{quote(chat_id, safe='')}/members",
+            params=params,
+            timeout=15.0,
+        )
+
+    def list_chat_peers(
+        self,
+        *,
+        chat_id: str,
+        page_size: int = 50,
+        max_pages: int = 1,
+    ) -> tuple[int, dict[str, Any]]:
+        return self.request_json(
+            "GET",
+            f"/chats/{quote(chat_id, safe='')}/peers",
+            params={"page_size": page_size, "max_pages": max_pages},
+            timeout=25.0,
+        )
+
     def download_media(
         self,
         *,

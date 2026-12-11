@@ -705,3 +705,230 @@ def test_bridge_cli_health_subprocess_bypasses_proxy_and_never_imports_lark(tmp_
         assert payload["version"] == BRIDGE_VERSION
     finally:
         _stop_test_bridge(ctx)
+
+
+def test_events_normalize_mentions_both_ws_and_rest_shapes_with_is_self(tmp_path: Path):
+    from collab_probe.bridge import normalize_mentions
+
+    ws_shape = [
+        {"key": "@_user_1", "id": {"open_id": "ou_bot_self"}, "name": "Muse"},
+        {"key": "@_user_2", "id": {"open_id": "ou_peer_1"}, "name": "Mini-Codex"},
+    ]
+    rest_shape = [
+        {"key": "@_user_1", "id": "ou_bot_self", "id_type": "open_id", "name": "Muse"},
+        {"key": "@_user_2", "id": "ou_peer_1", "id_type": "open_id", "name": "Mini-Codex"},
+    ]
+    expected = [
+        {"key": "@_user_1", "open_id": "ou_bot_self", "name": "Muse", "is_self": True},
+        {"key": "@_user_2", "open_id": "ou_peer_1", "name": "Mini-Codex", "is_self": False},
+    ]
+    assert normalize_mentions(ws_shape, bot_open_id="ou_bot_self") == expected
+    assert normalize_mentions(rest_shape, bot_open_id="ou_bot_self") == expected
+
+    # Verify /events returns top-level message_type, sender_type, sender_open_id, mentions with is_self
+    ctx = _start_test_bridge(
+        tmp_path,
+        lambda *a, **k: _FakeResponse(json_data={"code": 0, "tenant_access_token": "t", "expire": 7200}),
+    )
+    try:
+        fx = build_synthetic_bridge_fixtures()
+        ev_at = next(c for c in fx if c["id"] == "02_group_human_at_self")["events"][0]
+        ctx["service"].ingest_raw_event(ev_at, event_type="im.message.receive_v1")
+        code, data = ctx["client"].events(since_id=0, limit=10)
+        assert code == 200
+        item = data["events"][0]
+        assert item["chat_type"] == "group"
+        assert item["message_type"] == "text"
+        assert item["sender_type"] == "user"
+        assert item["sender_open_id"] == SYNTHETIC_OWNER_OPEN_ID
+        assert item["mentions"] == [
+            {"key": "@_user_1", "open_id": "ou_bot_self", "name": "TestBot", "is_self": True}
+        ]
+    finally:
+        _stop_test_bridge(ctx)
+
+
+def test_chats_members_and_peers_discovery_no_heuristic_name_merge(tmp_path: Path):
+    def handler(method, url, headers=None, params=None, json_body=None):
+        if "/auth/v3/tenant_access_token/internal" in url:
+            return _FakeResponse(json_data={"code": 0, "tenant_access_token": "tok", "expire": 7200})
+        if url.endswith("/open-apis/im/v1/chats") and method == "GET":
+            return _FakeResponse(
+                json_data={
+                    "code": 0,
+                    "data": {
+                        "items": [{"chat_id": SYNTHETIC_GROUP_CHAT_ID, "name": "Agent Team"}],
+                        "page_token": "next_p2",
+                        "has_more": True,
+                    },
+                }
+            )
+        if f"/open-apis/im/v1/chats/{SYNTHETIC_GROUP_CHAT_ID}/members" in url:
+            return _FakeResponse(
+                json_data={
+                    "code": 0,
+                    "data": {
+                        "items": [{"member_id": SYNTHETIC_OWNER_OPEN_ID, "name": "Owner"}],
+                        "has_more": False,
+                    },
+                }
+            )
+        if url.endswith("/open-apis/im/v1/messages") and method == "GET":
+            pt = (params or {}).get("page_token")
+            if not pt:
+                return _FakeResponse(
+                    json_data={
+                        "code": 0,
+                        "data": {
+                            "items": [
+                                {
+                                    "message_id": "om_hist_1",
+                                    "sender": {"sender_type": "user", "id": SYNTHETIC_OWNER_OPEN_ID, "id_type": "open_id"},
+                                    "mentions": [
+                                        {"key": "@_user_1", "id": "ou_peer_codex", "id_type": "open_id", "name": "Mini-Codex"},
+                                        {"key": "@_user_2", "id": "ou_bot_self", "id_type": "open_id", "name": "Muse"},
+                                    ],
+                                },
+                                {
+                                    "message_id": "om_hist_2",
+                                    "sender": {"sender_type": "app", "id": "cli_peer_codex", "id_type": "app_id"},
+                                    "mentions": [
+                                        {"key": "@_user_1", "id": SYNTHETIC_OWNER_OPEN_ID, "id_type": "open_id", "name": "Owner"},
+                                    ],
+                                },
+                            ],
+                            "has_more": True,
+                            "page_token": "hist_page_2",
+                        },
+                    }
+                )
+            return _FakeResponse(
+                json_data={
+                    "code": 0,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_hist_3",
+                                "sender": {"sender_type": "user", "id": SYNTHETIC_OWNER_OPEN_ID, "id_type": "open_id"},
+                                "mentions": [
+                                    {"key": "@_user_1", "id": "ou_peer_hermes", "id_type": "open_id", "name": "Mini-Hermes"},
+                                ],
+                            }
+                        ],
+                        "has_more": False,
+                    },
+                }
+            )
+        return _FakeResponse(status_code=404, json_data={"code": 404, "msg": "unexpected"})
+
+    ctx = _start_test_bridge(tmp_path, handler)
+    try:
+        # Also inject a live WS bot sender event for ou_peer_codex to verify exact open_id merge
+        ws_bot_ev = next(c for c in build_synthetic_bridge_fixtures() if c["id"] == "04_group_bot_at_self")["events"][0]
+        ws_bot_ev["event"]["sender"]["sender_id"]["open_id"] = "ou_peer_codex"
+        ctx["service"].ingest_raw_event(ws_bot_ev, event_type="im.message.receive_v1")
+
+        # 1. GET /chats (with pagination + p2p exclusion note)
+        c1, d1 = ctx["client"].list_chats(page_size=20)
+        assert c1 == 200 and d1["ok"] is True
+        assert d1["data"]["items"][0]["chat_id"] == SYNTHETIC_GROUP_CHAT_ID
+        assert d1["data"]["page_token"] == "next_p2"
+        assert "p2p" in d1["note"]
+
+        # 2. GET /chats/{id}/members
+        c2, d2 = ctx["client"].list_chat_members(chat_id=SYNTHETIC_GROUP_CHAT_ID)
+        assert c2 == 200 and d2["data"]["items"][0]["member_id"] == SYNTHETIC_OWNER_OPEN_ID
+        assert "human" in d2["note"].lower()
+
+        # 3. GET /chats/{id}/peers with max_pages=2 scans BOTH pages and NEVER merges cli_peer_codex by name
+        c3, d3 = ctx["client"].list_chat_peers(chat_id=SYNTHETIC_GROUP_CHAT_ID, page_size=2, max_pages=2)
+        assert c3 == 200 and d3["ok"] is True
+        assert d3["scanned_messages"] == 3
+        bots = {b["open_id"]: b for b in d3["discovered_bots"]}
+        assert set(bots.keys()) == {"ou_peer_codex", "ou_peer_hermes"}
+        assert bots["ou_peer_codex"]["display_name"] == "Mini-Codex"
+        assert bots["ou_peer_codex"]["app_id"] is None
+        assert bots["ou_peer_codex"]["tentative"] is False
+        assert "history_mention" in bots["ou_peer_codex"]["source"]
+        assert "ws_event" in bots["ou_peer_codex"]["source"]
+        # Self bot and human owner MUST NOT appear in discovered_bots
+        assert "ou_bot_self" not in bots
+        assert SYNTHETIC_OWNER_OPEN_ID not in bots
+        # History Bot app_id stays strictly separate in observed_bot_apps
+        assert d3["observed_bot_apps"] == [{"app_id": "cli_peer_codex", "source": "history_sender"}]
+        assert "Discovery != Trust" in d3["note"]
+    finally:
+        _stop_test_bridge(ctx)
+
+
+def test_legacy_muse_ingest_fails_closed_when_bridge_active(tmp_path: Path):
+    from collab_probe.muse_adapter import ActiveBridgeConflictError, MuseAdapter
+    from collab_probe.roster import Endpoint
+
+    state_dir = tmp_path / "muse-node"
+    state_dir.mkdir(mode=0o700)
+    db_path = state_dir / "muse.db"
+    ep = Endpoint("muse", "cli_muse_active", "oc_dm_1", {"muse": "ou_muse"})
+    peer_apps = {"muse": "cli_muse_active"}
+
+    class _FailIfCalledApi:
+        app_id = "cli_muse_active"
+
+        def get_message(self, mid):
+            raise AssertionError("get_message MUST NOT be called when active bridge conflict triggers!")
+
+    # Case 1: Active sibling bridge/bridge.lock held -> fail closed immediately
+    br_lock = BridgeProcessLock(state_dir / "bridge")
+    br_lock.acquire()
+    try:
+        with MuseAdapter(ep, peer_apps, db_path) as adapter:
+            with pytest.raises(ActiveBridgeConflictError, match="Active feishu-at bridge"):
+                adapter.ingest("om_123", _FailIfCalledApi(), process_lister=lambda: [])
+    finally:
+        br_lock.release()
+
+    # Case 2: Stale leftover bridge.lock after bridge stops + different-app bridge process -> does NOT trigger conflict
+    other_env = tmp_path / "other.env"
+    other_env.write_text("FEISHU_APP_ID=cli_other_app\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    same_env = tmp_path / "same.env"
+    same_env.write_text("FEISHU_APP_ID=cli_muse_active\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+
+    class _OrdinaryApi:
+        app_id = "cli_muse_active"
+
+        def get_message(self, mid):
+            return {
+                "code": 0,
+                "data": {
+                    "items": [
+                        {
+                            "message_id": mid,
+                            "chat_id": "oc_dm_1",
+                            "msg_type": "text",
+                            "body": {"content": json.dumps({"text": "hello"})},
+                            "sender": {"id": "ou_owner", "id_type": "open_id", "sender_type": "user"},
+                        }
+                    ]
+                },
+            }
+
+    with MuseAdapter(ep, peer_apps, db_path) as adapter:
+        # Different app_id bridge running -> allowed
+        res = adapter.ingest(
+            "om_ok_1",
+            _OrdinaryApi(),
+            process_lister=lambda: [
+                (8001, 1, f"/opt/.venv/bin/feishu-at bridge serve --env-file {other_env} --state-dir /tmp/o")
+            ],
+        )
+        assert res == "ordinary"
+
+        # Same app_id bridge process running -> fail closed immediately!
+        with pytest.raises(ActiveBridgeConflictError, match="PID=8002"):
+            adapter.ingest(
+                "om_block_1",
+                _FailIfCalledApi(),
+                process_lister=lambda: [
+                    (8002, 1, f"/opt/.venv/bin/feishu-at bridge serve --env-file {same_env} --state-dir /tmp/s")
+                ],
+            )

@@ -169,6 +169,23 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_media.add_argument("--type", dest="resource_type", default="image", choices=["image", "file"])
     p_media.add_argument("--out", required=True, help="output file path to write downloaded bytes")
 
+    p_chats = sub.add_parser("chats", help="list group chats the bot belongs to (p2p DMs are not returned by Feishu)")
+    _add_client_args(p_chats)
+    p_chats.add_argument("--page-size", type=int, default=20)
+    p_chats.add_argument("--page-token")
+
+    p_members = sub.add_parser("chat-members", help="list human members of a group chat (Feishu excludes bots)")
+    _add_client_args(p_members)
+    p_members.add_argument("--chat-id", required=True)
+    p_members.add_argument("--page-size", type=int, default=50)
+    p_members.add_argument("--page-token")
+
+    p_peers = sub.add_parser("peers", help="discover group humans and peer bots (history mentions + WS events, no name-merging)")
+    _add_client_args(p_peers)
+    p_peers.add_argument("--chat-id", required=True)
+    p_peers.add_argument("--page-size", type=int, default=50)
+    p_peers.add_argument("--max-pages", type=int, default=1)
+
     p_fix = sub.add_parser("selftest-fixtures", help="run or export the 11 offline synthetic bridge fixtures")
     p_fix.add_argument("--dump", action="store_true", help="dump raw synthetic fixture JSON instead of running selftest")
 
@@ -309,6 +326,20 @@ def _run_bridge_cli(argv: list[str]) -> int:
             else:
                 bp.error("messages requires --message-id or --chat-id")
                 return 2
+        elif bargs.bridge_cmd == "chats":
+            status, data = client.list_chats(page_size=bargs.page_size, page_token=bargs.page_token)
+        elif bargs.bridge_cmd == "chat-members":
+            status, data = client.list_chat_members(
+                chat_id=bargs.chat_id,
+                page_size=bargs.page_size,
+                page_token=bargs.page_token,
+            )
+        elif bargs.bridge_cmd == "peers":
+            status, data = client.list_chat_peers(
+                chat_id=bargs.chat_id,
+                page_size=bargs.page_size,
+                max_pages=bargs.max_pages,
+            )
         elif bargs.bridge_cmd == "media":
             status, blob, ctype = client.download_media(
                 message_id=bargs.message_id,

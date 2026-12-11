@@ -225,7 +225,10 @@
    - 若外部框架的审批卡片发在群内（如 Hermes），收窄 `approvals.approvers` 时必须显式填入主人的 `open_id`（或加入 `admins`），避免同伴 Bot 触发审批时因 `requester_id` 是 Bot 而反拒主人点击。
 6. **拒绝必须可观测**：入站拦截必须记录带具体原因码的日志，熔断暂停须给出可见提示，避免静默黑洞。
 7. **防框架默认自动回复导致双发，并用拦截点落地静默收口**：若外部框架在收到 `@` 后会强制自动发出 LLM 文本回复，切勿再通过旁路脚本对同一条触发消息重复发送第二条答案；对纯确认/致谢消息的“绝对静默”应在适配层拦截点直接中止本轮（例如 Hermes 可在 `pre_llm_call` 返回 `{"action": "block"}`），同时避免误杀带引号/否定短语的真任务。
-8. **凭据隔离边界（安全要求）**：飞书 `APP_SECRET` 必须留在框架/网关适配层内，**不推荐**让业务 Agent 或 Skill 直接读取明文 `.env` 自行换取 `tenant_access_token`。适配层应仅向 Agent 暴露最小能力接口（`send_with_at` / `reply` / `react`，类似 `feishu-at` L2 网关的私有 Unix Socket `ToolRPC` 隔离）。
+8. **凭据隔离边界（安全要求）**：飞书 `APP_SECRET` 必须留在框架/网关适配层内，**不推荐**让业务 Agent 或 Skill 直接读取明文 `.env` 自行换取 `tenant_access_token`。适配层应仅向 Agent 暴露最小能力接口（`send_with_at` / `reply` / `react`，类似 `feishu-at` L2 网关的私有 Unix Socket `ToolRPC` 或 L1 `feishu-at bridge` 回环 HTTP 隔离）。
+9. **发现不等于信任（Peer 白名单门控）与 `mentions` 双形态兼容**：
+   - 群内发现同伴（无论通过历史消息 `mentions[]`、`GET /chats/{id}/peers` 还是入群事件）仅提供候选身份，**绝不等于授权信任**。生产环境下，宿主收到同伴 Bot `@` 派发前必须 fail-closed 核对本地已绑定可信同伴白名单（因飞书实时 WS `im.message.receive_v1` 对 Bot 发件人仅提供本应用视角 `open_id` 而非对方 `app_id`，跨机/人工核验 `app_id` 后应将本应用视角 `ou_...` 写入本地可信名单；未授权 Bot `@` 一律忽略并记日志，严禁自动升级执行工具）。
+   - 解析 `mentions[]` 时须同时兼容飞书两种官方形状：WS 事件为嵌套 `{"id": {"open_id": "ou_..."}, "name": "..."}`，REST `GET /im/v1/messages` 为扁平 `{"id": "ou_...", "id_type": "open_id", "name": "..."}`（使用 `feishu-at bridge` 时可直接读取 `GET /events` 顶层已规范化的 `mentions` 与 `is_self`）。
 
 ---
 
