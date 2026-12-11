@@ -98,6 +98,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_serve.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help=f"TCP port (default {DEFAULT_BRIDGE_PORT}; 0 for ephemeral)")
     p_serve.add_argument("--retention-hours", type=float, default=default_retention_hours, help="retention TTL in hours (default 24)")
     p_serve.add_argument("--stale-seconds", type=float, default=default_stale_seconds, help="event age threshold for stale=true flag (default 1800)")
+    p_serve.add_argument("--max-disconnect-seconds", type=float, default=300.0, help="exit for supervisor restart if WS stays disconnected longer than N seconds (default 300; 0 disables)")
     p_serve.add_argument("--webhook-url", help="optional best-effort push webhook URL (SQLite /events remains primary)")
 
     p_health = sub.add_parser("health", help="fetch bridge health snapshot")
@@ -244,6 +245,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
             port=bargs.port,
             retention_hours=bargs.retention_hours,
             stale_seconds=bargs.stale_seconds,
+            max_disconnect_seconds=bargs.max_disconnect_seconds,
             webhook_url=bargs.webhook_url,
         )
 

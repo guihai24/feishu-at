@@ -143,7 +143,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 
   | 端点 | 等价薄 CLI (`feishu-at bridge ...`) | 核心语义 |
   |---|---|---|
-  | `GET /health` | `health --state-dir <dir>` | 原样包含 `FeishuReceiver.health_snapshot()` 5 字段（`connected` / `failed` / `last_error` / `connected_since` / `last_event_at`）+ `latest_seq` / `open_claims` / `waiting_claims` / `expired_waiting_claims` / `stale_escalated_claims` |
+  | `GET /health` | `health --state-dir <dir>` | 包含 `FeishuReceiver.health_snapshot()` 全部连接字段（`connected` / `failed` / `reconnecting` / `last_error` / `connected_since` / `disconnected_since` / `last_event_at`，保证未连接必有原因；连续断连超 `--max-disconnect-seconds` 默认 `300s` 自动触发 `ReconnectTimeout` 退出交由 `systemd` 自愈）+ `latest_seq` / `open_claims` / `waiting_claims` / `expired_waiting_claims` / `stale_escalated_claims` |
   | `GET /events?since_id=&limit=50&wait_seconds=25` | `events --since-id <N> --wait-seconds 25` | **主用入站方式（Long-Poll）**：客户端超时设 `> 30s` 并落盘 `last_seq`；顶层直接规范化输出 `chat_type`、`message_type`、`sender_type`、`sender_open_id`、`mentions`（统一为 `[{"key","open_id","name","is_self"}]`，兼容 WS/REST 双形态）、`create_time_ms`、`event_age_seconds`、`stale`（永不静默丢弃旧重推，由宿主决定跳过）并原样保留 `raw`；若 `since_id` 早于保留窗口返回 `truncated: true` + `oldest_seq`。亦支持可选 `--webhook-url` 尽力推送 |
   | `POST /claim` | `claim --message-id <om> --decision <fast\|escalated\|silent\|blocked> --extra '{...}'` | **SQLite 原子认领**（首次 `201`，重复 `409`）；支持自由格式 `extra` JSON 对象（`<= 16 KiB`，如 `{chat_id, chat_type, reply_mention_user_id}`）原样存取，支持 `allow_escalate_from="fast"` 原子单向升级并合并 `extra` |
   | `GET /claims/{mid}` / `GET /claims?state=open\|waiting\|completed\|cancelled` / `POST /claims/{mid}/wait` / `POST /claims/{mid}/resume` / `POST /claims/cancel` / `POST /claims/{mid}/complete` | `claims` / `wait-claim` / `resume-claim` / `cancel-claims` / `complete-claim` | `open → waiting`（记录 `waiting_for` 与 `wait_until`，默认 900s；180s 巡查自动跳过 `waiting`；`?state=waiting&expired=true` 查超时等同伴认领）；`wait`/`resume` 打在 `completed`/`cancelled` 上返回 `409` 绝不复活；`POST /claims/cancel` 按 `chat_id`/`message_id` 原子取消全部 `open`/`waiting`；TTL 清理绝不删 `open` 或 `waiting` |
@@ -160,7 +160,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   > **避坑：`mentions` 双形态差异**：飞书原始 WS 事件里 `mentions[]` 是**嵌套**结构 `{"id": {"open_id": "ou_..."}, "name": "..."}`，而 REST `GET /messages` 返回的是**扁平**结构 `{"id": "ou_...", "id_type": "open_id", "name": "..."}`。在 Bridge 模式下请直接读 `GET /events` 顶层已规范化的 `mentions`（含确定性 `is_self`），若自解析 REST 消息务必同时兼容嵌套与扁平两种形状。
 
 - **Bridge 宿主必做项 1：`waiting` 态防分叉 + 超时巡查（防静默卡死、防双唤醒）**：
-  - worker 向同伴 Bot 派发子任务并等待回复时：**① 派发发送带 `--claim-id <人类原消息ID>`**（过叫停闸但不误结单），**② 立刻调 `wait-claim --message-id <人类原消息ID> --waiting-for peer:<ou> --wait-timeout 900`** 把认领切为 `state="waiting"`（若同伴已提前回复结单，`wait-claim` 返回 `409` 无害失败、绝不复活）。
+  - worker 向同伴 Bot 派发子任务并等待回复时：**① 派发发送带 `--claim-id <人类原消息ID>`**（过叫停闸但不误结单），**② 立刻调 `wait-claim --message-id <人类原消息ID> --waiting-for peer:<ou> --wait-timeout 900 --extra '{"dispatched_chat_id":"<oc_目标群>"}'` **把认领切为 `state="waiting"`（跨聊 `DM → Group → DM` 记下 `dispatched_chat_id` 后，无论主人在私聊还是目标群叫停，`cancel-claims` 都能精准一并取消；若同伴已提前回复结单，`wait-claim` 返回 `409` 无害失败、绝不复活）。
   - 宿主 180s 巡查只扫 `state=open&decision=escalated&stale_seconds=180`（天然跳过 `waiting`，绝不复活 `blocked`/`silent`/`completed`/`cancelled`），且仅在本地在途事件文件/worker 锁**不存在**时重触发：
   ```sh
   # 示例：每 60s 巡查一次超 180s 未结单且非 waiting 的 open escalated 认领

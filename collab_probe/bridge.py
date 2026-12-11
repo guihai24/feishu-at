@@ -52,9 +52,10 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0.4"
+BRIDGE_VERSION = "0.2.0.5"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
+DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
 DEFAULT_WAIT_MAX_SECONDS = 25.0
 TOKEN_GRACE_SECONDS = 60.0
 MAX_EXTRA_BYTES = 16 * 1024
@@ -947,9 +948,14 @@ class BridgeStore:
         if chat_id:
             cid = validate_path_token(chat_id, field_name="chat_id")
             clauses.append(
-                "(json_extract(extra_json, '$.chat_id') = ? OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL))"
+                "("
+                "json_extract(extra_json, '$.chat_id') = ? "
+                "OR json_extract(extra_json, '$.dispatched_chat_id') = ? "
+                "OR json_extract(extra_json, '$.target_chat_id') = ? "
+                "OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL)"
+                ")"
             )
-            params.extend([cid, cid])
+            params.extend([cid, cid, cid, cid])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(int(limit), 500)))
         with self._lock:
@@ -1107,9 +1113,14 @@ class BridgeStore:
         if chat_id:
             cid = validate_path_token(chat_id, field_name="chat_id")
             clauses.append(
-                "(json_extract(extra_json, '$.chat_id') = ? OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL))"
+                "("
+                "json_extract(extra_json, '$.chat_id') = ? "
+                "OR json_extract(extra_json, '$.dispatched_chat_id') = ? "
+                "OR json_extract(extra_json, '$.target_chat_id') = ? "
+                "OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL)"
+                ")"
             )
-            params.extend([cid, cid])
+            params.extend([cid, cid, cid, cid])
         where = " AND ".join(clauses)
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -1879,11 +1890,13 @@ class BridgeService:
             "app_id": self.app_id,
             "bot_open_id": self.bot_open_id,
             "uptime_seconds": round(max(0.0, self._clock() - self._started_at), 1),
-            # Exact 5 fields matching FeishuReceiver.health_snapshot()
+            # Core connection fields matching FeishuReceiver.health_snapshot()
             "connected": bool(rx.get("connected", False)),
             "failed": bool(rx.get("failed", False)),
+            "reconnecting": bool(rx.get("reconnecting", False)),
             "last_error": rx.get("last_error"),
             "connected_since": rx.get("connected_since"),
+            "disconnected_since": rx.get("disconnected_since"),
             "last_event_at": rx.get("last_event_at"),
             "latest_seq": st["latest_seq"],
             "open_claims": st["open_claims"],
@@ -2501,6 +2514,7 @@ def serve_bridge(
     port: int = DEFAULT_BRIDGE_PORT,
     retention_hours: float = DEFAULT_RETENTION_HOURS,
     stale_seconds: float = DEFAULT_STALE_SECONDS,
+    max_disconnect_seconds: float = DEFAULT_MAX_DISCONNECT_SECONDS,
     webhook_url: str | None = None,
 ) -> int:
     """Run the resident `feishu-at bridge` daemon (Feishu WS + loopback HTTP)."""
@@ -2625,6 +2639,7 @@ def serve_bridge(
                 time.sleep(0.1)
             logger.info("feishu-at bridge WebSocket connected app_id=%s bot_open_id=%s", app_id, bot_open_id)
             while not stop.is_set():
+                receiver.check_disconnect_timeout(max_disconnect_seconds)
                 if receiver.failed.is_set():
                     raise RuntimeError(f"bridge Feishu WebSocket failed: {receiver.last_error}")
                 time.sleep(0.5)

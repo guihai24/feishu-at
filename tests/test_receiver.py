@@ -225,3 +225,95 @@ def test_receiver_health_snapshot_tracks_connected_since_and_last_event_at(tmp_p
     closed = receiver.health_snapshot()
     assert closed["connected"] is False
     assert closed["connected_since"] is None
+    assert closed["last_error"] is not None
+
+
+def test_receiver_clean_reconnect_does_not_fail_while_dead_loop_and_timeout_do(tmp_path):
+    """Verify exact lark_oapi reconnect semantics:
+    1) Clean exit of old `_receive_message_loop` AFTER successful reconnect (`_conn` alive) MUST NOT fail.
+    2) Clean exit of `_receive_message_loop` with `_conn is None` MUST fail with `SdkTaskEnded:_receive_message_loop`.
+    3) Clean exit of `_ping_loop` MUST fail with `SdkTaskEnded:_ping_loop`.
+    4) `on_reconnecting`/`on_reconnected` populate `reconnecting`/`disconnected_since`/`last_error`,
+       and `check_disconnect_timeout(300)` tolerates 200s and trips `ReconnectTimeout` at 301s.
+    """
+    class ReconnectClient:
+        def __init__(self, app_id, secret, *, event_handler, log_level):
+            self._conn = None
+            self._auto_reconnect = True
+            self.on_reconnecting = lambda: None
+            self.on_reconnected = lambda: None
+
+        async def _connect(self):
+            self._conn = object()
+
+        async def _disconnect(self):
+            self._conn = None
+
+        async def _ping_loop(self):
+            await asyncio.Event().wait()
+
+    # Case 1 + 4: on_reconnecting -> clean old receive_loop exit AFTER new _conn -> on_reconnected -> stays healthy
+    with FeishuReceiver("cli_rc1", "no-secret", lambda *_: None, factory=ReconnectClient, lease_dir=tmp_path) as rx:
+        assert rx.connected.wait(1)
+        # Simulate disconnect + on_reconnecting
+        rx.client._conn = None
+        rx.client.on_reconnecting()
+        snap_dc = rx.health_snapshot()
+        assert snap_dc["connected"] is False
+        assert snap_dc["failed"] is False
+        assert snap_dc["reconnecting"] is True
+        assert snap_dc["last_error"] == "reconnecting"
+        assert isinstance(snap_dc["disconnected_since"], float)
+
+        # Watchdog at 200s (<300s) MUST NOT trip (tolerates 2 SDK retry cycles)
+        assert rx.check_disconnect_timeout(300.0, now=snap_dc["disconnected_since"] + 200.0) is False
+        assert rx.failed.is_set() is False
+
+        # Simulate successful reconnect: new _conn assigned BEFORE old _receive_message_loop returns cleanly
+        async def _receive_message_loop():
+            return None
+
+        rx.client._conn = object()
+        fut = asyncio.run_coroutine_threadsafe(_receive_message_loop(), rx.loop)
+        fut.result(timeout=2)
+        rx.client.on_reconnected()
+        snap_ok = rx.health_snapshot()
+        assert snap_ok["connected"] is True
+        assert snap_ok["failed"] is False
+        assert snap_ok["reconnecting"] is False
+        assert snap_ok["last_error"] is None
+        assert snap_ok["disconnected_since"] is None
+
+        # Now simulate stuck reconnect past 300s -> trips ReconnectTimeout!
+        rx.client._conn = None
+        rx.client.on_reconnecting()
+        dc_at = rx.disconnected_since
+        assert dc_at is not None
+        assert rx.check_disconnect_timeout(300.0, now=dc_at + 301.0) is True
+        assert rx.failed.is_set() is True
+        assert rx.last_error == "ReconnectTimeout"
+
+    # Case 2: clean exit of _receive_message_loop when _conn is None -> immediate SdkTaskEnded fail
+    with FeishuReceiver("cli_rc2", "no-secret", lambda *_: None, factory=ReconnectClient, lease_dir=tmp_path) as rx2:
+        assert rx2.connected.wait(1)
+        rx2.client._conn = None
+
+        async def _receive_message_loop():
+            return None
+
+        fut = asyncio.run_coroutine_threadsafe(_receive_message_loop(), rx2.loop)
+        fut.result(timeout=2)
+        assert rx2.failed.wait(1)
+        assert rx2.last_error == "SdkTaskEnded:_receive_message_loop"
+
+    # Case 3: clean exit of _ping_loop -> immediate SdkTaskEnded:_ping_loop fail
+    with FeishuReceiver("cli_rc3", "no-secret", lambda *_: None, factory=ReconnectClient, lease_dir=tmp_path) as rx3:
+        assert rx3.connected.wait(1)
+
+        async def _ping_loop():
+            return None
+
+        fut = asyncio.run_coroutine_threadsafe(_ping_loop(), rx3.loop)
+        fut.result(timeout=2)
+        assert rx3.failed.wait(1)
+        assert rx3.last_error == "SdkTaskEnded:_ping_loop"

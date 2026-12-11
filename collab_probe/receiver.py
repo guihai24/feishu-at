@@ -6,6 +6,7 @@ from hashlib import sha256
 import importlib
 import importlib.util
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import tempfile
@@ -13,6 +14,7 @@ from threading import Event, Lock, Thread
 import time
 from urllib.parse import urlparse
 
+logger = logging.getLogger("collab_probe.receiver")
 _SDK_OWNER = Lock()
 
 
@@ -160,6 +162,8 @@ class FeishuReceiver:
         self._closed = False
         self._closing = Event()
         self.last_error: str | None = None
+        self.reconnecting: bool = False
+        self.disconnected_since: float | None = None
         self.connected_since: float | None = None
         self.last_event_at: float | None = None
         try:
@@ -203,6 +207,10 @@ class FeishuReceiver:
                 builder = builder.register_p2_card_action_trigger(_wrap_callback(on_card_action))
             handler = builder.build()
             self.client = (factory or lark.ws.Client)(app_id, secret, event_handler=handler, log_level=lark.LogLevel.ERROR)
+            if hasattr(self.client, "on_reconnecting"):
+                self.client.on_reconnecting = self._on_reconnecting
+            if hasattr(self.client, "on_reconnected"):
+                self.client.on_reconnected = self._on_reconnected
             self.connected, self.failed = Event(), Event()
             self._end = asyncio.Event()
             self.loop.set_task_factory(self._task_factory)
@@ -234,21 +242,86 @@ class FeishuReceiver:
         self.loop.create_task(self.client._ping_loop())
         await self._end.wait()
 
+    def _on_reconnecting(self):
+        if self._closing.is_set():
+            return
+        self.reconnecting = True
+        if self.disconnected_since is None:
+            self.disconnected_since = time.time()
+        if not self.last_error:
+            self.last_error = "reconnecting"
+        logger.warning("feishu_receiver_reconnecting disconnected_since=%.3f", self.disconnected_since)
+
+    def _on_reconnected(self):
+        if self._closing.is_set():
+            return
+        self.reconnecting = False
+        self.disconnected_since = None
+        self.connected_since = time.time()
+        if self.last_error == "reconnecting":
+            self.last_error = None
+        logger.info("feishu_receiver_reconnected connected_since=%.3f", self.connected_since)
+
     def _task_factory(self, loop, coroutine, context=None):
         task = asyncio.Task(coroutine, loop=loop, context=context)
         name = getattr(coroutine, "__name__", "")
         if name in {"_receive_message_loop", "_reconnect", "_ping_loop"}:
+            task._fac_sdk_name = name  # type: ignore[attr-defined]
             task.add_done_callback(self._sdk_task_done)
         return task
 
     def _sdk_task_done(self, task):
         if task.cancelled() or self._closing.is_set():
             return
+        name = getattr(task, "_fac_sdk_name", None) or getattr(task.get_coro(), "__name__", "sdk_task")
         exc = task.exception()
         if exc is not None:
             self.last_error = type(exc).__name__
+            self.reconnecting = False
             self.failed.set()
             self._end.set()
+            logger.error("feishu_receiver_task_failed task=%s err=%s", name, self.last_error)
+            return
+        # Clean return: normal after a successful _reconnect() when self.client._conn is ALREADY replaced.
+        # Fail ONLY if _ping_loop stopped or no active _conn exists (genuine dead loop).
+        if name == "_ping_loop" or self.client._conn is None:
+            self.last_error = f"SdkTaskEnded:{name}"
+            self.reconnecting = False
+            self.failed.set()
+            self._end.set()
+            logger.error("feishu_receiver_task_ended_cleanly task=%s", name)
+
+    def check_disconnect_timeout(self, max_disconnect_seconds: float = 300.0, *, now: float | None = None) -> bool:
+        """Trip `failed` if receiver stays continuously disconnected past `max_disconnect_seconds`."""
+        if self._closing.is_set() or self.failed.is_set():
+            return self.failed.is_set()
+        if self.ready():
+            self.disconnected_since = None
+            return False
+        if max_disconnect_seconds <= 0:
+            return False
+        ts = time.time() if now is None else float(now)
+        if self.disconnected_since is None:
+            self.disconnected_since = ts
+            if not self.last_error:
+                self.last_error = "reconnecting" if self.reconnecting else "disconnected"
+            return False
+        if (ts - self.disconnected_since) >= float(max_disconnect_seconds):
+            self.last_error = "ReconnectTimeout"
+            self.reconnecting = False
+            self.failed.set()
+            try:
+                if self.thread.is_alive():
+                    self.loop.call_soon_threadsafe(self._end.set)
+            except Exception:
+                pass
+            logger.error(
+                "feishu_receiver_reconnect_timeout disconnected_seconds=%.1f max=%.1f",
+                ts - self.disconnected_since,
+                max_disconnect_seconds,
+            )
+            return True
+        return False
 
     def _listen(self):
         asyncio.set_event_loop(self.loop)
@@ -275,11 +348,17 @@ class FeishuReceiver:
 
     def health_snapshot(self) -> dict:
         """Read-only connection & event-freshness snapshot (never exposes secrets or proxy URLs)."""
+        is_connected = self.ready()
+        err = self.last_error
+        if not is_connected and not err:
+            err = "reconnecting" if self.reconnecting else "disconnected"
         return {
-            "connected": self.ready(),
+            "connected": is_connected,
             "failed": self.failed.is_set(),
-            "last_error": self.last_error,
+            "reconnecting": self.reconnecting and not is_connected,
+            "last_error": err,
             "connected_since": self.connected_since,
+            "disconnected_since": None if is_connected else self.disconnected_since,
             "last_event_at": self.last_event_at,
         }
 

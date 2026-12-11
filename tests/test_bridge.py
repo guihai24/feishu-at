@@ -1056,12 +1056,29 @@ def test_cancel_claims_physically_blocks_send_claim_id_origin_and_react(tmp_path
             owner="daemon",
             extra={"chat_id": SYNTHETIC_DM_CHAT_ID},
         )
+        # Claim 4 in DM dispatched to the group (extra.dispatched_chat_id == group -> MUST be cancelled by group stop!)
+        ctx["client"].claim(
+            message_id="om_dm_dispatched_to_group",
+            decision="escalated",
+            owner="daemon",
+            extra={"chat_id": SYNTHETIC_DM_CHAT_ID},
+        )
+        ctx["client"].wait_claim(
+            "om_dm_dispatched_to_group",
+            waiting_for="peer:ou_peer",
+            extra={"dispatched_chat_id": SYNTHETIC_GROUP_CHAT_ID},
+        )
 
         # Human says stop in group -> cancel_claims(chat_id=SYNTHETIC_GROUP_CHAT_ID)
         cc, dc = ctx["client"].cancel_claims(chat_id=SYNTHETIC_GROUP_CHAT_ID, owner="daemon", reason="human_stop")
-        assert cc == 200 and dc["cancelled_count"] == 2
-        assert set(dc["cancelled_message_ids"]) == {"om_stop_open", "om_02_group_human_at_self"}
+        assert cc == 200 and dc["cancelled_count"] == 3
+        assert set(dc["cancelled_message_ids"]) == {
+            "om_stop_open",
+            "om_02_group_human_at_self",
+            "om_dm_dispatched_to_group",
+        }
         assert ctx["store"].get_claim("om_dm_keep")["state"] == "open"
+        assert ctx["store"].get_claim("om_dm_dispatched_to_group")["state"] == "cancelled"
 
         # Physical Gate 1: Peer dispatch with claim_id pointing to cancelled claim -> 409, ZERO Feishu calls!
         c_p, d_p = ctx["client"].send(
