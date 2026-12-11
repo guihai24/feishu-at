@@ -348,6 +348,16 @@ def _classify_process(cmd: str, *, _depth: int = 0) -> tuple[str | None, list[st
                 return "openclaw", tokens
         return None, tokens
 
+    # 0b. macOS launchd osascript wrapper (`osascript -l JavaScript -e '...hermes gateway run...'`):
+    #     require an explicit live gateway command (`gateway run|start`) so non-gateway scripts never match.
+    if exe == "osascript":
+        blob = " ".join(rest).lower()
+        if re.search(r"(?:^|[\s/\"'])hermes\b[^\n]*?\bgateway\s+(?:run|start)\b", blob):
+            return "hermes", tokens
+        if re.search(r"(?:^|[\s/\"'])openclaw\b[^\n]*?\bgateway\s+(?:run|start)\b", blob):
+            return "openclaw", tokens
+        return None, tokens
+
     # 1. feishu-at / collab_probe: match ONLY when its subcommand token is `serve`.
     subcmd_pos: int | None = None
     if exe == "feishu-at":
@@ -492,10 +502,65 @@ def _tree_supervision_state(
     return "supervised" if daemon_files else "unsupervised"
 
 
+def _read_feishu_at_proc_app_id(cmd: str) -> str | None:
+    """Safely extract public `app_id` from a running `feishu-at serve` process's `--config`/`--agent`."""
+    m_cfg = re.search(r"--config(?:\s+|=)(\S+)", cmd)
+    m_agent = re.search(r"--agent(?:\s+|=)([A-Za-z0-9_-]+)", cmd)
+    if not m_cfg or not m_agent:
+        return None
+    try:
+        cfg = load_config(Path(m_cfg.group(1)).expanduser(), m_agent.group(1))
+        app_id = (cfg.endpoint.app_id or "").strip()
+        return app_id if app_id.startswith("cli_") else None
+    except Exception:
+        return None
+
+
+def _read_external_framework_app_id(
+    fw: str,
+    *,
+    home: Path,
+    environ: dict[str, str] | None = None,
+) -> str | None:
+    """Safely read ONLY the public `app_id` (`cli_...`) from an external framework's user config.
+
+    Never reads, logs, or returns `APP_SECRET` and never inspects `/proc/<pid>/environ`.
+    """
+    env_map = os.environ if environ is None else environ
+    try:
+        if fw == "hermes":
+            hermes_home = Path(env_map["HERMES_HOME"]).expanduser() if env_map.get("HERMES_HOME") else (home / ".hermes")
+            env_path = hermes_home / ".env"
+            if not env_path.is_file():
+                return None
+            for raw in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "FEISHU_APP_ID":
+                    val = v.strip().strip('"').strip("'")
+                    return val if val.startswith("cli_") else None
+            return None
+        if fw == "openclaw":
+            cfg_path = home / ".openclaw" / "openclaw.json"
+            if not cfg_path.is_file():
+                return None
+            data = json.loads(cfg_path.read_text(encoding="utf-8", errors="ignore"))
+            feishu = (data.get("channels") or {}).get("feishu") or {}
+            val = str(feishu.get("appId") or feishu.get("app_id") or "").strip()
+            return val if val.startswith("cli_") else None
+    except Exception:
+        return None
+    return None
+
+
 def scan_local_receivers(
     *,
     config_path: str | Path | None = None,
     agent: str | None = None,
+    target_app_id: str | None = None,
+    environ: dict[str, str] | None = None,
     process_lister: Callable[[], list[tuple[int, int, str]]] | None = None,
     cgroup_reader: Callable[[int], str | None] | None = None,
     home_dir: Path | None = None,
@@ -526,17 +591,177 @@ def scan_local_receivers(
     results: list[dict[str, Any]] = []
 
     if config_path and agent:
-        cfg_str = str(Path(config_path).expanduser().resolve())
+        cfg_resolved = Path(config_path).expanduser().resolve()
+        cfg_str = str(cfg_resolved)
+        cfg_mode: str | None = None
+        cfg_cred_file: str = ""
+        resolved_app_id = (target_app_id or "").strip() or None
+        try:
+            loaded_cfg = load_config(cfg_resolved, agent)
+            cfg_mode = loaded_cfg.mode
+            cfg_cred_file = str(loaded_cfg.credential_file or "")
+            if not resolved_app_id:
+                resolved_app_id = (loaded_cfg.endpoint.app_id or "").strip() or None
+        except Exception:
+            pass
+
         matched: list[tuple[int, int, str]] = []
         for pid, ppid, cmd in feishu_at_procs:
             same_agent = bool(re.search(rf"--agent(?:\s+|=){re.escape(agent)}(?:\s|$)", cmd))
             same_cfg = cfg_str in cmd or str(config_path) in cmd
-            if same_agent and same_cfg:
+            proc_app_id = _read_feishu_at_proc_app_id(cmd) if resolved_app_id else None
+            if resolved_app_id and proc_app_id == resolved_app_id:
+                matched.append((pid, ppid, cmd))
+            elif same_agent and same_cfg:
                 matched.append((pid, ppid, cmd))
             elif same_agent and not any(tok in cmd for tok in ("--config ", "--config=")):
                 matched.append((pid, ppid, cmd))
 
         trees = _collapse_process_trees(matched, all_ppids)
+
+        # Match external framework receivers by exact App ID (never by blind cross-agent flag),
+        # falling back to framework name/credential-path only when external app_id is unavailable on disk.
+        matching_ext: list[tuple[str, list[dict[str, Any]], str | None]] = []
+        for fw, items in sorted(external_procs.items()):
+            ext_trees = _collapse_process_trees(items, all_ppids)
+            ext_app_id = _read_external_framework_app_id(fw, home=home, environ=environ)
+            if resolved_app_id and ext_app_id:
+                is_same_app = ext_app_id == resolved_app_id
+            else:
+                is_same_app = (
+                    fw in agent.lower()
+                    or (cfg_cred_file and f".{fw}" in cfg_cred_file.lower())
+                )
+            if is_same_app:
+                matching_ext.append((fw, ext_trees, ext_app_id))
+
+        if cfg_mode == "native":
+            ext_count = sum(len(et) for _, et, _ in matching_ext)
+            if trees and ext_count > 0:
+                fat_pids = [t["root_pid"] for t in trees]
+                ext_pids = [t["root_pid"] for _, et, _ in matching_ext for t in et]
+                results.append({
+                    "name": "local_receivers",
+                    "status": "fail",
+                    "required": True,
+                    "summary": (
+                        f"检测到同一 App ID 同时运行了 feishu-at 网关（PID={fat_pids}）与外部框架接收器（PID={ext_pids}），"
+                        "同一 App ID 双 WebSocket 会互相抢事件！请立即停掉 feishu-at 进程"
+                    ),
+                    "details": {
+                        "mode": "native",
+                        "feishu_at_pids": fat_pids,
+                        "external_pids": ext_pids,
+                        "fix_snippet": f"kill {' '.join(str(p) for p in fat_pids)}",
+                    },
+                })
+                return results
+            if ext_count > 1:
+                ext_pids = [t["root_pid"] for _, et, _ in matching_ext for t in et]
+                results.append({
+                    "name": "local_receivers",
+                    "status": "fail",
+                    "required": True,
+                    "summary": f"检测到同一 App ID 存在 {ext_count} 个独立外部框架接收实例（PID={ext_pids}），同一 App ID 双 WebSocket 会互相抢事件！",
+                    "details": {"mode": "native", "pids": ext_pids},
+                })
+                return results
+            if ext_count == 1:
+                fw, ext_trees, ext_app_id = matching_ext[0]
+                ext_tree = ext_trees[0]
+                ext_daemons = _has_user_daemon_file(home, plat, (fw,))
+                sup_state = _tree_supervision_state(ext_tree, plat=plat, daemon_files=ext_daemons, cgroup_reader=cg_read)
+                native_install_cmd = f"{fw} gateway install" if fw in {"hermes", "openclaw"} else f"# 请为 {fw} 配置系统守护"
+                if sup_state == "supervised":
+                    results.append({
+                        "name": "local_receivers",
+                        "status": "pass",
+                        "required": False,
+                        "summary": (
+                            f"原生框架 {fw} 单实例运行正常（根 PID={ext_tree['root_pid']}，进程树={ext_tree['pids']}，已由系统守护托管）；"
+                            f"该 App ID 已由 {fw} 独占长连接，切勿再运行 feishu-at serve/up"
+                        ),
+                        "details": {
+                            "mode": "native",
+                            "framework": fw,
+                            "app_id": ext_app_id or resolved_app_id,
+                            "pid": ext_tree["root_pid"],
+                            "pids": ext_tree["pids"],
+                            "daemon_files": ext_daemons,
+                        },
+                    })
+                elif sup_state == "container":
+                    results.append({
+                        "name": "local_receivers",
+                        "status": "skip",
+                        "required": False,
+                        "summary": (
+                            f"原生框架 {fw} 单实例运行在容器内（根 PID={ext_tree['root_pid']}，进程树={ext_tree['pids']}），"
+                            "常驻守护由容器编排层负责，切勿再运行 feishu-at serve/up"
+                        ),
+                        "details": {"mode": "native", "framework": fw, "pid": ext_tree["root_pid"], "pids": ext_tree["pids"], "supervision": "container"},
+                    })
+                else:
+                    results.append({
+                        "name": "local_receivers",
+                        "status": "warn",
+                        "required": False,
+                        "summary": f"原生框架 {fw} 正在运行但疑似未由系统守护托管（根 PID={ext_tree['root_pid']}，进程树={ext_tree['pids']}），机器重启后会失联；切勿运行 feishu-at up",
+                        "details": {
+                            "mode": "native",
+                            "framework": fw,
+                            "pid": ext_tree["root_pid"],
+                            "pids": ext_tree["pids"],
+                            "fix_snippet": native_install_cmd,
+                        },
+                    })
+                return results
+            # mode == "native" and no external framework running
+            if len(trees) > 1:
+                root_pids = [t["root_pid"] for t in trees]
+                results.append({
+                    "name": "local_receivers",
+                    "status": "fail",
+                    "required": True,
+                    "summary": f"检测到同一节点 {agent} 存在 {len(trees)} 个运行中的网关实例（PID={root_pids}），同一 App ID 双 WebSocket 会互相抢事件！",
+                    "details": {"mode": "native", "pids": root_pids},
+                })
+                return results
+            hint_fw = "hermes" if "hermes" in agent.lower() else ("openclaw" if "openclaw" in agent.lower() else agent)
+            native_cmd = f"{hint_fw} gateway install" if hint_fw in {"hermes", "openclaw"} else f"# 请启动 {agent} 对应的原生框架守护"
+            results.append({
+                "name": "local_receivers",
+                "status": "warn",
+                "required": False,
+                "summary": f"本机未检测到运行中的原生框架（mode=native, agent={agent}）接收进程；请启动原生框架守护（不要对 native 节点运行 feishu-at up）",
+                "details": {"mode": "native", "fix_snippet": native_cmd},
+            })
+            return results
+
+        # Gateway mode (or fallback when config couldn't be parsed): block if an external framework owns the SAME App ID!
+        if matching_ext:
+            ext_desc = "、".join(
+                f"{fw}(根 PID={[t['root_pid'] for t in et]}, 进程树={[p for t in et for p in t['pids']]})"
+                for fw, et, _ in matching_ext
+            )
+            ext_root_pids = [t["root_pid"] for _, et, _ in matching_ext for t in et]
+            results.append({
+                "name": "local_receivers",
+                "status": "fail",
+                "required": True,
+                "summary": (
+                    f"检测到外部框架 {ext_desc} 已占用同一 App ID"
+                    + (f"（{resolved_app_id}）" if resolved_app_id else "")
+                    + "，同一 App ID 双 WebSocket 会互相抢事件！请先停止外部框架网关，或改走纯 L1 外部框架路径（切勿运行 feishu-at up/serve）"
+                ),
+                "details": {
+                    "app_id": resolved_app_id,
+                    "external_pids": ext_root_pids,
+                    "feishu_at_pids": [t["root_pid"] for t in trees],
+                },
+            })
+            return results
+
         daemon_files = _has_user_daemon_file(
             home,
             plat,
@@ -986,6 +1211,8 @@ def run_doctor(
     for proc_check in scan_local_receivers(
         config_path=config_path,
         agent=agent,
+        target_app_id=app_id,
+        environ=environ,
         process_lister=process_lister,
         cgroup_reader=cgroup_reader,
         home_dir=home_dir,

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-at"
-version = "0.1.1.8"
+version = "0.1.1.9"
 description = "Connect heterogeneous AI agents across hosts in Feishu/Lark — @-mention collaboration protocol, durable gateway runtime, and Chinese human-in-the-loop approval cards"
 readme = "README.md"
 license = {text = "MIT"}

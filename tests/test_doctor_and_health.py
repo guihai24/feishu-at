@@ -629,3 +629,160 @@ def test_doctor_probe_cleanup_retries_and_reports_remaining_ids(tmp_path, monkey
     assert by_name["probe_cleanup"]["status"] == "warn"
     assert "om_root" in by_name["probe_cleanup"]["summary"]
     assert by_name["probe_cleanup"]["details"]["remaining_message_ids"] == ["om_root"]
+
+
+def test_classify_process_macos_osascript_and_pm_launcher_boundaries():
+    from collab_probe.doctor import _classify_process
+
+    osascript_live = (
+        '/usr/bin/osascript -l JavaScript -e ObjC.import("stdlib"); '
+        'const status=$.system("exec /opt/hermes/bin/hermes --run-module hermes_cli.stderr_timestamp -- '
+        '/opt/hermes/bin/hermes gateway run --external-supervisor >> /tmp/gw.log");'
+    )
+    osascript_status = (
+        '/usr/bin/osascript -l JavaScript -e ObjC.import("stdlib"); '
+        '$.system("exec /opt/hermes/bin/hermes gateway status");'
+    )
+    pm_gateway = "/opt/hermes/python3 -I -c import os, re, sys\nfrom hermes_cli.main import main\nsys.exit(main())\n gateway run --external-supervisor"
+    pm_chat = "/opt/hermes/python3 -I -c import os, re, sys\nfrom hermes_cli.main import main\nsys.exit(main())\n chat"
+
+    assert _classify_process(osascript_live)[0] == "hermes"
+    assert _classify_process(osascript_status)[0] is None
+    assert _classify_process(pm_gateway)[0] == "hermes"
+    assert _classify_process(pm_chat)[0] is None
+
+
+def test_scan_local_receivers_native_three_layer_osascript_tree_and_appid_collision(tmp_path):
+    from collab_probe.doctor import scan_local_receivers
+
+    home = tmp_path / "home"
+    (home / ".hermes").mkdir(parents=True, mode=0o700)
+    (home / ".hermes" / ".env").write_text("FEISHU_APP_ID=cli_hermes_real\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    (home / "Library" / "LaunchAgents").mkdir(parents=True)
+    (home / "Library" / "LaunchAgents" / "ai.hermes.gateway.plist").write_text("<plist>hermes</plist>", encoding="utf-8")
+
+    # Copied credential file in an unrelated path to prove App ID comparison beats path heuristics.
+    copied_env = tmp_path / "custom-copied.env"
+    copied_env.write_text("FEISHU_APP_ID=cli_hermes_real\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    os.chmod(copied_env, 0o600)
+
+    codex_env = tmp_path / "codex.env"
+    codex_env.write_text("FEISHU_APP_ID=cli_codex_other\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    os.chmod(codex_env, 0o600)
+
+    cfg_path = tmp_path / "runtime.toml"
+    cfg_path.write_text(
+        f"""
+[agents.hermes]
+mode = "native"
+app_id = "cli_hermes_real"
+chat_id = "oc_team"
+state = "{tmp_path / 'st_hermes'}"
+credential_file = "{copied_env}"
+credential_prefix = "FEISHU_"
+[agents.hermes.bindings]
+hermes = "ou_h"
+
+[agents.hermes_gw_conflict]
+mode = "gateway"
+app_id = "cli_hermes_real"
+chat_id = "oc_team"
+state = "{tmp_path / 'st_conflict'}"
+credential_file = "{copied_env}"
+credential_prefix = "FEISHU_"
+[agents.hermes_gw_conflict.bindings]
+hermes_gw_conflict = "ou_h"
+
+[agents.codex]
+mode = "gateway"
+app_id = "cli_codex_other"
+chat_id = "oc_team"
+state = "{tmp_path / 'st_codex'}"
+credential_file = "{codex_env}"
+credential_prefix = "FEISHU_"
+[agents.codex.bindings]
+codex = "ou_c"
+""",
+        encoding="utf-8",
+    )
+    (home / "Library" / "LaunchAgents" / "com.fac.codex.plist").write_text(str(cfg_path), encoding="utf-8")
+
+    procs = [
+        (36331, 1, '/usr/bin/osascript -l JavaScript -e ObjC.import("stdlib"); $.system("exec /opt/hermes/bin/hermes gateway run --external-supervisor");'),
+        (36335, 36331, "/opt/hermes/python3 -I -c import os\n -- /opt/hermes/bin/hermes gateway run --external-supervisor"),
+        (36361, 36335, "/opt/hermes/python3 -I -c import os\nfrom hermes_cli.main import main\n gateway run --external-supervisor"),
+        (40001, 1, f"/venv/bin/python -m collab_probe serve --config {cfg_path} --agent codex --receiver-owner"),
+    ]
+
+    # 1) mode=native with 3-layer macOS Hermes tree -> PASS, collapsed into 1 tree [36331, 36335, 36361], no `feishu-at up`
+    res_native = scan_local_receivers(
+        config_path=cfg_path,
+        agent="hermes",
+        environ={},
+        process_lister=lambda: procs,
+        home_dir=home,
+        platform="darwin",
+        current_pid=99999,
+    )
+    assert res_native[0]["status"] == "pass"
+    assert res_native[0]["details"]["pid"] == 36331
+    assert res_native[0]["details"]["pids"] == [36331, 36335, 36361]
+    assert "feishu-at up" not in str(res_native[0].get("details", {}).get("fix_snippet", ""))
+
+    # 2) mode=gateway for Mini-Codex (different App ID) -> PASS, unaffected by running Mini-Hermes
+    res_codex = scan_local_receivers(
+        config_path=cfg_path,
+        agent="codex",
+        environ={},
+        process_lister=lambda: procs,
+        home_dir=home,
+        platform="darwin",
+        current_pid=99999,
+    )
+    assert res_codex[0]["status"] == "pass"
+    assert res_codex[0]["details"]["pid"] == 40001
+
+    # 3) mode=gateway sharing the SAME App ID as running Hermes (even via renamed env file) -> FAIL, no `feishu-at up`
+    res_conflict = scan_local_receivers(
+        config_path=cfg_path,
+        agent="hermes_gw_conflict",
+        environ={},
+        process_lister=lambda: procs,
+        home_dir=home,
+        platform="darwin",
+        current_pid=99999,
+    )
+    assert res_conflict[0]["status"] == "fail"
+    assert res_conflict[0]["required"] is True
+    assert "同一 App ID 双 WebSocket 会互相抢事件" in res_conflict[0]["summary"]
+    assert "feishu-at up" not in str(res_conflict[0].get("details", {}).get("fix_snippet", ""))
+
+    # 4) mode=native when Hermes is stopped -> WARN with native command, NEVER `feishu-at up`
+    res_stopped = scan_local_receivers(
+        config_path=cfg_path,
+        agent="hermes",
+        environ={},
+        process_lister=lambda: [],
+        home_dir=home,
+        platform="darwin",
+        current_pid=99999,
+    )
+    assert res_stopped[0]["status"] == "warn"
+    assert "hermes gateway install" in res_stopped[0]["details"]["fix_snippet"]
+    assert "feishu-at up" not in res_stopped[0]["details"]["fix_snippet"]
+
+    # 5) Two feishu-at processes with different --agent names but SAME App ID -> FAIL
+    dup_procs = procs + [
+        (50001, 1, f"/venv/bin/python -m collab_probe serve --config {cfg_path} --agent hermes_gw_conflict --receiver-owner"),
+    ]
+    res_native_dup = scan_local_receivers(
+        config_path=cfg_path,
+        agent="hermes",
+        environ={},
+        process_lister=lambda: dup_procs,
+        home_dir=home,
+        platform="darwin",
+        current_pid=99999,
+    )
+    assert res_native_dup[0]["status"] == "fail"
+    assert "同一 App ID 双 WebSocket 会互相抢事件" in res_native_dup[0]["summary"]
