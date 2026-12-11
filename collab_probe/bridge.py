@@ -52,7 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0.2"
+BRIDGE_VERSION = "0.2.0.3"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_WAIT_MAX_SECONDS = 25.0

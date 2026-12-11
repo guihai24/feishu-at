@@ -920,3 +920,121 @@ codex = "ou_c"
             python_exe=tmp_path / "py",
             runner=lambda *a, **k: _FailBus(),
         )
+
+
+def test_doctor_external_approval_policy_all_branches_multiprofile_and_crossapp(tmp_path):
+    import json
+    from collab_probe.doctor import check_external_approval_policy
+
+    home = tmp_path / "home"
+    hermes_dir = home / ".hermes"
+    hermes_dir.mkdir(parents=True)
+    hermes_env = _write_env(hermes_dir / ".env", app_id="cli_hermes_main", secret="sec")
+    cfg_yaml = hermes_dir / "config.yaml"
+
+    # 1. Config file missing -> SKIP
+    c_missing = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_missing is not None and c_missing["status"] == "skip"
+
+    # 2. timeout: 60 (<600) -> WARN + fix_snippet + manual terminal hint + zero PII leak
+    cfg_yaml.write_text(
+        "approvals:\n  mode: manual\n  timeout: 60\n  approvers:\n    - ou_secret_approver_pii\n",
+        encoding="utf-8",
+    )
+    c_60 = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_60 is not None and c_60["status"] == "warn"
+    assert c_60["details"]["fix_snippet"] == "hermes config set approvals.timeout 3600"
+    assert "终端手动执行" in c_60["summary"]
+    assert "ou_secret_approver_pii" not in json.dumps(c_60, ensure_ascii=False)
+
+    # 3. timeout: 0 (<=0 is immediate timeout, NOT unlimited) -> WARN
+    cfg_yaml.write_text("approvals:\n  mode: manual\n  timeout: 0\n", encoding="utf-8")
+    c_zero = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_zero is not None and c_zero["status"] == "warn"
+    assert "立即超时" in c_zero["summary"]
+
+    # 4. timeout key missing -> WARN
+    cfg_yaml.write_text("approvals:\n  mode: manual\n", encoding="utf-8")
+    c_nokey = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_nokey is not None and c_nokey["status"] == "warn"
+    assert "300s" in c_nokey["summary"]
+
+    # 5. mode: off -> SKIP (never PASS) with risk warning
+    cfg_yaml.write_text("approvals:\n  mode: off\n  timeout: 60\n", encoding="utf-8")
+    c_off = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_off is not None and c_off["status"] == "skip"
+    assert "无人把关" in c_off["summary"]
+
+    # 6. timeout: 3600 (>=600) -> PASS
+    cfg_yaml.write_text(
+        "approvals:\n  mode: manual\n  timeout: 3600\n  approvers:\n    - ou_secret_approver_pii\n",
+        encoding="utf-8",
+    )
+    c_ok = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})
+    assert c_ok is not None and c_ok["status"] == "pass"
+    assert "3600s" in c_ok["summary"]
+    assert "ou_secret_approver_pii" not in json.dumps(c_ok, ensure_ascii=False)
+
+    # 7. Multi-profile isolation: top-level is 3600, profile 'work' is 60 -> profile check must WARN
+    prof_dir = hermes_dir / "profiles" / "work"
+    prof_dir.mkdir(parents=True)
+    prof_env = _write_env(prof_dir / ".env", app_id="cli_hermes_work", secret="sec")
+    (prof_dir / "config.yaml").write_text("approvals:\n  mode: manual\n  timeout: 60\n", encoding="utf-8")
+    c_prof = check_external_approval_policy(target_app_id="cli_hermes_work", home_dir=home, environ={})
+    assert c_prof is not None and c_prof["status"] == "warn"
+    assert str(prof_dir / "config.yaml") in c_prof["details"]["config_path"]
+
+    # 8. Cross-app isolation: L2 gateway (codex) or standalone Muse env MUST NOT trigger Hermes check
+    muse_env = _write_env(tmp_path / "muse.env", app_id="cli_muse_other", secret="sec")
+    c_muse = check_external_approval_policy(env_file=muse_env, target_app_id="cli_muse_other", home_dir=home, environ={})
+    assert c_muse is None
+
+    codex_cfg = tmp_path / "codex.toml"
+    codex_cfg.write_text(
+        f"""
+[agents.codex]
+mode = "gateway"
+engine = "codex"
+app_id = "cli_codex_other"
+chat_id = "oc_g1"
+state = "{tmp_path / 'st_c'}"
+credential_file = "{muse_env}"
+[agents.codex.bindings]
+codex = "ou_c"
+""",
+        encoding="utf-8",
+    )
+    c_codex = check_external_approval_policy(
+        config_path=codex_cfg,
+        agent="codex",
+        target_app_id="cli_codex_other",
+        home_dir=home,
+        environ={},
+    )
+    assert c_codex is None
+
+    # 9. Native Hermes node in runtime.toml triggers and resolves exact profile
+    native_cfg = tmp_path / "native.toml"
+    native_cfg.write_text(
+        f"""
+[agents.hermes]
+mode = "native"
+engine = "codex"
+app_id = "cli_hermes_work"
+chat_id = "oc_g1"
+state = "{tmp_path / 'st_h'}"
+credential_file = "{prof_env}"
+[agents.hermes.bindings]
+hermes = "ou_h"
+""",
+        encoding="utf-8",
+    )
+    c_native = check_external_approval_policy(
+        config_path=native_cfg,
+        agent="hermes",
+        target_app_id="cli_hermes_work",
+        home_dir=home,
+        environ={},
+    )
+    assert c_native is not None and c_native["status"] == "warn"
+    assert str(prof_dir / "config.yaml") in c_native["details"]["config_path"]

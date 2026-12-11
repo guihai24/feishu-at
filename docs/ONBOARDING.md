@@ -243,8 +243,14 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
      （保留默认 `window_seconds` / `cooldown_seconds` 兜底真死循环；若重发超时任务给 Hermes，勿发一字不差的重复文本以免触发 `duplicate` 去重。）
   4. **出站原生 `@`、防双发与静默拦截**：Hermes 原生 Markdown 回复会自动走 `post(md)` 而不会生成飞书原生 `{"tag": "at"}`，向其他 Bot 派发/回报时需走适配层能力或专用协作插件，避免对同一消息双发重复答案；纯确认收口静默可通过 `pre_llm_call` 返回 `{"action": "block"}` 在适配层直接中止（注意放行含引号/否定短语的真任务，切勿正则误杀）；
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
-  6. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
-- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 8 项兼容契约。
+  6. **外部框架执行审批时效（接入 L1 前必检）**：Hermes 默认/旧配置下的 `approvals.timeout`（常见为 `60` 或 `300` 秒）到期后会直接 fail-closed 返回 `BLOCKED`，导致同伴 Bot 异步派发的任务在人类未第一时间点击时静默失败：
+     - 建议将所属 profile 的 `config.yaml`（默认 `~/.hermes/config.yaml`，多 profile 时为 `$HERMES_HOME/profiles/<name>/config.yaml`）设为 `approvals.timeout: 3600`（`>= 600` 可通过 `feishu-at doctor` 的 `external_approval_policy` 检查）；
+     - **严禁设为 `0` 或负数**：在 Hermes 源码中 `timeout <= 0` **不是无上限**，而是 0 秒窗口立即超时必挂 `BLOCKED`；
+     - **真实边界说明**：与 `feishu-at` L2 网关的 SQLite 异步持久化审批卡不同，Hermes 审批会阻塞当前工具调用并占用该会话，且进程重启会丢失该次等待；`3600` 适用于「人类几十分钟内可响应」的异步协作，无人值守场景请走框架自身的 `unattended` 拒绝语义而非调大超时；
+     - **鸡生蛋避坑**：若 agent 自己执行 `hermes config set approvals.timeout 3600` 时被它自己的 60 秒审批门禁拦住，请**人类在终端手动执行**该命令（改完即生效）；若设置 `approvals.mode: off`，`doctor` 会输出 `SKIP` 并提示高风险命令无人把关的风险；
+     - **安全红线**：凡触发审批超时或被拒（`BLOCKED`），接收方必须立即停下并向派发方如实回报「阻塞于人工审批」，**严禁通过改写命令形态或换工具绕过审批门禁**；
+  7. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
+- **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 10 项兼容契约。
 - **外部框架常驻守护安装、改配置生效与防旧连接残留（所有外部框架必做）**：
   - **安装常驻守护（避免机器重启后静默失联）**：外部框架应优先使用自身守护命令安装系统服务，切勿同时用 `feishu-at up` 与框架自带守护双开：
     - Hermes：运行 `hermes gateway install` 安装用户级 `systemd` / `launchd` 守护服务；

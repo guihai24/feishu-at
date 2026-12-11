@@ -1386,7 +1386,7 @@ def run_doctor(
         )
 
     # 6. Local Feishu receiver process & daemon supervision scan
-    for proc_check in scan_local_receivers(
+    local_receiver_checks = scan_local_receivers(
         config_path=config_path,
         agent=agent,
         target_app_id=app_id,
@@ -1395,10 +1395,293 @@ def run_doctor(
         cgroup_reader=cgroup_reader,
         home_dir=home_dir,
         platform=platform,
-    ):
+    )
+    for proc_check in local_receiver_checks:
         checks.append(proc_check)
 
+    # 7. External framework approval timeout policy (Hermes only; zero PII, never cross-app)
+    approval_check = check_external_approval_policy(
+        config_path=config_path,
+        agent=agent,
+        env_file=env_file,
+        target_app_id=app_id,
+        local_receiver_checks=local_receiver_checks,
+        home_dir=home_dir,
+        environ=environ,
+    )
+    if approval_check is not None:
+        checks.append(approval_check)
+
     return _finalize_report(app_id, bot_name, bot_open_id, resolved_chat_id, checks, warnings)
+
+
+def _resolve_hermes_config_path(
+    *,
+    env_file: str | Path | None = None,
+    target_app_id: str | None = None,
+    home: Path,
+    environ: dict[str, str] | None = None,
+) -> Path:
+    """Resolve the exact Hermes `config.yaml` (multi-profile aware, zero `APP_SECRET` reads)."""
+    env_map = os.environ if environ is None else environ
+    hermes_home = (
+        Path(env_map["HERMES_HOME"]).expanduser()
+        if env_map.get("HERMES_HOME")
+        else (home / ".hermes")
+    )
+    if env_file:
+        ef = Path(env_file).expanduser().resolve()
+        sibling = ef.parent / "config.yaml"
+        if sibling.is_file() or ".hermes" in str(ef).lower():
+            return sibling
+
+    if target_app_id and (hermes_home / "profiles").is_dir():
+        for prof_dir in sorted((hermes_home / "profiles").iterdir()):
+            if not prof_dir.is_dir():
+                continue
+            prof_aid = _read_public_app_id_from_env(prof_dir / ".env")
+            if prof_aid == target_app_id:
+                return prof_dir / "config.yaml"
+
+    if env_map.get("HERMES_PROFILE"):
+        return hermes_home / "profiles" / env_map["HERMES_PROFILE"].strip() / "config.yaml"
+
+    return hermes_home / "config.yaml"
+
+
+def _is_hermes_target(
+    *,
+    config_path: str | Path | None = None,
+    agent: str | None = None,
+    env_file: str | Path | None = None,
+    target_app_id: str | None = None,
+    local_receiver_checks: list[dict[str, Any]] | None = None,
+    home: Path,
+    environ: dict[str, str] | None = None,
+) -> tuple[bool, Path | None]:
+    """Return `(should_check, env_file_hint)` strictly scoped to Hermes targets (never cross-app L2 gateways)."""
+    env_map = os.environ if environ is None else environ
+    hermes_home = (
+        Path(env_map["HERMES_HOME"]).expanduser().resolve()
+        if env_map.get("HERMES_HOME")
+        else (home / ".hermes").resolve()
+    )
+
+    def _matches_any_hermes_env(aid: str | None) -> Path | None:
+        if not aid:
+            return None
+        if _read_public_app_id_from_env(hermes_home / ".env") == aid:
+            return hermes_home / ".env"
+        prof_root = hermes_home / "profiles"
+        if prof_root.is_dir():
+            for pdir in sorted(prof_root.iterdir()):
+                if pdir.is_dir() and _read_public_app_id_from_env(pdir / ".env") == aid:
+                    return pdir / ".env"
+        return None
+
+    if config_path and agent:
+        cfg_resolved = Path(config_path).expanduser().resolve()
+        cfg_mode, raw_aid, cfg_cred = _read_raw_toml_agent_meta(cfg_resolved, agent)
+        if cfg_mode != "native":
+            return False, None
+        eff_aid = target_app_id or raw_aid
+        if cfg_cred and ".hermes" in cfg_cred.lower():
+            return True, Path(cfg_cred).expanduser()
+        matched_env = _matches_any_hermes_env(eff_aid)
+        if matched_env is not None:
+            return True, matched_env
+        if "hermes" in agent.lower():
+            return True, Path(cfg_cred).expanduser() if cfg_cred else None
+        return False, None
+
+    if env_file:
+        ef = Path(env_file).expanduser().resolve()
+        if ".hermes" in str(ef).lower() or ef.parent == hermes_home or hermes_home in ef.parents:
+            return True, ef
+
+    matched_env = _matches_any_hermes_env(target_app_id)
+    if matched_env is not None:
+        return True, matched_env
+
+    # Standalone with detected Hermes process ONLY when target_app_id is unknown (never cross-app!)
+    if not target_app_id and local_receiver_checks:
+        for chk in local_receiver_checks:
+            detected = (chk.get("details") or {}).get("detected") or {}
+            if "hermes" in detected:
+                return True, None
+    return False, None
+
+
+def check_external_approval_policy(
+    *,
+    config_path: str | Path | None = None,
+    agent: str | None = None,
+    env_file: str | Path | None = None,
+    target_app_id: str | None = None,
+    local_receiver_checks: list[dict[str, Any]] | None = None,
+    home_dir: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Read-only, zero-PII check of external framework (Hermes) execution approval timeout.
+
+    Reads ONLY `approvals.mode` and `approvals.timeout` from the target profile's `config.yaml`;
+    never reads, stores, or prints `approvals.approvers`.
+    """
+    home = (home_dir or Path.home()).expanduser().resolve()
+    should_check, env_hint = _is_hermes_target(
+        config_path=config_path,
+        agent=agent,
+        env_file=env_file,
+        target_app_id=target_app_id,
+        local_receiver_checks=local_receiver_checks,
+        home=home,
+        environ=environ,
+    )
+    if not should_check:
+        return None
+
+    cfg_yaml = _resolve_hermes_config_path(
+        env_file=env_hint or env_file,
+        target_app_id=target_app_id,
+        home=home,
+        environ=environ,
+    )
+    fix_cmd = "hermes config set approvals.timeout 3600"
+    manual_hint = (
+        f"若 agent 自身无法执行该命令（会被它自己的审批门禁拦住），"
+        f"请人类在终端手动执行：{fix_cmd}"
+    )
+
+    if not cfg_yaml.is_file():
+        return {
+            "name": "external_approval_policy",
+            "status": "skip",
+            "required": False,
+            "summary": f"未找到外部框架配置文件（{cfg_yaml}），跳过审批时效检查",
+            "details": {"framework": "hermes", "config_path": str(cfg_yaml)},
+        }
+
+    try:
+        import yaml
+
+        parsed = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8")) or {}
+    except Exception as exc:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": f"外部框架配置文件 {cfg_yaml} 解析失败（{type(exc).__name__}），无法校验 approvals.timeout",
+            "details": {"framework": "hermes", "config_path": str(cfg_yaml)},
+        }
+
+    approvals = parsed.get("approvals") if isinstance(parsed, dict) else None
+    mode_raw = approvals.get("mode") if isinstance(approvals, dict) else None
+    # PyYAML 1.1 parses unquoted `mode: off` as boolean False.
+    mode_str = "off" if mode_raw is False else (str(mode_raw).strip().lower() if mode_raw is not None else None)
+
+    if mode_str == "off":
+        return {
+            "name": "external_approval_policy",
+            "status": "skip",
+            "required": False,
+            "summary": (
+                f"Hermes 执行审批门禁已关闭（{cfg_yaml} 中 approvals.mode=off）；"
+                "任务不会被审批超时阻断，但高风险命令也无人把关，请人工确认是否符合预期"
+            ),
+            "details": {"framework": "hermes", "config_path": str(cfg_yaml), "mode": "off"},
+        }
+
+    has_timeout = isinstance(approvals, dict) and "timeout" in approvals and approvals["timeout"] is not None
+    if not has_timeout:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"未在 {cfg_yaml} 中找到 approvals.timeout，将使用框架默认值（300s），"
+                f"在同伴 Bot 异步派发场景下可能短于人工响应窗口导致静默 BLOCKED；建议设为 3600。{manual_hint}"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": None,
+                "fix_snippet": fix_cmd,
+            },
+        }
+
+    raw_timeout = approvals["timeout"]
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"Hermes 执行审批配置 approvals.timeout={raw_timeout!r}（{cfg_yaml}）无效；"
+                f"请改为 3600。{manual_hint}"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": raw_timeout,
+                "fix_snippet": fix_cmd,
+            },
+        }
+
+    timeout_val = float(raw_timeout)
+    timeout_disp = int(timeout_val) if timeout_val.is_integer() else timeout_val
+    if timeout_val <= 0:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"Hermes 执行审批配置 approvals.timeout={timeout_disp}（{cfg_yaml}）会导致立即超时"
+                f"（注意 <=0 不是无上限，而是 0 秒窗口必挂 BLOCKED）；请立即改为 3600。{manual_hint}"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": timeout_disp,
+                "fix_snippet": fix_cmd,
+            },
+        }
+
+    if timeout_val < 600:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"Hermes 执行审批仅 {timeout_disp}s 自动过期（{cfg_yaml} 中 approvals.timeout={timeout_disp}），"
+                f"同伴 Bot 异步任务在人类未及时点击时会静默 BLOCKED；建议设为 3600。{manual_hint}"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": timeout_disp,
+                "fix_snippet": fix_cmd,
+            },
+        }
+
+    return {
+        "name": "external_approval_policy",
+        "status": "pass",
+        "required": False,
+        "summary": (
+            f"Hermes 审批时效已设为 {timeout_disp}s（{cfg_yaml} 中 approvals.timeout={timeout_disp}），"
+            "同伴 Bot 异步任务不会因短时人工响应延迟被静默丢弃"
+        ),
+        "details": {
+            "framework": "hermes",
+            "config_path": str(cfg_yaml),
+            "mode": mode_str,
+            "timeout": timeout_disp,
+        },
+    }
 
 
 def _has_missing_scope_error(report: dict[str, Any]) -> list[str]:
