@@ -1225,12 +1225,23 @@ class ClaudeEngine:
             if not turn_done:
                 stderr_preview = "".join(stderr_chunks).strip()
                 rc = child.poll()
-                if not assistant_chunks:
-                    if "not logged in" in stderr_preview.lower() or "please run /login" in stderr_preview.lower():
-                        raise RuntimeError("Claude Code CLI 未登录，请先在终端运行 `claude login` 后重试")
+                partial_chars = sum(len(c) for c in assistant_chunks)
+                logger.warning(
+                    "Claude Code stream ended without terminal result event (task=%s rc=%s partial_chars=%d)",
+                    context.task,
+                    rc,
+                    partial_chars,
+                )
+                if "not logged in" in stderr_preview.lower() or "please run /login" in stderr_preview.lower():
+                    raise RuntimeError("Claude Code CLI 未登录，请先在终端运行 `claude login` 后重试")
+                if partial_chars > 0:
                     raise RuntimeError(
-                        f"Claude Code process exited before producing a result (rc={rc}): {stderr_preview[:240]}"
+                        f"Claude Code stream terminated prematurely without terminal result event "
+                        f"(rc={rc}, partial_chars={partial_chars}): {stderr_preview[:240]}"
                     )
+                raise RuntimeError(
+                    f"Claude Code process exited before producing a result (rc={rc}): {stderr_preview[:240]}"
+                )
 
             final_text = (final_result_text if final_result_text is not None else "".join(assistant_chunks)).strip()
 

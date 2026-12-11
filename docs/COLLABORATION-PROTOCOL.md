@@ -162,6 +162,11 @@
 3. **贴 `OK` 表情回执**
    - `POST /open-apis/im/v1/messages/{message_id}/reactions`
    - Body：`{"reaction_type": {"emoji_type": "OK"}}`（状态轨迹依次可用 `OK`、`Typing`、`OneSecond`、`DONE`；`feishu-at` 网关同时将外部 Bot 贴出的 `OK`、`Typing` 与 `OnIt` 表情识别为有效受理 ACK，兼容 Hermes 与 OpenClaw；`CrossMark` 等失败标记不作为 ACK）。
+4. **长消息上限、自动分片与传输重试（`feishu-at` 发送层契约）**
+   - **单条软上限**：人类可读自然消息单条上限 `7500` 字符（`MAX_FEISHU_POST_CHARS`）；结构化协议控制壳单条硬上限 `16 KiB`（`MAX_BYTES`，超限直接拒绝、绝不静默截断）。
+   - **超限行为与顺序**：超过 `7500` 字符时按段落/换行 Markdown 边界自动串行分片（不注入破坏正文的序号前缀，按分片顺序依次发送）；仅首片带原生 `@` 提及。
+   - **分片幂等与重试**：首片沿用任务确定性 `uuid`，后续分片依次派生 `uuid5(NAMESPACE_URL, f"{uuid}:chunk:{idx}")`；遇网络瞬断（`ConnectionError` / `TimeoutError` / `OSError`）单次请求自动退避重试最多 4 次，若富文本 `post` 被飞书拒收则回退纯文本发送。
+   - **流式生成完整性（防静默截断）**：所有引擎与外部连接器在收到正常终态信号前**严禁将半截流文本作为完整回复发出**（L2 内置 `agy` / `claude` 引擎在流中途退出时均 fail-closed 报错并记录 `partial_chars` 日志）。
 
 ---
 

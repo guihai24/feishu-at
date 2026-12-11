@@ -660,3 +660,47 @@ def test_claude_engine_resolves_claudex_settings_and_raises_on_is_error_result(t
     with pytest.raises(RuntimeError, match="未登录"):
         err_engine.run(TaskContext("t-err", "claude-t-err", "claude", "t-err"), "hi")
 
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_claude_stream_premature_exit_with_partial_chunk_fails_closed(tmp_path, caplog, exit_code):
+    """If Claude CLI exits after streaming partial text without a terminal `result` frame,
+    ClaudeEngine MUST fail closed (raise + log warning) and NEVER emit truncated text."""
+    trunc_cli = tmp_path / f"trunc_claude_{exit_code}.py"
+    trunc_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    frame = json.loads(line)\n"
+        "    if frame.get('type') == 'user':\n"
+        "        print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '天生我材必'}]}}), flush=True)\n"
+        f"        sys.exit({exit_code})\n",
+        encoding="utf-8",
+    )
+    trunc_cli.chmod(0o755)
+    engine = ClaudeEngine(tmp_path / f"state_trunc_{exit_code}", workspace=tmp_path, cli_path=str(trunc_cli))
+    engine.prepare(f"t-trunc-{exit_code}", "att-1")
+    with caplog.at_level("WARNING", logger="collab_probe.claude_engine"):
+        with pytest.raises(RuntimeError, match="partial_chars=5"):
+            engine.run(TaskContext(f"t-trunc-{exit_code}", "claude-trunc", "claude", f"t-trunc-{exit_code}"), "写一首诗")
+    assert any("without terminal result event" in rec.message and "partial_chars=5" in rec.message for rec in caplog.records)
+
+
+def test_claude_stream_normal_completion_with_result_frame_succeeds(tmp_path):
+    ok_cli = tmp_path / "ok_claude.py"
+    ok_cli.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    frame = json.loads(line)\n"
+        "    if frame.get('type') == 'user':\n"
+        "        print(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '天生我材必有用'}]}}), flush=True)\n"
+        "        print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'session_id': 'sid-ok', 'result': '天生我材必有用'}), flush=True)\n"
+        "        break\n",
+        encoding="utf-8",
+    )
+    ok_cli.chmod(0o755)
+    engine = ClaudeEngine(tmp_path / "state_ok", workspace=tmp_path, cli_path=str(ok_cli))
+    engine.prepare("t-ok", "att-1")
+    out = engine.run(TaskContext("t-ok", "claude-ok", "claude", "t-ok"), "写一首诗")
+    assert out.final_response == "天生我材必有用"
+

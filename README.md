@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.7-0F172A?style=flat-square" alt="v0.1.1.7" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.8-0F172A?style=flat-square" alt="v0.1.1.8" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -242,6 +242,12 @@ uv pip install --python .venv/bin/python --no-deps -e .
 4. **入站兼容**：`feishu-at` 已自动兼容外部 Bot 的 `OK` / `Typing` / `OnIt` 接单表情及入站交互卡片回报解析。
 
 详见 [L1 外部框架入站兼容性契约](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 与 [接入指南 Step 4](docs/ONBOARDING.md)。
+</details>
+
+<details>
+<summary>长消息超过飞书单条上限怎么处理？会静默截断吗？</summary>
+<br />
+不会静默截断。网关发送层对人类可读消息设单条上限 <code>7500</code> 字符（<code>MAX_FEISHU_POST_CHARS</code>）：超限时按 Markdown 段落/换行边界自动串行分片（不注入序号前缀破坏正文，仅首片带原生 <code>@</code>），后续分片派生确定性 <code>uuid5(f"{uuid}:chunk:{idx}")</code> 保证幂等；遇网络瞬断最多退避重试 4 次。流式引擎未收到正常终态事件时一律 fail-closed 报错，绝不把半截流当完整回复发出。
 </details>
 
 <details>

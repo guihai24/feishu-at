@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.7-0F172A?style=flat-square" alt="v0.1.1.7" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.8-0F172A?style=flat-square" alt="v0.1.1.8" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -242,6 +242,12 @@ Feishu/Lark <code>open_id</code> values (<code>ou_...</code>) are strictly app-s
 4. **Inbound compatibility**: `feishu-at` automatically recognizes `OK` / `Typing` / `OnIt` ACKs and interactive card replies from external bots.
 
 See the [Inbound Compatibility Contract](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) and [Onboarding Step 4](docs/ONBOARDING.md).
+</details>
+
+<details>
+<summary>How are long messages handled? Can replies be silently truncated?</summary>
+<br />
+Replies are never silently truncated. Human-readable outbound messages have a per-message limit of <code>7500</code> chars (<code>MAX_FEISHU_POST_CHARS</code>); oversized text is automatically split sequentially along Markdown paragraph/line boundaries (no synthetic sequence prefix, native <code>@</code> on the first chunk only) with deterministic per-chunk <code>uuid5(f"{uuid}:chunk:{idx}")</code> idempotency and up to 4 retries on transient network errors. Streaming engines fail closed if the stream terminates without a terminal result event.
 </details>
 
 <details>
