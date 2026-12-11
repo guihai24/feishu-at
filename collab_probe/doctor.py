@@ -1565,6 +1565,21 @@ def check_external_approval_policy(
         import yaml
 
         parsed = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8")) or {}
+    except ImportError:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"缺少 PyYAML 依赖，无法读取 {cfg_yaml} 校验 approvals.timeout；"
+                "请运行 `uv pip install -r requirements.lock` 或 `pip install pyyaml`"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "fix_snippet": "uv pip install -r requirements.lock",
+            },
+        }
     except Exception as exc:
         return {
             "name": "external_approval_policy",

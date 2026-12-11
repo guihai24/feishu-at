@@ -155,6 +155,8 @@ class BridgeClient:
         state: str | None = None,
         decision: str | None = None,
         stale_seconds: float | None = None,
+        expired: bool | None = None,
+        chat_id: str | None = None,
         limit: int = 100,
     ) -> tuple[int, dict[str, Any]]:
         params: dict[str, Any] = {"limit": limit}
@@ -164,7 +166,78 @@ class BridgeClient:
             params["decision"] = decision
         if stale_seconds is not None:
             params["stale_seconds"] = stale_seconds
+        if expired is not None:
+            params["expired"] = "true" if expired else "false"
+        if chat_id:
+            params["chat_id"] = chat_id
         return self.request_json("GET", "/claims", params=params, timeout=15.0)
+
+    def wait_claim(
+        self,
+        message_id: str,
+        *,
+        waiting_for: str | None = None,
+        wait_timeout_seconds: float = 900.0,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {"wait_timeout_seconds": wait_timeout_seconds}
+        if waiting_for is not None:
+            body["waiting_for"] = waiting_for
+        if owner is not None:
+            body["owner"] = owner
+        if reason is not None:
+            body["reason"] = reason
+        if extra is not None:
+            body["extra"] = extra
+        return self.request_json(
+            "POST",
+            f"/claims/{quote(message_id, safe='')}/wait",
+            json_body=body,
+            timeout=15.0,
+        )
+
+    def resume_claim(
+        self,
+        message_id: str,
+        *,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {}
+        if owner is not None:
+            body["owner"] = owner
+        if reason is not None:
+            body["reason"] = reason
+        if extra is not None:
+            body["extra"] = extra
+        return self.request_json(
+            "POST",
+            f"/claims/{quote(message_id, safe='')}/resume",
+            json_body=body,
+            timeout=15.0,
+        )
+
+    def cancel_claims(
+        self,
+        *,
+        chat_id: str | None = None,
+        message_id: str | None = None,
+        owner: str | None = None,
+        reason: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {}
+        if chat_id is not None:
+            body["chat_id"] = chat_id
+        if message_id is not None:
+            body["message_id"] = message_id
+        if owner is not None:
+            body["owner"] = owner
+        if reason is not None:
+            body["reason"] = reason
+        return self.request_json("POST", "/claims/cancel", json_body=body, timeout=15.0)
 
     def complete_claim(
         self,
@@ -198,6 +271,7 @@ class BridgeClient:
         reply_in_thread: bool = False,
         mention_user_id: str | None = None,
         origin_message_id: str | None = None,
+        claim_id: str | None = None,
         idempotency_key: str | None = None,
         uuid: str | None = None,
         owner: str | None = None,
@@ -211,6 +285,7 @@ class BridgeClient:
             "reply_in_thread": reply_in_thread,
             "mention_user_id": mention_user_id,
             "origin_message_id": origin_message_id,
+            "claim_id": claim_id,
             "idempotency_key": idempotency_key,
             "uuid": uuid,
             "owner": owner,
@@ -218,11 +293,20 @@ class BridgeClient:
         }
         return self.request_json("POST", "/send", json_body=body, timeout=30.0)
 
-    def react(self, *, message_id: str, emoji_type: str) -> tuple[int, dict[str, Any]]:
+    def react(
+        self,
+        *,
+        message_id: str,
+        emoji_type: str,
+        claim_id: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {"message_id": message_id, "emoji_type": emoji_type}
+        if claim_id is not None:
+            body["claim_id"] = claim_id
         return self.request_json(
             "POST",
             "/react",
-            json_body={"message_id": message_id, "emoji_type": emoji_type},
+            json_body=body,
             timeout=15.0,
         )
 

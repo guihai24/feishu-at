@@ -118,13 +118,38 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_claim.add_argument("--extra", help="JSON object stored verbatim with the claim (e.g. chat_id/chat_type/reply_mention_user_id)")
     p_claim.add_argument("--allow-escalate-from", choices=["fast"])
 
-    p_claims = sub.add_parser("claims", help="query a single claim or list open/stale claims")
+    p_claims = sub.add_parser("claims", help="query a single claim or list open/waiting/stale/cancelled claims")
     _add_client_args(p_claims)
     p_claims.add_argument("--message-id")
-    p_claims.add_argument("--state", choices=["open", "completed"])
+    p_claims.add_argument("--state", choices=["open", "waiting", "completed", "cancelled"])
     p_claims.add_argument("--decision", choices=["fast", "escalated", "silent", "blocked"])
     p_claims.add_argument("--stale-seconds", type=float)
+    p_claims.add_argument("--expired", action="store_true", help="list waiting claims whose wait_until has expired")
+    p_claims.add_argument("--chat-id", help="filter claims associated with a specific chat_id")
     p_claims.add_argument("--limit", type=int, default=100)
+
+    p_wait = sub.add_parser("wait-claim", help="mark an open claim as waiting on a peer reply or approval (skipped by 180s watchdog)")
+    _add_client_args(p_wait)
+    p_wait.add_argument("--message-id", required=True)
+    p_wait.add_argument("--waiting-for", help="peer or approval label (e.g. peer:ou_...)")
+    p_wait.add_argument("--wait-timeout", dest="wait_timeout_seconds", type=float, default=900.0, help="wait timeout in seconds (default 900)")
+    p_wait.add_argument("--owner")
+    p_wait.add_argument("--reason")
+    p_wait.add_argument("--extra", help="JSON object merged into claim extra")
+
+    p_resume = sub.add_parser("resume-claim", help="transition a waiting claim back to open")
+    _add_client_args(p_resume)
+    p_resume.add_argument("--message-id", required=True)
+    p_resume.add_argument("--owner")
+    p_resume.add_argument("--reason")
+    p_resume.add_argument("--extra", help="JSON object merged into claim extra")
+
+    p_cancel = sub.add_parser("cancel-claims", help="cancel open/waiting claims for a chat_id or message_id (blocks further bridge sends with 409)")
+    _add_client_args(p_cancel)
+    p_cancel.add_argument("--chat-id")
+    p_cancel.add_argument("--message-id")
+    p_cancel.add_argument("--owner")
+    p_cancel.add_argument("--reason", default="human_stop")
 
     p_complete = sub.add_parser("complete-claim", help="explicitly mark a claim completed")
     _add_client_args(p_complete)
@@ -142,6 +167,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_send.add_argument("--reply-in-thread", action="store_true")
     p_send.add_argument("--mention", dest="mention_user_id", help="single target open_id (ou_...)")
     p_send.add_argument("--origin-message-id", help="anchor for deterministic reply uuid5 & claim completion")
+    p_send.add_argument("--claim-id", help="cancel-gate anchor for peer dispatches (checks cancelled -> 409 without completing claim)")
     p_send.add_argument("--idempotency-key", help="deterministic key for proactive non-reply sends")
     p_send.add_argument("--uuid", help="explicit UUID override")
     p_send.add_argument("--owner")
@@ -151,6 +177,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
     _add_client_args(p_react)
     p_react.add_argument("--message-id", required=True)
     p_react.add_argument("--emoji", required=True)
+    p_react.add_argument("--claim-id", help="optional cancel-gate claim_id")
 
     p_msgs = sub.add_parser("messages", help="read-only Feishu message or chat history proxy")
     _add_client_args(p_msgs)
@@ -286,8 +313,38 @@ def _run_bridge_cli(argv: list[str]) -> int:
                     state=bargs.state,
                     decision=bargs.decision,
                     stale_seconds=bargs.stale_seconds,
+                    expired=True if bargs.expired else None,
+                    chat_id=bargs.chat_id,
                     limit=bargs.limit,
                 )
+        elif bargs.bridge_cmd == "wait-claim":
+            extra_obj = json.loads(bargs.extra) if bargs.extra else None
+            status, data = client.wait_claim(
+                bargs.message_id,
+                waiting_for=bargs.waiting_for,
+                wait_timeout_seconds=bargs.wait_timeout_seconds,
+                owner=bargs.owner,
+                reason=bargs.reason,
+                extra=extra_obj,
+            )
+        elif bargs.bridge_cmd == "resume-claim":
+            extra_obj = json.loads(bargs.extra) if bargs.extra else None
+            status, data = client.resume_claim(
+                bargs.message_id,
+                owner=bargs.owner,
+                reason=bargs.reason,
+                extra=extra_obj,
+            )
+        elif bargs.bridge_cmd == "cancel-claims":
+            if not bargs.chat_id and not bargs.message_id:
+                bp.error("cancel-claims requires --chat-id or --message-id")
+                return 2
+            status, data = client.cancel_claims(
+                chat_id=bargs.chat_id,
+                message_id=bargs.message_id,
+                owner=bargs.owner,
+                reason=bargs.reason,
+            )
         elif bargs.bridge_cmd == "complete-claim":
             status, data = client.complete_claim(
                 bargs.message_id,
@@ -304,13 +361,18 @@ def _run_bridge_cli(argv: list[str]) -> int:
                 reply_in_thread=bargs.reply_in_thread,
                 mention_user_id=bargs.mention_user_id,
                 origin_message_id=bargs.origin_message_id,
+                claim_id=bargs.claim_id,
                 idempotency_key=bargs.idempotency_key,
                 uuid=bargs.uuid,
                 owner=bargs.owner,
                 strict_owner=bargs.strict_owner,
             )
         elif bargs.bridge_cmd == "react":
-            status, data = client.react(message_id=bargs.message_id, emoji_type=bargs.emoji)
+            status, data = client.react(
+                message_id=bargs.message_id,
+                emoji_type=bargs.emoji,
+                claim_id=bargs.claim_id,
+            )
         elif bargs.bridge_cmd == "messages":
             if bargs.message_id:
                 status, data = client.get_message(bargs.message_id)

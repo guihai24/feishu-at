@@ -52,7 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0.3"
+BRIDGE_VERSION = "0.2.0.4"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_WAIT_MAX_SECONDS = 25.0
@@ -492,7 +492,9 @@ class BridgeStore:
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     completed_at REAL,
-                    sent_message_ids_json TEXT
+                    sent_message_ids_json TEXT,
+                    waiting_for TEXT,
+                    wait_until REAL
                 );
                 CREATE INDEX IF NOT EXISTS idx_bridge_claims_state_decision
                     ON bridge_claims(state, decision, updated_at);
@@ -508,6 +510,12 @@ class BridgeStore:
                     ON bridge_reactions(created_at);
                 """
             )
+            # Zero-downtime idempotent migration for pre-v0.2.0.4 bridge.db files.
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bridge_claims)").fetchall()}
+            if "waiting_for" not in cols:
+                self._conn.execute("ALTER TABLE bridge_claims ADD COLUMN waiting_for TEXT")
+            if "wait_until" not in cols:
+                self._conn.execute("ALTER TABLE bridge_claims ADD COLUMN wait_until REAL")
 
     def close(self) -> None:
         with self._lock:
@@ -552,6 +560,12 @@ class BridgeStore:
             "owner": row["owner"],
             "reason": row["reason"],
             "extra": json.loads(row["extra_json"]) if row["extra_json"] else {},
+            "waiting_for": row["waiting_for"],
+            "wait_until": (
+                round(float(row["wait_until"]), 3)
+                if row["wait_until"] is not None
+                else None
+            ),
             "created_at": round(float(row["created_at"]), 3),
             "updated_at": round(float(row["updated_at"]), 3),
             "completed_at": (
@@ -574,9 +588,9 @@ class BridgeStore:
                     "DELETE FROM bridge_events WHERE received_at < ?",
                     (cutoff,),
                 ).rowcount
-                # Never prune open claims; only prune completed claims past TTL.
+                # Never prune open or waiting claims; only prune terminal (completed/cancelled) claims past TTL.
                 cl_del = self._conn.execute(
-                    "DELETE FROM bridge_claims WHERE state = 'completed' AND completed_at IS NOT NULL AND completed_at < ?",
+                    "DELETE FROM bridge_claims WHERE state IN ('completed', 'cancelled') AND completed_at IS NOT NULL AND completed_at < ?",
                     (cutoff,),
                 ).rowcount
                 rx_del = self._conn.execute(
@@ -907,6 +921,8 @@ class BridgeStore:
         state: str | None = None,
         decision: str | None = None,
         stale_seconds: float | None = None,
+        expired: bool | None = None,
+        chat_id: str | None = None,
         limit: int = 100,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
@@ -922,6 +938,18 @@ class BridgeStore:
         if stale_seconds is not None:
             clauses.append("updated_at <= ?")
             params.append(ts - float(stale_seconds))
+        if expired is True:
+            clauses.append("state = 'waiting' AND wait_until IS NOT NULL AND wait_until <= ?")
+            params.append(ts)
+        elif expired is False:
+            clauses.append("(wait_until IS NULL OR wait_until > ?)")
+            params.append(ts)
+        if chat_id:
+            cid = validate_path_token(chat_id, field_name="chat_id")
+            clauses.append(
+                "(json_extract(extra_json, '$.chat_id') = ? OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL))"
+            )
+            params.extend([cid, cid])
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(max(1, min(int(limit), 500)))
         with self._lock:
@@ -930,6 +958,199 @@ class BridgeStore:
                 params,
             ).fetchall()
             return [self._row_to_claim(r) for r in rows]
+
+    def wait_claim(
+        self,
+        message_id: str,
+        *,
+        waiting_for: str | None = None,
+        wait_timeout_seconds: float = 900.0,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Transition `open` (or refresh `waiting`) claim to `waiting`. Never resurrects `completed`/`cancelled`."""
+        mid = validate_path_token(message_id, field_name="message_id")
+        if extra is not None and not isinstance(extra, dict):
+            raise ValueError("extra must be a JSON object")
+        timeout_sec = max(1.0, float(wait_timeout_seconds))
+        ts = self._clock() if now is None else float(now)
+        wait_until = ts + timeout_sec
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute("COMMIT")
+                    return 404, {"ok": False, "error": "claim_not_found"}
+                if existing["state"] in {"completed", "cancelled"}:
+                    self._conn.execute("COMMIT")
+                    return 409, {
+                        "ok": False,
+                        "error": "claim_not_open",
+                        "claim": self._row_to_claim(existing),
+                    }
+                merged_extra = json.loads(existing["extra_json"] or "{}")
+                if extra:
+                    merged_extra.update(extra)
+                merged_json = json.dumps(merged_extra, ensure_ascii=False)
+                if len(merged_json.encode("utf-8")) > MAX_EXTRA_BYTES:
+                    raise ValueError(f"merged extra exceeds max size ({MAX_EXTRA_BYTES} bytes)")
+                self._conn.execute(
+                    """
+                    UPDATE bridge_claims
+                    SET state = 'waiting',
+                        waiting_for = COALESCE(?, waiting_for),
+                        wait_until = ?,
+                        owner = COALESCE(?, owner),
+                        reason = COALESCE(?, reason),
+                        extra_json = ?,
+                        updated_at = ?
+                    WHERE message_id = ?
+                    """,
+                    (waiting_for, wait_until, owner, reason, merged_json, ts, mid),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return 200, {"ok": True, "claim": self._row_to_claim(row)}
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def resume_claim(
+        self,
+        message_id: str,
+        *,
+        owner: str | None = None,
+        reason: str | None = None,
+        extra: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Transition `waiting` -> `open`. Refuses (409) `completed`/`cancelled`/`open`."""
+        mid = validate_path_token(message_id, field_name="message_id")
+        if extra is not None and not isinstance(extra, dict):
+            raise ValueError("extra must be a JSON object")
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute("COMMIT")
+                    return 404, {"ok": False, "error": "claim_not_found"}
+                if existing["state"] != "waiting":
+                    self._conn.execute("COMMIT")
+                    return 409, {
+                        "ok": False,
+                        "error": "claim_not_waiting",
+                        "claim": self._row_to_claim(existing),
+                    }
+                merged_extra = json.loads(existing["extra_json"] or "{}")
+                if extra:
+                    merged_extra.update(extra)
+                merged_json = json.dumps(merged_extra, ensure_ascii=False)
+                if len(merged_json.encode("utf-8")) > MAX_EXTRA_BYTES:
+                    raise ValueError(f"merged extra exceeds max size ({MAX_EXTRA_BYTES} bytes)")
+                self._conn.execute(
+                    """
+                    UPDATE bridge_claims
+                    SET state = 'open',
+                        waiting_for = NULL,
+                        wait_until = NULL,
+                        owner = COALESCE(?, owner),
+                        reason = COALESCE(?, reason),
+                        extra_json = ?,
+                        updated_at = ?
+                    WHERE message_id = ?
+                    """,
+                    (owner, reason, merged_json, ts, mid),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return 200, {"ok": True, "claim": self._row_to_claim(row)}
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def cancel_claims(
+        self,
+        *,
+        chat_id: str | None = None,
+        message_id: str | None = None,
+        owner: str | None = None,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically transition matching `open`/`waiting` claims to terminal `cancelled`."""
+        if not chat_id and not message_id:
+            raise ValueError("chat_id or message_id is required")
+        ts = self._clock() if now is None else float(now)
+        clauses = ["state IN ('open', 'waiting')"]
+        params: list[Any] = []
+        if message_id:
+            mid = validate_path_token(message_id, field_name="message_id")
+            clauses.append("message_id = ?")
+            params.append(mid)
+        if chat_id:
+            cid = validate_path_token(chat_id, field_name="chat_id")
+            clauses.append(
+                "(json_extract(extra_json, '$.chat_id') = ? OR message_id IN (SELECT message_id FROM bridge_events WHERE chat_id = ? AND message_id IS NOT NULL))"
+            )
+            params.extend([cid, cid])
+        where = " AND ".join(clauses)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                rows = self._conn.execute(
+                    f"SELECT message_id FROM bridge_claims WHERE {where}",
+                    params,
+                ).fetchall()
+                target_ids = [str(r["message_id"]) for r in rows]
+                cancelled_claims: list[dict[str, Any]] = []
+                for mid in target_ids:
+                    self._conn.execute(
+                        """
+                        UPDATE bridge_claims
+                        SET state = 'cancelled',
+                            waiting_for = NULL,
+                            wait_until = NULL,
+                            owner = COALESCE(?, owner),
+                            reason = COALESCE(?, reason),
+                            updated_at = ?,
+                            completed_at = COALESCE(completed_at, ?)
+                        WHERE message_id = ?
+                        """,
+                        (owner, reason or "cancelled", ts, ts, mid),
+                    )
+                    updated = self._conn.execute(
+                        "SELECT * FROM bridge_claims WHERE message_id = ?",
+                        (mid,),
+                    ).fetchone()
+                    if updated is not None:
+                        cancelled_claims.append(self._row_to_claim(updated))
+                self._conn.execute("COMMIT")
+                return {
+                    "ok": True,
+                    "cancelled_count": len(cancelled_claims),
+                    "cancelled_message_ids": target_ids,
+                    "claims": cancelled_claims,
+                }
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def complete_claim(
         self,
@@ -959,6 +1180,8 @@ class BridgeStore:
                     """
                     UPDATE bridge_claims
                     SET state = 'completed',
+                        waiting_for = NULL,
+                        wait_until = NULL,
                         owner = COALESCE(?, owner),
                         reason = COALESCE(?, reason),
                         updated_at = ?,
@@ -1018,6 +1241,8 @@ class BridgeStore:
                         """
                         UPDATE bridge_claims
                         SET state = 'completed',
+                            waiting_for = NULL,
+                            wait_until = NULL,
                             updated_at = ?,
                             completed_at = COALESCE(completed_at, ?),
                             sent_message_ids_json = ?
@@ -1077,6 +1302,13 @@ class BridgeStore:
             open_claims = self._conn.execute(
                 "SELECT COUNT(*) FROM bridge_claims WHERE state = 'open'"
             ).fetchone()[0]
+            waiting_claims = self._conn.execute(
+                "SELECT COUNT(*) FROM bridge_claims WHERE state = 'waiting'"
+            ).fetchone()[0]
+            expired_waiting_claims = self._conn.execute(
+                "SELECT COUNT(*) FROM bridge_claims WHERE state = 'waiting' AND wait_until IS NOT NULL AND wait_until <= ?",
+                (ts,),
+            ).fetchone()[0]
             stale_escalated = self._conn.execute(
                 "SELECT COUNT(*) FROM bridge_claims WHERE state = 'open' AND decision = 'escalated' AND updated_at <= ?",
                 (ts - stale_escalated_seconds,),
@@ -1084,6 +1316,8 @@ class BridgeStore:
             return {
                 "latest_seq": int(latest_seq),
                 "open_claims": int(open_claims),
+                "waiting_claims": int(waiting_claims),
+                "expired_waiting_claims": int(expired_waiting_claims),
                 "stale_escalated_claims": int(stale_escalated),
             }
 
@@ -1653,6 +1887,8 @@ class BridgeService:
             "last_event_at": rx.get("last_event_at"),
             "latest_seq": st["latest_seq"],
             "open_claims": st["open_claims"],
+            "waiting_claims": st["waiting_claims"],
+            "expired_waiting_claims": st["expired_waiting_claims"],
             "stale_escalated_claims": st["stale_escalated_claims"],
         }
 
@@ -1668,16 +1904,34 @@ class BridgeService:
         reply_in_thread = bool(payload.get("reply_in_thread", False))
         mention_user_id = payload.get("mention_user_id")
         origin_mid = payload.get("origin_message_id")
+        claim_id = payload.get("claim_id")
         idempotency_key = payload.get("idempotency_key")
         explicit_uuid = payload.get("uuid")
         owner = payload.get("owner")
         strict_owner = bool(payload.get("strict_owner", False))
+
+        # Optional cancel-only gate for intermediate peer dispatches (never completes claim or changes uuid5).
+        if claim_id is not None and str(claim_id).strip():
+            claim_id = validate_path_token(str(claim_id), field_name="claim_id")
+            anchor = self.store.get_claim(claim_id)
+            if anchor is not None and anchor["state"] == "cancelled":
+                return 409, {
+                    "ok": False,
+                    "error": "claim_cancelled",
+                    "claim": anchor,
+                }
 
         if origin_mid is not None and str(origin_mid).strip():
             origin_mid = validate_path_token(str(origin_mid), field_name="origin_message_id")
             base_uuid = derive_reply_uuid(self.app_id, origin_mid)
             existing = self.store.get_claim(origin_mid)
             if existing is not None:
+                if existing["state"] == "cancelled":
+                    return 409, {
+                        "ok": False,
+                        "error": "claim_cancelled",
+                        "claim": existing,
+                    }
                 if existing["state"] == "completed" and existing.get("sent_message_ids"):
                     return 200, {
                         "ok": True,
@@ -1731,6 +1985,16 @@ class BridgeService:
     def handle_react(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         mid = validate_path_token(str(payload.get("message_id") or ""), field_name="message_id")
         emoji = validate_path_token(str(payload.get("emoji_type") or ""), field_name="emoji_type")
+        claim_id = payload.get("claim_id")
+        for check_mid in (mid, validate_path_token(str(claim_id), field_name="claim_id") if claim_id and str(claim_id).strip() else None):
+            if check_mid:
+                cl = self.store.get_claim(check_mid)
+                if cl is not None and cl["state"] == "cancelled":
+                    return 409, {
+                        "ok": False,
+                        "error": "claim_cancelled",
+                        "claim": cl,
+                    }
         cached = self.store.get_reaction(mid, emoji)
         if cached is not None:
             return 200, {
@@ -2007,11 +2271,21 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             if path == "/claims":
                 stale_raw = _q("stale_seconds")
                 stale_val = float(stale_raw) if stale_raw is not None else None
+                exp_raw = _q("expired")
+                exp_val: bool | None = None
+                if exp_raw is not None:
+                    low = exp_raw.strip().lower()
+                    if low in {"1", "true", "yes"}:
+                        exp_val = True
+                    elif low in {"0", "false", "no"}:
+                        exp_val = False
                 limit = int(_q("limit", "100") or "100")
                 items = svc.store.list_claims(
                     state=_q("state"),
                     decision=_q("decision"),
                     stale_seconds=stale_val,
+                    expired=exp_val,
+                    chat_id=_q("chat_id"),
                     limit=limit,
                 )
                 self._send_json(200, {"claims": items, "count": len(items)})
@@ -2091,6 +2365,16 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, {"claimed": claimed, "claim": claim_obj})
                 return
 
+            if path == "/claims/cancel":
+                res = svc.store.cancel_claims(
+                    chat_id=body.get("chat_id"),
+                    message_id=body.get("message_id"),
+                    owner=body.get("owner"),
+                    reason=body.get("reason"),
+                )
+                self._send_json(200, res)
+                return
+
             if path.startswith("/claims/"):
                 parts = [unquote(p) for p in path.strip("/").split("/")]
                 if len(parts) == 3 and parts[2] == "complete":
@@ -2107,6 +2391,27 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(404, {"ok": False, "error": "claim_not_found"})
                         return
                     self._send_json(200, {"ok": True, "claim": completed})
+                    return
+                if len(parts) == 3 and parts[2] == "wait":
+                    w_timeout = body.get("wait_timeout_seconds", 900.0)
+                    status, res = svc.store.wait_claim(
+                        parts[1],
+                        waiting_for=body.get("waiting_for"),
+                        wait_timeout_seconds=float(w_timeout if w_timeout is not None else 900.0),
+                        owner=body.get("owner"),
+                        reason=body.get("reason"),
+                        extra=body.get("extra"),
+                    )
+                    self._send_json(status, res)
+                    return
+                if len(parts) == 3 and parts[2] == "resume":
+                    status, res = svc.store.resume_claim(
+                        parts[1],
+                        owner=body.get("owner"),
+                        reason=body.get("reason"),
+                        extra=body.get("extra"),
+                    )
+                    self._send_json(status, res)
                     return
 
             if path == "/send":

@@ -143,12 +143,12 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 
   | 端点 | 等价薄 CLI (`feishu-at bridge ...`) | 核心语义 |
   |---|---|---|
-  | `GET /health` | `health --state-dir <dir>` | 原样包含 `FeishuReceiver.health_snapshot()` 5 字段（`connected` / `failed` / `last_error` / `connected_since` / `last_event_at`）+ `latest_seq` / `open_claims` / `stale_escalated_claims` |
+  | `GET /health` | `health --state-dir <dir>` | 原样包含 `FeishuReceiver.health_snapshot()` 5 字段（`connected` / `failed` / `last_error` / `connected_since` / `last_event_at`）+ `latest_seq` / `open_claims` / `waiting_claims` / `expired_waiting_claims` / `stale_escalated_claims` |
   | `GET /events?since_id=&limit=50&wait_seconds=25` | `events --since-id <N> --wait-seconds 25` | **主用入站方式（Long-Poll）**：客户端超时设 `> 30s` 并落盘 `last_seq`；顶层直接规范化输出 `chat_type`、`message_type`、`sender_type`、`sender_open_id`、`mentions`（统一为 `[{"key","open_id","name","is_self"}]`，兼容 WS/REST 双形态）、`create_time_ms`、`event_age_seconds`、`stale`（永不静默丢弃旧重推，由宿主决定跳过）并原样保留 `raw`；若 `since_id` 早于保留窗口返回 `truncated: true` + `oldest_seq`。亦支持可选 `--webhook-url` 尽力推送 |
   | `POST /claim` | `claim --message-id <om> --decision <fast\|escalated\|silent\|blocked> --extra '{...}'` | **SQLite 原子认领**（首次 `201`，重复 `409`）；支持自由格式 `extra` JSON 对象（`<= 16 KiB`，如 `{chat_id, chat_type, reply_mention_user_id}`）原样存取，支持 `allow_escalate_from="fast"` 原子单向升级并合并 `extra` |
-  | `GET /claims/{mid}` / `GET /claims?state=open&decision=escalated&stale_seconds=120` / `POST /claims/{mid}/complete` | `claims` / `complete-claim` | 宿主定时巡查超时未结单认领并自行决定重推/告警；`state="open"` 的认领不随 24h TTL 自动清理 |
-  | `POST /send` | `send --chat-id <oc> --text ... [--reply-to <om>] [--origin-message-id <om> \| --idempotency-key <k>] [--mention <ou>]` | **唯一出站口（三层防双发）**：① `origin_message_id` 已结单直接短路回 `200 + deduped: true`；② 发送成功自动结单；③ 统一确定性 `uuid5`（回复：`{app_id}:reply:{origin_message_id}`；主动：`{app_id}:send:{idempotency_key}`；超 7500 字 Markdown 自动分片 `idx>=1` 为 `{base}:chunk:{idx}`；引用撤回降级 `{chunk}:reply-fallback`）。`post` 构造复用 `build_human_reply_post`（`at` 放首位，强制单目标 `ou_`），代理瞬断自动新建 session 重试 1 次，业务报错返回 `502` 透传 `feishu_code`/`feishu_msg` |
-  | `POST /react` | `react --message-id <om> --emoji OK` | 群聊与私聊 `p2p` 通用，复用进程内缓存 token；SQLite 幂等去重与飞书 `231003` 均返回 `200 + deduped: true` |
+  | `GET /claims/{mid}` / `GET /claims?state=open\|waiting\|completed\|cancelled` / `POST /claims/{mid}/wait` / `POST /claims/{mid}/resume` / `POST /claims/cancel` / `POST /claims/{mid}/complete` | `claims` / `wait-claim` / `resume-claim` / `cancel-claims` / `complete-claim` | `open → waiting`（记录 `waiting_for` 与 `wait_until`，默认 900s；180s 巡查自动跳过 `waiting`；`?state=waiting&expired=true` 查超时等同伴认领）；`wait`/`resume` 打在 `completed`/`cancelled` 上返回 `409` 绝不复活；`POST /claims/cancel` 按 `chat_id`/`message_id` 原子取消全部 `open`/`waiting`；TTL 清理绝不删 `open` 或 `waiting` |
+  | `POST /send` | `send --chat-id <oc> --text ... [--reply-to <om>] [--origin-message-id <om> \| --idempotency-key <k>] [--claim-id <om>] [--mention <ou>]` | **唯一出站口（三层防双发 + 叫停物理闸）**：① `origin_message_id` 或 `--claim-id` 指向 `cancelled` 认领直接 **`409 claim_cancelled` 拒发**（`--claim-id` 仅供中间派发校验取消，不结单、不改 `uuid5`）；② `origin_message_id` 已结单短路回 `200 + deduped: true`；③ 发送成功自动结单（`open`/`waiting → completed`）并带统一确定性 `uuid5`（超 7500 字 Markdown 分片 `:chunk:{idx}`、撤回降级 `:reply-fallback`、单目标 `ou_` 原生 `@`、代理瞬断换新 session 重试 1 次、`502` 透传 `feishu_code`/`feishu_msg`） |
+  | `POST /react` | `react --message-id <om> --emoji OK [--claim-id <om>]` | 群聊与私聊 `p2p` 通用，复用进程内缓存 token；目标 `message_id` 或 `claim_id` 已 `cancelled` 时返回 `409 claim_cancelled`；SQLite 幂等去重与飞书 `231003` 均返回 `200 + deduped: true` |
   | `GET /messages/{mid}` / `GET /messages?chat_id=<oc>&page_size=20` | `messages --message-id <om>` / `messages --chat-id <oc>` | 只读单条消息/会话历史代理（供 reconcile 与启动回填最近对话，无需业务层碰 `APP_SECRET`） |
   | `GET /messages/{mid}/resources/{file_key}?type=image\|file` | `media --message-id <om> --file-key <key> --out <path>` | 只读消息图片/附件二进制代理（上限 `25 MiB`），复用缓存 token |
   | `GET /chats?page_size=20&page_token=` | `chats [--page-size 20] [--page-token ...]` | 只读群列表代理（支持分页；**飞书 `/im/v1/chats` 只返回群聊，永不包含 `p2p` 私聊**） |
@@ -159,21 +159,31 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   >
   > **避坑：`mentions` 双形态差异**：飞书原始 WS 事件里 `mentions[]` 是**嵌套**结构 `{"id": {"open_id": "ou_..."}, "name": "..."}`，而 REST `GET /messages` 返回的是**扁平**结构 `{"id": "ou_...", "id_type": "open_id", "name": "..."}`。在 Bridge 模式下请直接读 `GET /events` 顶层已规范化的 `mentions`（含确定性 `is_self`），若自解析 REST 消息务必同时兼容嵌套与扁平两种形状。
 
-- **Bridge 宿主必做项 1：超时 `escalated` 认领巡查（防静默卡死、防双唤醒）**：
-  - Bridge 严格只管传输不主动重推，宿主守护进程/cron **必须**定期巡查 `GET /claims?state=open&decision=escalated&stale_seconds=180`（只扫 `escalated`，绝不复活 `blocked` / `silent` / `completed`），且仅在本地在途事件文件/worker 锁**不存在**时才重新唤醒，防止长任务被双唤醒：
+- **Bridge 宿主必做项 1：`waiting` 态防分叉 + 超时巡查（防静默卡死、防双唤醒）**：
+  - worker 向同伴 Bot 派发子任务并等待回复时：**① 派发发送带 `--claim-id <人类原消息ID>`**（过叫停闸但不误结单），**② 立刻调 `wait-claim --message-id <人类原消息ID> --waiting-for peer:<ou> --wait-timeout 900`** 把认领切为 `state="waiting"`（若同伴已提前回复结单，`wait-claim` 返回 `409` 无害失败、绝不复活）。
+  - 宿主 180s 巡查只扫 `state=open&decision=escalated&stale_seconds=180`（天然跳过 `waiting`，绝不复活 `blocked`/`silent`/`completed`/`cancelled`），且仅在本地在途事件文件/worker 锁**不存在**时重触发：
   ```sh
-  # 示例：每 60s 巡查一次超 180s 未结单的 escalated 认领
+  # 示例：每 60s 巡查一次超 180s 未结单且非 waiting 的 open escalated 认领
   for mid in $(.venv/bin/feishu-at bridge claims --state-dir "$BRIDGE_DIR" \
       --state open --decision escalated --stale-seconds 180 \
       | python3 -c 'import json,sys; print("\n".join(c["message_id"] for c in json.load(sys.stdin)["claims"]))'); do
-    # 仅在 worker 在途事件文件已不存在（防双唤醒）时决定重触发或向用户显式报错并 complete-claim
     [ -f "$INFLIGHT_DIR/$mid.json" ] || retrigger_or_report_timeout "$mid"
   done
+  # 另行巡查 waiting 超时（如 15 分钟）：先调 `bridge messages` 确认同伴确实未回复，再汇报人类超时（防过期重跑分叉）
+  .venv/bin/feishu-at bridge claims --state-dir "$BRIDGE_DIR" --state waiting --expired
   ```
 
 - **Bridge 宿主必做项 2：发现不等于信任（Peer 白名单门控）**：
   - `GET /chats/{id}/peers` 或入群事件仅用于**发现候选同伴**，绝不自动授予信任。
   - **飞书字段事实**：实时 WS `im.message.receive_v1` 对同伴 Bot 只给**本应用视角 `open_id`（`ou_...`）**，不带对方 `cli_...` `app_id`。因此正式环境收到 Bot `@` 派发时，宿主必须 **fail-closed 校验本地已绑定可信 `ou_...` 白名单**（跨机/人工对账时用 `app_id` 确认身份后再写入本应用对应 `ou_...`）；未在白名单内的陌生 Bot `@` 一律忽略并记日志，严禁自动升级执行工具。
+
+- **Bridge 宿主必做项 3：人类显式叫停（防误杀）与 4 步入站顺序红线**：
+  - **显式叫停**：普通新人类消息**不应**作废同群无关的在途任务；仅当授权人类发送**短消息 + 显式叫停词**（如 `/stop`、`停`、`停止`、`停一下`、`取消任务`、`别数了`，绝不对长任务正文中的「查停止服务的公告」做子串误杀）时，守护进程立即调用 `feishu-at bridge cancel-claims --chat-id <oc> --reason human_stop`，后续任何带该 `claim_id` 或 `origin_message_id` 的 `/send` 和 `/react` 都会被 Bridge 物理拦截返回 `409 claim_cancelled`。
+  - **严格 4 步入站顺序（`OK` 前置优化不得破坏静默铁律）**：
+    1. **过滤与鉴权**：`stale` 检查 → 群聊 `mentions[].is_self` → 主人/可信同伴 `ou_...` 白名单；
+    2. **静默与预算判定（必须在任何表情之前！）**：纯确认/致谢/免回复收口判定（防引号真任务误杀）+ 中继预算判定 → 命中直接 `claim silent/blocked`，**绝不贴 `OK`/`Typing`、不唤醒 worker**；
+    3. **原子认领**：`POST /claim`（`fast` / `escalated`，带 `extra`）；
+    4. **贴 `OK` 回执**：仅 1–3 步全通过后才调 `POST /react (emoji="OK")`。
 
 > **群聊接入前必查 4 项（Muse / 自研连接器）**：
 > - 开启 `im:message.group_msg` 后会收到全群消息，宿主必须按 `GET /events` 顶层 `mentions[].is_self` 过滤原生自 `@`；

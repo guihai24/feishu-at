@@ -932,3 +932,205 @@ def test_legacy_muse_ingest_fails_closed_when_bridge_active(tmp_path: Path):
                     (8002, 1, f"/opt/.venv/bin/feishu-at bridge serve --env-file {same_env} --state-dir /tmp/s")
                 ],
             )
+
+
+def test_waiting_claim_skips_180s_watchdog_expires_and_never_resurrects_terminal(tmp_path: Path):
+    now = [50_000.0]
+    feishu_sends: list[dict[str, Any]] = []
+
+    def handler(method, url, headers=None, params=None, json_body=None):
+        if "/auth/v3/tenant_access_token/internal" in url:
+            return _FakeResponse(json_data={"code": 0, "tenant_access_token": "tok", "expire": 7200})
+        if method == "POST" and ("/messages" in url):
+            feishu_sends.append({"url": url, "body": json_body})
+            return _FakeResponse(json_data={"code": 0, "data": {"message_id": f"om_out_{len(feishu_sends)}"}})
+        return _FakeResponse(status_code=404, json_data={"code": 404, "msg": "unexpected"})
+
+    ctx = _start_test_bridge(tmp_path, handler, clock=lambda: now[0])
+    try:
+        # 1. Create open escalated claim
+        c1, d1 = ctx["client"].claim(
+            message_id="om_count_root",
+            decision="escalated",
+            owner="daemon",
+            extra={"chat_id": SYNTHETIC_GROUP_CHAT_ID, "chat_type": "group"},
+        )
+        assert c1 == 201 and d1["claim"]["state"] == "open"
+
+        # 2. Worker dispatches to peer using claim_id (MUST NOT complete claim!) then marks claim waiting
+        cs, ds = ctx["client"].send(
+            chat_id=SYNTHETIC_GROUP_CHAT_ID,
+            text="1（任务C001）",
+            idempotency_key="count-hop-1",
+            claim_id="om_count_root",
+            mention_user_id="ou_peer_hermes",
+        )
+        assert cs == 200 and ds["claim_completed"] is False
+        _, chk_open = ctx["client"].get_claim("om_count_root")
+        assert chk_open["claim"]["state"] == "open"
+
+        cw, dw = ctx["client"].wait_claim(
+            "om_count_root",
+            waiting_for="peer:ou_peer_hermes",
+            wait_timeout_seconds=900,
+            owner="worker",
+            reason="waiting_peer_reply",
+            extra={"dispatched_to": "ou_peer_hermes"},
+        )
+        assert cw == 200 and dw["claim"]["state"] == "waiting"
+        assert dw["claim"]["waiting_for"] == "peer:ou_peer_hermes"
+        assert dw["claim"]["wait_until"] == 50_900.0
+        assert dw["claim"]["extra"]["chat_id"] == SYNTHETIC_GROUP_CHAT_ID
+        assert dw["claim"]["extra"]["dispatched_to"] == "ou_peer_hermes"
+
+        # 3. Advance 200s (>180s): 180s stale escalated watchdog MUST skip waiting claims!
+        now[0] = 50_200.0
+        _, stale_open = ctx["client"].list_claims(state="open", decision="escalated", stale_seconds=180)
+        assert stale_open["count"] == 0
+        _, exp_before = ctx["client"].list_claims(state="waiting", expired=True)
+        assert exp_before["count"] == 0
+        _, health = ctx["client"].health()
+        assert health["waiting_claims"] == 1
+        assert health["expired_waiting_claims"] == 0
+
+        # 4. Advance past 900s wait timeout -> expired=true returns it; TTL prune NEVER deletes waiting claims!
+        now[0] = 50_950.0
+        _, exp_after = ctx["client"].list_claims(state="waiting", expired=True)
+        assert exp_after["count"] == 1
+        assert exp_after["claims"][0]["message_id"] == "om_count_root"
+        ctx["store"].prune_expired(now=now[0] + 200_000.0, force=True)
+        assert ctx["store"].get_claim("om_count_root") is not None
+
+        # 5. Resume transitions waiting -> open cleanly
+        cr, dr = ctx["client"].resume_claim("om_count_root", owner="worker", reason="peer_replied")
+        assert cr == 200 and dr["claim"]["state"] == "open"
+        assert dr["claim"]["waiting_for"] is None
+
+        # 6. Final send completes claim; late wait/resume MUST return 409 and NEVER resurrect completed claim!
+        cf, df = ctx["client"].send(
+            chat_id=SYNTHETIC_GROUP_CHAT_ID,
+            text="已完成汇报",
+            origin_message_id="om_count_root",
+            reply_to_message_id="om_count_root",
+            mention_user_id=SYNTHETIC_OWNER_OPEN_ID,
+        )
+        assert cf == 200 and df["claim_completed"] is True
+
+        cw_late, dw_late = ctx["client"].wait_claim("om_count_root", waiting_for="peer:late")
+        assert cw_late == 409 and dw_late["error"] == "claim_not_open"
+        cr_late, dr_late = ctx["client"].resume_claim("om_count_root")
+        assert cr_late == 409 and dr_late["error"] == "claim_not_waiting"
+        assert ctx["store"].get_claim("om_count_root")["state"] == "completed"
+    finally:
+        _stop_test_bridge(ctx)
+
+
+def test_cancel_claims_physically_blocks_send_claim_id_origin_and_react(tmp_path: Path):
+    api_calls: list[str] = []
+
+    def handler(method, url, headers=None, params=None, json_body=None):
+        if "/auth/v3/tenant_access_token/internal" in url:
+            return _FakeResponse(json_data={"code": 0, "tenant_access_token": "tok", "expire": 7200})
+        api_calls.append(f"{method} {url}")
+        return _FakeResponse(json_data={"code": 0, "data": {"message_id": "om_unexpected", "reaction_id": "rx_x"}})
+
+    ctx = _start_test_bridge(tmp_path, handler)
+    try:
+        # Claim 1 in group via extra.chat_id (open)
+        ctx["client"].claim(
+            message_id="om_stop_open",
+            decision="escalated",
+            owner="daemon",
+            extra={"chat_id": SYNTHETIC_GROUP_CHAT_ID},
+        )
+        # Claim 2 in group via ingested bridge_event.chat_id (waiting, no chat_id in extra)
+        ev = next(c for c in build_synthetic_bridge_fixtures() if c["id"] == "02_group_human_at_self")["events"][0]
+        ctx["service"].ingest_raw_event(ev, event_type="im.message.receive_v1")
+        ctx["client"].claim(message_id="om_02_group_human_at_self", decision="escalated", owner="daemon")
+        ctx["client"].wait_claim("om_02_group_human_at_self", waiting_for="peer:ou_peer")
+
+        # Claim 3 in DM (different chat_id -> must NOT be cancelled!)
+        ctx["client"].claim(
+            message_id="om_dm_keep",
+            decision="escalated",
+            owner="daemon",
+            extra={"chat_id": SYNTHETIC_DM_CHAT_ID},
+        )
+
+        # Human says stop in group -> cancel_claims(chat_id=SYNTHETIC_GROUP_CHAT_ID)
+        cc, dc = ctx["client"].cancel_claims(chat_id=SYNTHETIC_GROUP_CHAT_ID, owner="daemon", reason="human_stop")
+        assert cc == 200 and dc["cancelled_count"] == 2
+        assert set(dc["cancelled_message_ids"]) == {"om_stop_open", "om_02_group_human_at_self"}
+        assert ctx["store"].get_claim("om_dm_keep")["state"] == "open"
+
+        # Physical Gate 1: Peer dispatch with claim_id pointing to cancelled claim -> 409, ZERO Feishu calls!
+        c_p, d_p = ctx["client"].send(
+            chat_id=SYNTHETIC_GROUP_CHAT_ID,
+            text="11（不应发出）",
+            idempotency_key="hop-after-stop",
+            claim_id="om_02_group_human_at_self",
+            mention_user_id="ou_peer_hermes",
+        )
+        assert c_p == 409 and d_p["error"] == "claim_cancelled"
+
+        # Physical Gate 2: Final reply with origin_message_id cancelled -> 409, ZERO Feishu calls!
+        c_o, d_o = ctx["client"].send(
+            chat_id=SYNTHETIC_GROUP_CHAT_ID,
+            text="汇报（不应发出）",
+            origin_message_id="om_stop_open",
+        )
+        assert c_o == 409 and d_o["error"] == "claim_cancelled"
+
+        # Physical Gate 3: /react against cancelled message_id OR claim_id -> 409, ZERO Feishu calls!
+        c_r1, d_r1 = ctx["client"].react(message_id="om_stop_open", emoji_type="Typing")
+        assert c_r1 == 409 and d_r1["error"] == "claim_cancelled"
+        c_r2, d_r2 = ctx["client"].react(
+            message_id="om_peer_hop_msg",
+            emoji_type="DONE",
+            claim_id="om_02_group_human_at_self",
+        )
+        assert c_r2 == 409 and d_r2["error"] == "claim_cancelled"
+
+        # Terminal cancelled claim cannot be resurrected by wait/resume
+        assert ctx["client"].wait_claim("om_stop_open")[0] == 409
+        assert ctx["client"].resume_claim("om_stop_open")[0] == 409
+
+        # ZERO outbound Feishu messages or reactions were sent!
+        assert api_calls == []
+    finally:
+        _stop_test_bridge(ctx)
+
+
+def test_bridge_store_migrates_legacy_claims_schema_in_place(tmp_path: Path):
+    import sqlite3
+
+    db = tmp_path / "legacy_bridge.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript(
+        """
+        CREATE TABLE bridge_claims (
+            message_id TEXT PRIMARY KEY,
+            decision TEXT NOT NULL,
+            state TEXT NOT NULL,
+            owner TEXT,
+            reason TEXT,
+            extra_json TEXT NOT NULL DEFAULT '{}',
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            completed_at REAL,
+            sent_message_ids_json TEXT
+        );
+        INSERT INTO bridge_claims VALUES ('om_old_1', 'escalated', 'open', 'daemon', 'r', '{}', 1000.0, 1000.0, NULL, NULL);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = BridgeStore(db)
+    try:
+        st, res = store.wait_claim("om_old_1", waiting_for="peer:ou_1", wait_timeout_seconds=600, now=1100.0)
+        assert st == 200
+        assert res["claim"]["state"] == "waiting"
+        assert res["claim"]["wait_until"] == 1700.0
+    finally:
+        store.close()
