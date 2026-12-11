@@ -190,7 +190,8 @@ def _extract_natural_text(message: dict, mentions: list[dict]) -> str | None:
 class RootIngress:
     def __init__(self, runtime, allowed_users, *, allow_dm=False, card_handler=None, card_patcher=None,
                  media_downloader=None, message_fetcher=None, prompt_unauthorized_group: bool = False,
-                 max_group_relays: int = 10, group_relay_window_s: float = 0.0):
+                 max_group_relays: int = 10, group_relay_window_s: float = 0.0,
+                 max_event_age_seconds: float | None = 1800.0, clock=time.time):
         self.runtime = runtime
         self.allowed_users = frozenset(allowed_users)
         self.allow_dm = bool(allow_dm)
@@ -201,9 +202,35 @@ class RootIngress:
         self.prompt_unauthorized_group = bool(prompt_unauthorized_group)
         self.max_group_relays = max(1, int(max_group_relays))
         self.group_relay_window_s = float(group_relay_window_s)
+        self.max_event_age_seconds = (
+            float(max_event_age_seconds)
+            if max_event_age_seconds is not None and float(max_event_age_seconds) > 0
+            else None
+        )
+        self.clock = clock
         self._peer_turn_times: dict[tuple[str, str], list[float]] = {}
         self._group_relay_local: dict[str, dict] = {}
         self.last_drop_reason: str | None = None
+
+    def _is_stale_event(self, message: dict) -> tuple[bool, float | None]:
+        """Return (is_stale, age_seconds) when create_time is a real epoch timestamp exceeding max_event_age_seconds."""
+        limit = self.max_event_age_seconds
+        if limit is None:
+            return False, None
+        raw_ct = message.get("create_time")
+        if raw_ct is None or raw_ct == "":
+            return False, None
+        try:
+            ts = float(raw_ct)
+        except (TypeError, ValueError):
+            return False, None
+        if ts >= 1e11:
+            ts = ts / 1000.0
+        # Ignore small synthetic test timestamps (< 2001-09-09).
+        if ts < 1_000_000_000:
+            return False, None
+        age = self.clock() - ts
+        return (age > limit), age
 
     def _drop(self, reason: str) -> str:
         self.last_drop_reason = reason
@@ -629,6 +656,15 @@ class RootIngress:
             sender, message = event["sender"], event["message"]
             if header["app_id"] != endpoint.app_id or header["event_type"] != "im.message.receive_v1":
                 return "ignored"
+            stale, age_s = self._is_stale_event(message)
+            if stale:
+                logger.warning(
+                    "dropping stale redelivered Feishu event message_id=%s age=%.0fs limit=%.0fs",
+                    message.get("message_id"),
+                    age_s or 0.0,
+                    self.max_event_age_seconds or 0.0,
+                )
+                return self._drop("stale_event")
             user = sender["sender_id"]["open_id"]
             if sender["sender_type"] in {"bot", "app"}:
                 bot_verdict = self._handle_natural_bot_message(raw)

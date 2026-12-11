@@ -27,13 +27,13 @@ uv pip install --python .venv/bin/python --no-deps -e .
 
 - `__main__.py`: CLI entrypoint (`setup-feishu`, `init`, `check`, `doctor`, `up`, `status`, `serve`, `run`) and SDK WebSocket wiring.
 - `doctor.py` & `health.py`: Standalone live Feishu API self-test (`feishu-at doctor`, with `99991672` scope extraction & auto-recalled `--probe-send`), `owner.lock` + `health.json` gateway liveness inspection (`feishu-at status`), and launchd/systemd installer (`feishu-at up`).
-- `root_ingress.py`: Authenticated inbound event routing, slash command dispatch, roundtable interception, peer natural-language admission, closing-ack silence filter, and human-anchored relay budgets.
+- `root_ingress.py`: Authenticated inbound event routing, slash command dispatch, roundtable interception, peer natural-language admission, closing-ack silence filter, stale redelivered-event guard (`max_event_age_seconds=1800`), and human-anchored relay budgets.
 - `runtime.py` / `coordinator.py` / `target_queue.py`: Durable execution loop, single-flight per-target dispatch queue, host-forced Feishu topic thread folding (`reply_in_thread=True`), and crash recovery.
 - `ledger.py` & `shared_ledger.py`: Per-agent local SQLite ledger and co-located shared task/roster/trust SQLite ledger.
 - `approval_state.py` / `approval_card.py` / `approval_recovery.py`: Host-side lexical command inspection and durable interactive Feishu approval cards.
 - `roundtable_card.py` & `team_card.py` & `model_card.py`: Interactive Feishu 2.0 cards for roundtable pre-meeting confirmation, team binding, and model switching.
 - `node_profile.py` & `onboarding_welcome.py`: Safe node profile collection, three-lock shared roster sanitizer, and first-boot owner DM welcome flow.
-- `receiver.py`: Owned `lark-oapi` WebSocket lifecycle wrapper with exclusive lease locks and explicit env-var proxy resolution (`HTTPS_PROXY`/`WSS_PROXY`/`ALL_PROXY`, `NO_PROXY`, loopback bypass, safe `socks` guard).
+- `receiver.py`: Owned `lark-oapi` WebSocket lifecycle wrapper with exclusive lease locks, explicit env-var proxy resolution (`HTTPS_PROXY`/`WSS_PROXY`/`ALL_PROXY`, `NO_PROXY`, loopback bypass, fail-closed `UnsupportedProxyError` on missing `python-socks`), and read-only `health_snapshot()` (including `last_event_at`).
 - `codex_engine.py` / `agy_engine.py` / `claude_engine.py`: Native CLI engine adapters.
 - `muse_adapter.py` / `muse_cli.py` *(legacy / frozen)*: Historical single-group structured-envelope adapter (frozen, kept for backward compatibility and tests, not deleted); new Muse nodes with native Feishu channels should use the L1 external-channel onboarding path (adapter-layer `message_id` dedupe + deterministic `uuid` + single outbound exit + `§1.8` checklist).
 

@@ -842,6 +842,7 @@ def run_doctor(
 
     # 3. Group list & membership check
     chats: list[dict[str, str]] = []
+    chat_list_missing_target = False
     try:
         chats_res = req(
             "GET",
@@ -859,20 +860,23 @@ def run_doctor(
             ]
             chat_ids = {c["chat_id"] for c in chats}
             if resolved_chat_id and resolved_chat_id not in chat_ids:
-                _add_check(
-                    "chat_list",
-                    "fail",
-                    f"目标协作群 {resolved_chat_id} 不在机器人所在群列表中（当前共 {len(chats)} 个群）",
-                    details={"target_chat_id": resolved_chat_id, "joined_chats": chats},
-                )
+                # Defer verdict until chat_history runs: Feishu /im/v1/chats only lists
+                # group chats (never p2p DMs) and only page 1 (20 groups).
+                chat_list_missing_target = True
             else:
                 if not resolved_chat_id and len(chats) == 1:
                     resolved_chat_id = chats[0]["chat_id"]
+                dm_hint = (
+                    "；注意飞书 im/v1/chats 仅返回群聊、不返回私聊，若测私聊请从 WebSocket 入站事件获取 p2p chat_id 后传 --chat-id"
+                    if not chats and not resolved_chat_id
+                    else ""
+                )
                 _add_check(
                     "chat_list",
                     "pass",
                     f"可读群列表（已加入 {len(chats)} 个群"
-                    + (f"，目标群 {resolved_chat_id} 已确认）" if resolved_chat_id else "）"),
+                    + (f"，目标群 {resolved_chat_id} 已确认" if resolved_chat_id else "")
+                    + f"{dm_hint}）",
                     details={"joined_chats": chats},
                 )
         else:
@@ -882,6 +886,7 @@ def run_doctor(
         _add_check("chat_list", "fail", f"读取群列表网络异常：{exc}")
 
     # 4. Chat members & chat history (require chat_id)
+    chat_history_ok = False
     if not resolved_chat_id:
         _add_check(
             "chat_members",
@@ -938,12 +943,30 @@ def run_doctor(
                 timeout=10,
             )
             if hist_res.get("code") == 0:
-                _add_check("chat_history", "pass", "群历史消息读取正常（im:message:readonly / im:message.group_msg 已就绪）")
+                chat_history_ok = True
+                _add_check("chat_history", "pass", "会话历史消息读取正常（im:message:readonly / im:message.group_msg 已就绪）")
             else:
                 err = describe_feishu_error(app_id, hist_res, context="chat_history")
                 _add_check("chat_history", "fail", f"群历史消息读取失败（code={err.get('code')}）", details=err)
         except Exception as exc:
             _add_check("chat_history", "fail", f"群历史消息读取异常：{exc}")
+
+    if chat_list_missing_target:
+        if chat_history_ok:
+            _add_check(
+                "chat_list",
+                "pass",
+                f"目标会话 {resolved_chat_id} 不在前 20 个群列表中，但历史消息可读（疑似私聊 p2p 或群数 >20；注意 im/v1/chats 不返回私聊）",
+                required=False,
+                details={"target_chat_id": resolved_chat_id, "joined_chats": chats},
+            )
+        else:
+            _add_check(
+                "chat_list",
+                "fail",
+                f"目标协作群 {resolved_chat_id} 不在机器人所在群列表中（当前共 {len(chats)} 个群；若为私聊 p2p 请确认历史消息权限与 chat_id 来源）",
+                details={"target_chat_id": resolved_chat_id, "joined_chats": chats},
+            )
 
     # 5. Optional self-contained live L1 probe (send -> OK reaction -> quote-reply -> auto-recall both)
     if probe_send:
@@ -1101,20 +1124,39 @@ def _run_live_probe(
             add_check("probe_reply", "fail", f"引用回复失败（code={err.get('code')}）", details=err)
     finally:
         recalled = 0
+        failed_ids: list[str] = []
         for mid in reversed(created_ids):
-            try:
-                del_res = req("DELETE", f"{domain}/open-apis/im/v1/messages/{mid}", headers=auth_headers, timeout=10)
-                if del_res.get("code") == 0:
-                    recalled += 1
-            except Exception:
-                pass
+            ok = False
+            for attempt in range(1, 4):
+                try:
+                    del_res = req("DELETE", f"{domain}/open-apis/im/v1/messages/{mid}", headers=auth_headers, timeout=10)
+                    if del_res.get("code") == 0:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+                if attempt < 3:
+                    time.sleep(0.5 * attempt)
+            if ok:
+                recalled += 1
+            else:
+                failed_ids.append(mid)
         if created_ids:
-            add_check(
-                "probe_cleanup",
-                "pass" if recalled == len(created_ids) else "warn",
-                f"探针消息自动撤回 {recalled}/{len(created_ids)}",
-                required=False,
-            )
+            if failed_ids:
+                add_check(
+                    "probe_cleanup",
+                    "warn",
+                    f"探针消息自动撤回 {recalled}/{len(created_ids)}（残留未撤回：{', '.join(failed_ids)}，请手工清理）",
+                    required=False,
+                    details={"recalled": recalled, "total": len(created_ids), "remaining_message_ids": failed_ids},
+                )
+            else:
+                add_check(
+                    "probe_cleanup",
+                    "pass",
+                    f"探针消息自动撤回 {recalled}/{len(created_ids)}",
+                    required=False,
+                )
 
 
 def _finalize_report(

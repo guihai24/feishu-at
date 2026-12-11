@@ -144,13 +144,18 @@ def render_systemd_unit(
     repo_root: Path,
     config_path: Path,
     state_dir: Path,
+    tz: str = "Asia/Shanghai",
+    proxy_env_file: Path | None = None,
 ) -> str:
     log_path = state_dir / "gateway.log"
+    proxy_path = proxy_env_file if proxy_env_file is not None else (state_dir / "proxy.env")
     return "\n".join([
         "[Unit]",
         f"Description=Feishu Agent Collaboration Gateway ({agent})",
         "After=network-online.target",
         "Wants=network-online.target",
+        "StartLimitIntervalSec=300",
+        "StartLimitBurst=5",
         "",
         "[Service]",
         "Type=simple",
@@ -159,6 +164,10 @@ def render_systemd_unit(
         "Restart=on-failure",
         "RestartSec=5",
         "Environment=PYTHONUNBUFFERED=1",
+        f"Environment=TZ={tz}",
+        "# Proxy env file (chmod 0600, e.g. HTTPS_PROXY=... / NO_PROXY=...).",
+        "# Leading '-' ignores a missing file; on proxy-only hosts create it and remove '-' to fail fast.",
+        f"EnvironmentFile=-{proxy_path}",
         f"StandardOutput=append:{log_path}",
         f"StandardError=append:{log_path}",
         "",

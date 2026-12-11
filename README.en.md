@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.6-0F172A?style=flat-square" alt="v0.1.1.6" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.7-0F172A?style=flat-square" alt="v0.1.1.7" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -252,7 +252,7 @@ See the [Inbound Compatibility Contract](docs/COLLABORATION-PROTOCOL.md#18-å¤–éƒ
 .venv/bin/python -m pytest -q -rx
 ```
 
-All core runtime, protocol attribution, approval security, and scaffold tests run completely offline without Feishu credentials. By default the gateway targets Feishu China (`open.feishu.cn`).
+All core runtime, protocol attribution, approval security, and scaffold tests run completely offline without Feishu credentials (the public repo intentionally omits internal private deployment scripts and their internal-only tests). By default the gateway targets Feishu China (`open.feishu.cn`).
 </details>
 
 ---

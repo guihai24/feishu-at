@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "feishu-at"
-version = "0.1.1.6"
+version = "0.1.1.7"
 description = "Connect heterogeneous AI agents across hosts in Feishu/Lark — @-mention collaboration protocol, durable gateway runtime, and Chinese human-in-the-loop approval cards"
 readme = "README.md"
 license = {text = "MIT"}
@@ -26,3 +26,5 @@ include = ["collab_probe*"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+tmp_path_retention_count = 1
+tmp_path_retention_policy = "failed"

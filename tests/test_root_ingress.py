@@ -104,3 +104,34 @@ def test_post_with_unmatched_at_placeholder_is_rejected(tmp_path):
     with Runtime(C, tmp_path, Engine(), Sender()) as runtime:
         assert RootIngress(runtime, {"ou_user"}).ingest(event) == "ignored"
         assert runtime.ledger.jobs() == []
+
+
+def test_stale_redelivered_event_is_dropped_while_recent_event_is_admitted(tmp_path):
+    now = 1_765_000_000.0
+    stale_ms = str(int((now - 3600) * 1000))  # 1 hour old (> 1800s default)
+    fresh_ms = str(int((now - 120) * 1000))   # 2 minutes old (within 1800s)
+
+    def make_event(mid, create_time):
+        return {
+            "header": {"app_id": "cli_c", "event_type": "im.message.receive_v1"},
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_user"}},
+                "message": {
+                    "chat_id": "oc_test",
+                    "chat_type": "group",
+                    "message_id": mid,
+                    "message_type": "text",
+                    "create_time": create_time,
+                    "content": json.dumps({"text": "@_user_1 核查状态"}),
+                    "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_c_c"}, "mentioned_type": "bot"}],
+                },
+            },
+        }
+
+    with Runtime(C, tmp_path, Engine(), Sender()) as runtime:
+        ingress = RootIngress(runtime, {"ou_user"}, max_event_age_seconds=1800.0, clock=lambda: now)
+        assert ingress.ingest(make_event("om_old", stale_ms)) == "ignored"
+        assert ingress.last_drop_reason == "stale_event"
+        assert runtime.ledger.jobs() == []
+        assert ingress.ingest(make_event("om_fresh", fresh_ms)) == "root"
+        assert len(runtime.ledger.jobs()) == 1

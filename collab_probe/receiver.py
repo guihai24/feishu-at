@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import tempfile
 from threading import Event, Lock, Thread
+import time
 from urllib.parse import urlparse
 
 _SDK_OWNER = Lock()
@@ -159,6 +160,8 @@ class FeishuReceiver:
         self._closed = False
         self._closing = Event()
         self.last_error: str | None = None
+        self.connected_since: float | None = None
+        self.last_event_at: float | None = None
         try:
             directory = Path(lease_dir) if lease_dir else (Path(tempfile.gettempdir()) / f"fac-receivers-{os.getuid()}")
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -179,19 +182,25 @@ class FeishuReceiver:
             self.module.loop = self.loop
             if self.previous_websockets is not None and hasattr(self.previous_websockets, "connect"):
                 self.module.websockets = _WebsocketsProxy(self.previous_websockets)
-            builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(receive)
+            def _wrap_callback(fn):
+                def _wrapped(*args, **kwargs):
+                    self.last_event_at = time.time()
+                    return fn(*args, **kwargs)
+                return _wrapped
+
+            builder = lark.EventDispatcherHandler.builder("", "").register_p2_im_message_receive_v1(_wrap_callback(receive))
             if hasattr(builder, "register_p2_im_message_reaction_created_v1"):
                 builder = builder.register_p2_im_message_reaction_created_v1(
-                    on_reaction_created if on_reaction_created is not None else lambda *_: None
+                    _wrap_callback(on_reaction_created if on_reaction_created is not None else (lambda *_: None))
                 )
             if hasattr(builder, "register_p2_im_message_reaction_deleted_v1"):
-                builder = builder.register_p2_im_message_reaction_deleted_v1(lambda *_: None)
+                builder = builder.register_p2_im_message_reaction_deleted_v1(_wrap_callback(lambda *_: None))
             if hasattr(builder, "register_p2_im_chat_member_bot_added_v1"):
                 builder = builder.register_p2_im_chat_member_bot_added_v1(
-                    on_bot_added if on_bot_added is not None else lambda *_: None
+                    _wrap_callback(on_bot_added if on_bot_added is not None else (lambda *_: None))
                 )
             if on_card_action is not None:
-                builder = builder.register_p2_card_action_trigger(on_card_action)
+                builder = builder.register_p2_card_action_trigger(_wrap_callback(on_card_action))
             handler = builder.build()
             self.client = (factory or lark.ws.Client)(app_id, secret, event_handler=handler, log_level=lark.LogLevel.ERROR)
             self.connected, self.failed = Event(), Event()
@@ -220,6 +229,7 @@ class FeishuReceiver:
         # _connect schedules the SDK receive loop; automatic reconnection is
         # retained after connection loss. Startup failure remains an explicit failure.
         await self.client._connect()
+        self.connected_since = time.time()
         self.connected.set()
         self.loop.create_task(self.client._ping_loop())
         await self._end.wait()
@@ -257,10 +267,21 @@ class FeishuReceiver:
             if tasks:
                 self.loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
             self.loop.run_until_complete(self.client._disconnect())
+            self.connected_since = None
             self.connected.clear()
 
     def ready(self):
         return not self._closing.is_set() and self.connected.is_set() and not self.failed.is_set() and self.client._conn is not None
+
+    def health_snapshot(self) -> dict:
+        """Read-only connection & event-freshness snapshot (never exposes secrets or proxy URLs)."""
+        return {
+            "connected": self.ready(),
+            "failed": self.failed.is_set(),
+            "last_error": self.last_error,
+            "connected_since": self.connected_since,
+            "last_event_at": self.last_event_at,
+        }
 
     def close(self):
         if self._closed:

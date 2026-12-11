@@ -63,7 +63,13 @@ def _original_resident(engine, task, kind, request_id=1):
 
 def _close_actual_native(runtime, engine, handler, children, kind):
     if kind == 'acp':
-        return fixtures.close_native_runtime(runtime, engine, handler, children)
+        rpc_dir = runtime.rpc.path.parent if getattr(runtime, 'rpc', None) is not None else None
+        try:
+            return fixtures.close_native_runtime(runtime, engine, handler, children)
+        finally:
+            if rpc_dir is not None:
+                import shutil
+                shutil.rmtree(rpc_dir, ignore_errors=True)
     # Resource release follows actual child exit and original protocol drain.
     handler.close()
     fixtures.cleanup_children(children)

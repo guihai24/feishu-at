@@ -545,3 +545,87 @@ def test_doctor_wait_scopes_times_out_cleanly(tmp_path):
     assert report["ok"] is False
     assert report["wait_scopes"]["timed_out"] is True
     assert "im:message.group_msg" in report["wait_scopes"]["missing_scopes"]
+
+
+def test_doctor_p2p_dm_chat_not_in_group_list_passes_when_history_readable(tmp_path):
+    env_file = tmp_path / "feishu.env"
+    env_file.write_text("FEISHU_APP_ID=cli_dm\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+
+    def fake_http(method, url, *, headers=None, params=None, json_body=None, timeout=10):
+        if url.endswith("/tenant_access_token/internal"):
+            return {"code": 0, "tenant_access_token": "t-ok"}
+        if url.endswith("/bot/v3/info"):
+            return {"code": 0, "bot": {"app_name": "Muse", "open_id": "ou_muse"}}
+        if url.endswith("/im/v1/chats"):
+            return {"code": 0, "data": {"items": []}}
+        if "/members" in url:
+            return {"code": 0, "data": {"items": [{"member_id": "ou_owner"}]}}
+        if url.endswith("/im/v1/messages") and method == "GET":
+            return {"code": 0, "data": {"items": []}}
+        raise AssertionError(f"unexpected {method} {url}")
+
+    # 0 groups + no chat_id explains p2p DM chat_id must come from WS event
+    r0 = run_doctor(env_file=env_file, http_request=fake_http, process_lister=lambda: [])
+    c0 = {c["name"]: c for c in r0["checks"]}
+    assert c0["chat_list"]["status"] == "pass"
+    assert "不返回私聊" in c0["chat_list"]["summary"]
+
+    # Explicit p2p DM chat_id passes when chat_history succeeds
+    r_dm = run_doctor(env_file=env_file, chat_id="oc_dm_1", http_request=fake_http, process_lister=lambda: [])
+    cdm = {c["name"]: c for c in r_dm["checks"]}
+    assert r_dm["ok"] is True
+    assert cdm["chat_list"]["status"] == "pass"
+    assert "私聊 p2p" in cdm["chat_list"]["summary"]
+
+
+def test_doctor_probe_cleanup_retries_and_reports_remaining_ids(tmp_path, monkeypatch):
+    import collab_probe.doctor as doctor_mod
+
+    monkeypatch.setattr(doctor_mod.time, "sleep", lambda _: None)
+    env_file = tmp_path / "feishu.env"
+    env_file.write_text("FEISHU_APP_ID=cli_probe\nFEISHU_APP_SECRET=sec\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+
+    delete_calls = {"om_root": 0, "om_reply": 0}
+
+    def fake_http(method, url, *, headers=None, params=None, json_body=None, timeout=10):
+        if url.endswith("/tenant_access_token/internal"):
+            return {"code": 0, "tenant_access_token": "t-ok"}
+        if url.endswith("/bot/v3/info"):
+            return {"code": 0, "bot": {"app_name": "Muse", "open_id": "ou_muse"}}
+        if url.endswith("/im/v1/chats"):
+            return {"code": 0, "data": {"items": [{"chat_id": "oc_g1", "name": "Team"}]}}
+        if "/members" in url:
+            return {"code": 0, "data": {"items": []}}
+        if url.endswith("/im/v1/messages") and method == "GET":
+            return {"code": 0, "data": {"items": []}}
+        if url.endswith("/im/v1/messages") and method == "POST":
+            return {"code": 0, "data": {"message_id": "om_root"}}
+        if "/reactions" in url and method == "POST":
+            return {"code": 0, "data": {"reaction_id": "r1"}}
+        if "/reply" in url and method == "POST":
+            return {"code": 0, "data": {"message_id": "om_reply"}}
+        if method == "DELETE":
+            mid = url.rsplit("/", 1)[-1]
+            delete_calls[mid] += 1
+            if mid == "om_reply" and delete_calls[mid] == 1:
+                raise ConnectionError("transient proxy disconnect")
+            if mid == "om_reply":
+                return {"code": 0}
+            raise ConnectionError("persistent proxy error")
+        raise AssertionError(f"unexpected {method} {url}")
+
+    report = run_doctor(
+        env_file=env_file,
+        chat_id="oc_g1",
+        probe_send=True,
+        http_request=fake_http,
+        process_lister=lambda: [],
+    )
+    by_name = {c["name"]: c for c in report["checks"]}
+    assert delete_calls["om_reply"] == 2  # succeeded on retry
+    assert delete_calls["om_root"] == 3  # exhausted all 3 retries
+    assert by_name["probe_cleanup"]["status"] == "warn"
+    assert "om_root" in by_name["probe_cleanup"]["summary"]
+    assert by_name["probe_cleanup"]["details"]["remaining_message_ids"] == ["om_root"]

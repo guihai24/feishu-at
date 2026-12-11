@@ -80,6 +80,10 @@ def test_init_scaffold_preserves_existing_credentials_and_refuses_overwrite_with
 
     svc_text = Path(res["service_template"]).read_text(encoding="utf-8")
     assert "[Service]" in svc_text and "--receiver-owner" in svc_text
+    assert "StartLimitIntervalSec=300" in svc_text
+    assert "StartLimitBurst=5" in svc_text
+    assert "Environment=TZ=Asia/Shanghai" in svc_text
+    assert f"EnvironmentFile=-{state_dir / 'proxy.env'}" in svc_text
 
     # Without force=True, existing runtime.toml must NOT be overwritten.
     with pytest.raises(FileExistsError):

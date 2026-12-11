@@ -180,3 +180,48 @@ def test_receiver_records_sanitized_last_error_without_leaking_proxy_url(tmp_pat
         assert receiver.failed.wait(1)
         assert receiver.last_error == "ConnectionError"
         assert "topsecret" not in (receiver.last_error or "")
+        snap = receiver.health_snapshot()
+        assert snap["connected"] is False
+        assert snap["failed"] is True
+        assert snap["last_error"] == "ConnectionError"
+        assert snap["connected_since"] is None
+        assert snap["last_event_at"] is None
+
+
+def test_receiver_health_snapshot_tracks_connected_since_and_last_event_at(tmp_path):
+    import json
+    import lark_oapi as lark
+
+    received = []
+
+    class LocalClient(lark.ws.Client):
+        async def _connect(self):
+            self._conn = object()
+
+        async def _disconnect(self):
+            self._conn = None
+
+        async def _ping_loop(self):
+            await asyncio.Event().wait()
+
+    with FeishuReceiver("cli_snap", "no-secret", received.append, factory=LocalClient, lease_dir=tmp_path) as receiver:
+        assert receiver.connected.wait(1)
+        before = receiver.health_snapshot()
+        assert before["connected"] is True
+        assert before["failed"] is False
+        assert before["last_error"] is None
+        assert isinstance(before["connected_since"], float)
+        assert before["last_event_at"] is None
+        event_payload = json.dumps({
+            "schema": "2.0",
+            "header": {"app_id": "cli_snap", "event_type": "im.message.receive_v1"},
+            "event": {"sender": {"sender_type": "user"}, "message": {"message_id": "om_1"}},
+        }).encode()
+        receiver.client._event_handler._do_without_validation(event_payload)
+        after = receiver.health_snapshot()
+        assert len(received) == 1
+        assert isinstance(after["last_event_at"], float)
+        assert after["last_event_at"] >= before["connected_since"]
+    closed = receiver.health_snapshot()
+    assert closed["connected"] is False
+    assert closed["connected_since"] is None

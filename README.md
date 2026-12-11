@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.6-0F172A?style=flat-square" alt="v0.1.1.6" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.1.1.7-0F172A?style=flat-square" alt="v0.1.1.7" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -252,7 +252,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 .venv/bin/python -m pytest -q -rx
 ```
 
-核心运行时、协议归属、安全审批与初始化脚手架测试均可在无飞书密钥的离线环境下运行。目前网关默认对接飞书中国区开放平台（<code>open.feishu.cn</code>）。
+核心运行时、协议归属、安全审批与初始化脚手架测试均可在无飞书密钥的离线环境下运行（公开版已刻意裁剪早期私有部署脚本与对应内部测试，仅保留通用开源套件）。目前网关默认对接飞书中国区开放平台（<code>open.feishu.cn</code>）。
 </details>
 
 ---
