@@ -41,8 +41,8 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import requests
 
+from .bridge_client import BridgeClient, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT
 from .bridge_fixtures import build_synthetic_bridge_fixtures
-from .config import read_env
 from .feishu_format import (
     MAX_FEISHU_POST_CHARS,
     build_human_reply_post,
@@ -52,9 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0"
-DEFAULT_BRIDGE_HOST = "127.0.0.1"
-DEFAULT_BRIDGE_PORT = 18790
+BRIDGE_VERSION = "0.2.0.1"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_WAIT_MAX_SECONDS = 25.0
@@ -175,13 +173,22 @@ def write_private_text(path: Path, text: str) -> Path:
     return path
 
 
+def _read_env_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip("\"'")
+    return values
+
+
 def load_bridge_credentials(
     env_file: str | Path,
     *,
     env_prefix: str = "FEISHU_",
 ) -> tuple[str, str]:
     path = Path(env_file).expanduser().resolve()
-    data = read_env(path)
+    data = _read_env_file(path)
     app_id = (data.get(env_prefix + "APP_ID") or "").strip()
     app_secret = (data.get(env_prefix + "APP_SECRET") or "").strip()
     if not app_id or not app_secret:
@@ -1769,231 +1776,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(500, {"ok": False, "error": "internal_error", "detail": str(exc)})
 
 
-# ---------------------------------------------------------------------------
-# Thin Local Client (`BridgeClient`) for CLI & Host Scripts
-# ---------------------------------------------------------------------------
-
-
-class BridgeClient:
-    """Thin loopback HTTP client reading `bridge.addr` + `bridge.token` from `state_dir`."""
-
-    def __init__(
-        self,
-        *,
-        state_dir: str | Path | None = None,
-        base_url: str | None = None,
-        token: str | None = None,
-        token_file: str | Path | None = None,
-    ) -> None:
-        resolved_state = Path(state_dir).expanduser().resolve() if state_dir else None
-        if base_url:
-            self.base_url = base_url.rstrip("/")
-        elif resolved_state and (resolved_state / "bridge.addr").is_file():
-            self.base_url = (resolved_state / "bridge.addr").read_text(encoding="utf-8").strip().rstrip("/")
-        else:
-            self.base_url = f"http://{DEFAULT_BRIDGE_HOST}:{DEFAULT_BRIDGE_PORT}"
-
-        if token:
-            self._token = token.strip()
-        else:
-            tpath = (
-                Path(token_file).expanduser().resolve()
-                if token_file
-                else (resolved_state / "bridge.token" if resolved_state else None)
-            )
-            if tpath is None or not tpath.is_file():
-                raise FileNotFoundError(
-                    "bridge token file not found (pass --state-dir or --token-file)"
-                )
-            self._token = tpath.read_text(encoding="utf-8").strip()
-        self._session = requests.Session()
-        # Loopback traffic must never traverse an outbound corporate HTTP_PROXY.
-        self._session.trust_env = False
-
-    def close(self) -> None:
-        self._session.close()
-
-    def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
-
-    def request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: dict[str, Any] | None = None,
-        json_body: dict[str, Any] | None = None,
-        timeout: float = 35.0,
-    ) -> tuple[int, dict[str, Any]]:
-        resp = self._session.request(
-            method,
-            f"{self.base_url}{path}",
-            headers=self._headers(),
-            params=params,
-            json=json_body,
-            timeout=timeout,
-        )
-        return resp.status_code, resp.json()
-
-    def health(self) -> tuple[int, dict[str, Any]]:
-        return self.request_json("GET", "/health", timeout=10.0)
-
-    def events(
-        self,
-        *,
-        since_id: int = 0,
-        limit: int = 50,
-        wait_seconds: float = 0.0,
-    ) -> tuple[int, dict[str, Any]]:
-        timeout = max(15.0, float(wait_seconds) + 15.0)
-        return self.request_json(
-            "GET",
-            "/events",
-            params={"since_id": since_id, "limit": limit, "wait_seconds": wait_seconds},
-            timeout=timeout,
-        )
-
-    def claim(
-        self,
-        *,
-        message_id: str,
-        decision: str,
-        owner: str | None = None,
-        reason: str | None = None,
-        extra: dict[str, Any] | None = None,
-        allow_escalate_from: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        body: dict[str, Any] = {
-            "message_id": message_id,
-            "decision": decision,
-            "owner": owner,
-            "reason": reason,
-            "extra": extra,
-            "allow_escalate_from": allow_escalate_from,
-        }
-        return self.request_json("POST", "/claim", json_body=body, timeout=15.0)
-
-    def get_claim(self, message_id: str) -> tuple[int, dict[str, Any]]:
-        return self.request_json("GET", f"/claims/{quote(message_id, safe='')}", timeout=15.0)
-
-    def list_claims(
-        self,
-        *,
-        state: str | None = None,
-        decision: str | None = None,
-        stale_seconds: float | None = None,
-        limit: int = 100,
-    ) -> tuple[int, dict[str, Any]]:
-        params: dict[str, Any] = {"limit": limit}
-        if state:
-            params["state"] = state
-        if decision:
-            params["decision"] = decision
-        if stale_seconds is not None:
-            params["stale_seconds"] = stale_seconds
-        return self.request_json("GET", "/claims", params=params, timeout=15.0)
-
-    def complete_claim(
-        self,
-        message_id: str,
-        *,
-        sent_message_ids: list[str] | None = None,
-        owner: str | None = None,
-        reason: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        body: dict[str, Any] = {}
-        if sent_message_ids is not None:
-            body["sent_message_ids"] = sent_message_ids
-        if owner is not None:
-            body["owner"] = owner
-        if reason is not None:
-            body["reason"] = reason
-        return self.request_json(
-            "POST",
-            f"/claims/{quote(message_id, safe='')}/complete",
-            json_body=body,
-            timeout=15.0,
-        )
-
-    def send(
-        self,
-        *,
-        chat_id: str,
-        text: str,
-        msg_type: str = "post",
-        reply_to_message_id: str | None = None,
-        reply_in_thread: bool = False,
-        mention_user_id: str | None = None,
-        origin_message_id: str | None = None,
-        idempotency_key: str | None = None,
-        uuid: str | None = None,
-        owner: str | None = None,
-        strict_owner: bool = False,
-    ) -> tuple[int, dict[str, Any]]:
-        body: dict[str, Any] = {
-            "chat_id": chat_id,
-            "text": text,
-            "msg_type": msg_type,
-            "reply_to_message_id": reply_to_message_id,
-            "reply_in_thread": reply_in_thread,
-            "mention_user_id": mention_user_id,
-            "origin_message_id": origin_message_id,
-            "idempotency_key": idempotency_key,
-            "uuid": uuid,
-            "owner": owner,
-            "strict_owner": strict_owner,
-        }
-        return self.request_json("POST", "/send", json_body=body, timeout=30.0)
-
-    def react(self, *, message_id: str, emoji_type: str) -> tuple[int, dict[str, Any]]:
-        return self.request_json(
-            "POST",
-            "/react",
-            json_body={"message_id": message_id, "emoji_type": emoji_type},
-            timeout=15.0,
-        )
-
-    def get_message(self, message_id: str) -> tuple[int, dict[str, Any]]:
-        return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=15.0)
-
-    def list_messages(
-        self,
-        *,
-        chat_id: str,
-        page_size: int = 20,
-        sort_type: str = "ByCreateTimeDesc",
-        start_time: str | None = None,
-        end_time: str | None = None,
-        page_token: str | None = None,
-    ) -> tuple[int, dict[str, Any]]:
-        params: dict[str, Any] = {
-            "chat_id": chat_id,
-            "page_size": page_size,
-            "sort_type": sort_type,
-        }
-        if start_time:
-            params["start_time"] = start_time
-        if end_time:
-            params["end_time"] = end_time
-        if page_token:
-            params["page_token"] = page_token
-        return self.request_json("GET", "/messages", params=params, timeout=20.0)
-
-    def download_media(
-        self,
-        *,
-        message_id: str,
-        file_key: str,
-        resource_type: str = "image",
-    ) -> tuple[int, bytes, str]:
-        resp = self._session.get(
-            f"{self.base_url}/messages/{quote(message_id, safe='')}/resources/{quote(file_key, safe='')}",
-            headers=self._headers(),
-            params={"type": resource_type},
-            timeout=35.0,
-        )
-        ctype = resp.headers.get("Content-Type", "application/octet-stream")
-        return resp.status_code, resp.content, ctype
+# BridgeClient is implemented in `collab_probe/bridge_client.py` (pure stdlib)
+# and re-exported at the top of this module for backward compatibility.
 
 
 # ---------------------------------------------------------------------------

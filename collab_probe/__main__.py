@@ -7,8 +7,6 @@ import sys
 import threading
 import time
 
-from .config import load_config
-
 
 def configure_approval_recovery(runtime, config, engine, sender):
     """Wire approvals before native admission, with no network or model I/O.
@@ -73,19 +71,16 @@ def configure_approval_recovery(runtime, config, engine, sender):
 
 
 def _run_bridge_cli(argv: list[str]) -> int:
-    """Subcommand dispatcher for `feishu-at bridge ...` (transport-only L1 bridge)."""
+    """Subcommand dispatcher for `feishu-at bridge ...` (transport-only L1 bridge).
+
+    Client subcommands import ONLY `bridge_client` (pure Python stdlib, <100ms cold start).
+    Heavy server/SDK modules are lazy-loaded only for `serve` / `selftest-fixtures` / `render-systemd`.
+    """
     from pathlib import Path
-    from .bridge import (
-        BridgeClient,
-        DEFAULT_BRIDGE_HOST,
-        DEFAULT_BRIDGE_PORT,
-        DEFAULT_RETENTION_HOURS,
-        DEFAULT_STALE_SECONDS,
-        run_bridge_fixture_selftest,
-        serve_bridge,
-    )
-    from .bridge_fixtures import build_synthetic_bridge_fixtures
-    from .init_scaffold import render_bridge_systemd_unit
+    from .bridge_client import BridgeClient, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT
+
+    default_retention_hours = 24.0
+    default_stale_seconds = 1800.0
 
     bp = argparse.ArgumentParser(prog="feishu-at bridge", description="Transport-only L1 Feishu bridge daemon & thin CLI")
     sub = bp.add_subparsers(dest="bridge_cmd", required=True)
@@ -101,8 +96,8 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_serve.add_argument("--state-dir", required=True, help="0700 bridge state directory (bridge.db, bridge.token, bridge.lock)")
     p_serve.add_argument("--host", default=DEFAULT_BRIDGE_HOST, help="loopback bind host (127.0.0.1, localhost, or ::1 ONLY)")
     p_serve.add_argument("--port", type=int, default=DEFAULT_BRIDGE_PORT, help=f"TCP port (default {DEFAULT_BRIDGE_PORT}; 0 for ephemeral)")
-    p_serve.add_argument("--retention-hours", type=float, default=DEFAULT_RETENTION_HOURS, help="retention TTL in hours (default 24)")
-    p_serve.add_argument("--stale-seconds", type=float, default=DEFAULT_STALE_SECONDS, help="event age threshold for stale=true flag (default 1800)")
+    p_serve.add_argument("--retention-hours", type=float, default=default_retention_hours, help="retention TTL in hours (default 24)")
+    p_serve.add_argument("--stale-seconds", type=float, default=default_stale_seconds, help="event age threshold for stale=true flag (default 1800)")
     p_serve.add_argument("--webhook-url", help="optional best-effort push webhook URL (SQLite /events remains primary)")
 
     p_health = sub.add_parser("health", help="fetch bridge health snapshot")
@@ -188,13 +183,14 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_unit.add_argument("--require-proxy-env", action="store_true", help="omit leading '-' on EnvironmentFile to fail fast when proxy.env is missing")
     p_unit.add_argument("--user-unit", action="store_true", help="render WantedBy=default.target for systemd --user instead of system manager")
     p_unit.add_argument("--tz", default="Asia/Shanghai")
-    p_unit.add_argument("--retention-hours", type=float, default=DEFAULT_RETENTION_HOURS)
-    p_unit.add_argument("--stale-seconds", type=float, default=DEFAULT_STALE_SECONDS)
+    p_unit.add_argument("--retention-hours", type=float, default=default_retention_hours)
+    p_unit.add_argument("--stale-seconds", type=float, default=default_stale_seconds)
     p_unit.add_argument("--webhook-url")
 
     bargs = bp.parse_args(argv)
 
     if bargs.bridge_cmd == "serve":
+        from .bridge import serve_bridge
         logging.basicConfig(level=logging.INFO)
         return serve_bridge(
             env_file=bargs.env_file,
@@ -209,14 +205,17 @@ def _run_bridge_cli(argv: list[str]) -> int:
 
     if bargs.bridge_cmd == "selftest-fixtures":
         if bargs.dump:
+            from .bridge_fixtures import build_synthetic_bridge_fixtures
             print(json.dumps(build_synthetic_bridge_fixtures(), ensure_ascii=False, indent=2), flush=True)
             return 0
+        from .bridge import run_bridge_fixture_selftest
         report = run_bridge_fixture_selftest()
         print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
         return 0 if report["ok"] else 1
 
     if bargs.bridge_cmd == "render-systemd":
         import os
+        from .init_scaffold import render_bridge_systemd_unit
         repo_root = Path(__file__).resolve().parents[1]
         unit_text = render_bridge_systemd_unit(
             name=bargs.name,
@@ -443,6 +442,7 @@ def main():
         return 0
     if not args.config or not args.agent:
         parser.error("--config and --agent are required")
+    from .config import load_config
     config = load_config(args.config, args.agent)
     if args.command in {"serve", "run"} and (not args.receiver_owner or config.mode != "gateway"):
         parser.error("explicit single receiver ownership is required; native Hermes runs via its plugin")

@@ -661,3 +661,47 @@ def test_render_bridge_systemd_unit_flags(tmp_path: Path):
     assert f"EnvironmentFile={tmp_path / 'bridge' / 'proxy.env'}" in unit_strict
     assert "WantedBy=multi-user.target" in unit_strict
     assert "ExecReload=/bin/kill -HUP $MAINPID" in unit_strict
+
+
+def test_bridge_cli_client_import_isolation():
+    """Bridge client CLI must stay pure stdlib (no lark_oapi, requests, sqlite3, or server module)."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, collab_probe.__main__, collab_probe.bridge_client; "
+        "bad = [m for m in ('lark_oapi', 'requests', 'sqlite3', 'collab_probe.bridge', 'collab_probe.config') "
+        "if m in sys.modules]; "
+        "assert not bad, f'unexpected heavy imports: {bad}'"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert res.returncode == 0, res.stderr
+
+
+def test_bridge_cli_health_subprocess_bypasses_proxy_and_never_imports_lark(tmp_path: Path):
+    import subprocess
+    import sys
+
+    ctx = _start_test_bridge(
+        tmp_path,
+        lambda *a, **k: _FakeResponse(json_data={"code": 0, "tenant_access_token": "t", "expire": 7200}),
+    )
+    try:
+        env = dict(os.environ)
+        # Poison outbound proxy vars to verify BridgeClient loopback traffic ignores them.
+        env["HTTP_PROXY"] = "http://127.0.0.1:1"
+        env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        res = subprocess.run(
+            [sys.executable, "-m", "collab_probe", "bridge", "health", "--state-dir", str(ctx["state"])],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        payload = json.loads(res.stdout)
+        assert payload["ok"] is True
+        assert payload["version"] == BRIDGE_VERSION
+    finally:
+        _stop_test_bridge(ctx)

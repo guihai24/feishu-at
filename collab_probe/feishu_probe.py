@@ -3,9 +3,6 @@ import json
 import os
 from pathlib import Path
 
-import lark_oapi as lark
-from lark_oapi.api.im.v1 import CreateMessageRequest,CreateMessageRequestBody
-
 CHAT_ID=os.environ.get("FAC_CHAT_ID","oc_REPLACE_WITH_YOUR_GROUP_CHAT_ID")
 MARKER="COLLAB-PROBE"
 CONFIGS={
@@ -24,6 +21,7 @@ def read_env(path):
 
 
 def client_for(name):
+    import lark_oapi as lark
     path,prefix=CONFIGS[name]
     values=read_env(path)
     return lark.Client.builder().app_id(values[prefix+'APP_ID']).app_secret(values[prefix+'APP_SECRET']).log_level(lark.LogLevel.ERROR).build()
@@ -36,6 +34,7 @@ def check(response):
 
 
 def bot_info(client):
+    import lark_oapi as lark
     req=lark.BaseRequest.builder().http_method(lark.HttpMethod.GET).uri('/open-apis/bot/v3/info').token_types({lark.AccessTokenType.TENANT}).build()
     res=check(client.request(req))
     payload=json.loads(res.raw.content)
@@ -52,6 +51,7 @@ def probe_post(target_id,body):
 
 
 def send_probe(client,target_id,body):
+    from lark_oapi.api.im.v1 import CreateMessageRequest,CreateMessageRequestBody
     post=probe_post(target_id,body)
     content=json.dumps(post,ensure_ascii=False)
     req=CreateMessageRequest.builder().receive_id_type('chat_id').request_body(
