@@ -1151,3 +1151,62 @@ def test_bridge_store_migrates_legacy_claims_schema_in_place(tmp_path: Path):
         assert res["claim"]["wait_until"] == 1700.0
     finally:
         store.close()
+
+
+def test_bridge_audit_endpoint_includes_relay_budget_claims_and_reactions(tmp_path: Path):
+    from collab_probe.bridge_client import format_bridge_audit_text
+
+    now = [80_000.0]
+
+    def handler(method, url, headers=None, params=None, json_body=None):
+        if "/auth/v3/tenant_access_token/internal" in url:
+            return _FakeResponse(json_data={"code": 0, "tenant_access_token": "tok", "expire": 7200})
+        if "/reactions" in url:
+            return _FakeResponse(json_data={"code": 0, "data": {"reaction_id": "rx_1"}})
+        if "/messages" in url and method == "POST":
+            return _FakeResponse(json_data={"code": 0, "data": {"message_id": "om_reply_1"}})
+        return _FakeResponse(status_code=404, json_data={"code": 404, "msg": "unexpected"})
+
+    ctx = _start_test_bridge(tmp_path, handler, clock=lambda: now[0])
+    try:
+        fx = {c["id"]: c for c in build_synthetic_bridge_fixtures(now=now[0])}
+        # Human anchor in group -> accepted & completed
+        ev_h = fx["02_group_human_at_self"]["events"][0]
+        ctx["service"].ingest_raw_event(ev_h, event_type="im.message.receive_v1")
+        ctx["client"].claim(message_id="om_02_group_human_at_self", decision="fast", owner="daemon", extra={"chat_id": SYNTHETIC_GROUP_CHAT_ID})
+        ctx["client"].react(message_id="om_02_group_human_at_self", emoji_type="OK")
+        now[0] += 2.5
+        ctx["client"].send(
+            chat_id=SYNTHETIC_GROUP_CHAT_ID,
+            text="好的",
+            origin_message_id="om_02_group_human_at_self",
+            reply_to_message_id="om_02_group_human_at_self",
+        )
+        # Bot echo without @ (must not burn relay budget)
+        ctx["service"].ingest_raw_event(fx["03_group_bot_no_mention"]["events"][0], event_type="im.message.receive_v1")
+        # Bot closing ack with @ (counts toward bot @, claimed silent with 0 reactions)
+        ctx["service"].ingest_raw_event(fx["05_group_bot_closing_ack"]["events"][0], event_type="im.message.receive_v1")
+        ctx["client"].claim(message_id="om_05_group_bot_closing_ack", decision="silent", owner="daemon", reason="closing_ack")
+
+        code, audit = ctx["client"].audit(minutes=60, relay_limit=10)
+        assert code == 200 and audit["ok"] is True
+        assert audit["claims_by_decision"]["silent"] == 1
+        assert audit["claims_by_state"]["completed"] == 2
+        budget = audit["relay_budgets"][SYNTHETIC_GROUP_CHAT_ID]
+        assert budget["anchor_message_id"] == "om_02_group_human_at_self"
+        assert budget["used_with_at"] == 1
+        assert budget["total_bot_messages"] == 2
+        assert budget["exhausted"] is False
+
+        by_mid = {it["message_id"]: it for it in audit["recent_items"]}
+        assert by_mid["om_02_group_human_at_self"]["reactions"] == ["OK"]
+        assert by_mid["om_02_group_human_at_self"]["latency_seconds"] == 2.5
+        assert by_mid["om_05_group_bot_closing_ack"]["claim_decision"] == "silent"
+        assert by_mid["om_05_group_bot_closing_ack"]["reactions"] == []
+
+        rendered = format_bridge_audit_text(audit)
+        assert "群聊中继预算" in rendered
+        assert "1/10" in rendered
+        assert "silent/completed" in rendered
+    finally:
+        _stop_test_bridge(ctx)

@@ -1,0 +1,35 @@
+[Unit]
+Description=Feishu L1 Bridge Host Daemon (example for Meta Muse / autonomous hosts)
+After=network-online.target fac-bridge-muse.service
+Wants=network-online.target fac-bridge-muse.service
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=/ABSOLUTE/PATH/TO/feishu-at
+ExecStart=/ABSOLUTE/PATH/TO/feishu-at/.venv/bin/python /ABSOLUTE/PATH/TO/feishu-at/examples/bridge-host/host_daemon.py \
+  --name Muse-2 \
+  --bridge-state-dir /root/.local/state/fac/muse-2/bridge \
+  --host-state-dir /root/.local/state/fac/muse-2/host \
+  --owner-open-id ou_REPLACE_WITH_OWNER_OPEN_ID
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+
+# Proxy environment file (chmod 0600, owned by service user).
+# Contents example:
+#   HTTPS_PROXY=http://127.0.0.1:7890
+#   NO_PROXY=127.0.0.1,localhost,::1
+# IMPORTANT: systemd services run in a clean environment without shell proxy vars.
+# On proxy-only servers, REMOVE the leading '-' below so systemd fails fast if proxy.env is missing!
+EnvironmentFile=-/root/.local/state/fac/muse-2/bridge/proxy.env
+
+StandardOutput=append:/root/.local/state/fac/muse-2/host/host.log
+StandardError=append:/root/.local/state/fac/muse-2/host/host.log
+
+[Install]
+# Use multi-user.target for system manager (/etc/systemd/system/) on Linux VMs without systemd --user bus.
+# Use default.target if installing under ~/.config/systemd/user/.
+WantedBy=multi-user.target

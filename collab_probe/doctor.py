@@ -954,7 +954,10 @@ def scan_local_receivers(
             "name": "local_receivers",
             "status": "warn",
             "required": False,
-            "summary": "本机进程表未匹配到已知飞书接收进程（若通过自定义脚本、容器或远程主机运行，仍须人工核实该 App ID 无其他活跃长连接，切勿盲目双开）",
+            "summary": (
+                "本机进程表未匹配到已知飞书接收进程（当前扫描范围：feishu-at / feishu-at-bridge / hermes / openclaw；"
+                "自定义脚本、容器外或远程主机进程无法扫描，仍须人工核实该 App ID 无其他活跃长连接，切勿盲目双开）"
+            ),
         })
         return results
 
@@ -1086,7 +1089,11 @@ def scan_local_receivers(
             "name": "local_receivers",
             "status": "pass",
             "required": False,
-            "summary": f"本机检测到飞书接收实例：{'；'.join(parts)}（已按父子进程树归并，外部框架未发现重复实例且已由系统守护托管；不同节点须使用各自独立 App ID）",
+            "summary": (
+                f"本机检测到飞书接收实例：{'；'.join(parts)}"
+                "（已按父子进程树归并，外部框架未发现重复实例且已由系统守护托管；"
+                "扫描范围限于本机 feishu-at / feishu-at-bridge / hermes / openclaw，自定义脚本与跨主机进程仍须人工核实不同 App ID）"
+            ),
             "details": {"detected": detected_summary},
         })
     return results

@@ -104,6 +104,13 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_health = sub.add_parser("health", help="fetch bridge health snapshot")
     _add_client_args(p_health)
 
+    p_audit = sub.add_parser("audit", help="summarize recent events, claims, reactions, latencies, and group relay budgets")
+    _add_client_args(p_audit)
+    p_audit.add_argument("--minutes", type=float, default=60.0, help="lookback window in minutes (default 60)")
+    p_audit.add_argument("--relay-limit", type=int, default=10, help="group relay budget cap for display (default 10)")
+    p_audit.add_argument("--limit", type=int, default=30, help="max recent message items (default 30)")
+    p_audit.add_argument("--json", dest="as_json", action="store_true", help="output machine-readable JSON")
+
     p_events = sub.add_parser("events", help="pull / long-poll inbound events from bridge")
     _add_client_args(p_events)
     p_events.add_argument("--since-id", type=int, default=0)
@@ -291,6 +298,16 @@ def _run_bridge_cli(argv: list[str]) -> int:
     try:
         if bargs.bridge_cmd == "health":
             status, data = client.health()
+        elif bargs.bridge_cmd == "audit":
+            from .bridge_client import format_bridge_audit_text
+            status, data = client.audit(
+                minutes=bargs.minutes,
+                relay_limit=bargs.relay_limit,
+                limit=bargs.limit,
+            )
+            if 200 <= status < 300 and not bargs.as_json:
+                print(format_bridge_audit_text(data), flush=True)
+                return 0
         elif bargs.bridge_cmd == "events":
             status, data = client.events(
                 since_id=bargs.since_id,

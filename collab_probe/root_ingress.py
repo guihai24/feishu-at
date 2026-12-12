@@ -345,7 +345,7 @@ class RootIngress:
             logger.debug("relay exhausted notice send failed chat_id=%s", chat_id, exc_info=True)
 
     def handle_bot_added(self, raw) -> str:
-        """Handle `im.chat.member.bot.added_v1`: publish to shared roster and send one no-reply handshake."""
+        """Handle `im.chat.member.bot.added_v1`: publish to shared roster and send one 4-element no-reply welcome."""
         try:
             endpoint = self.runtime.endpoint
             header = raw.get("header") or {}
@@ -355,8 +355,11 @@ class RootIngress:
             chat_id = event.get("chat_id")
             if not isinstance(chat_id, str) or not chat_id:
                 return "ignored"
+            from .l1_rules import bot_welcome_idempotency_key, build_group_welcome_text
+
             dedup_scope = f"{endpoint.app_id}:{chat_id}"
-            dedup_id = f"bot_added:{endpoint.app_id}:{chat_id}"
+            window_key = bot_welcome_idempotency_key(chat_id, now=self.clock())
+            dedup_id = f"{endpoint.app_id}:{window_key}"
             with self.runtime.ledger.transaction():
                 if self.runtime.ledger.has_message_receipt(dedup_scope, dedup_id):
                     return "duplicate"
@@ -373,10 +376,25 @@ class RootIngress:
                 if hasattr(self.runtime, "_bot_display_name")
                 else endpoint.agent
             )
+            discovered_bots: int | None = None
+            scanner = getattr(self.runtime, "group_history_scanner", None)
+            if callable(scanner):
+                try:
+                    found = scanner(chat_id)
+                    if isinstance(found, list):
+                        discovered_bots = len(found)
+                except Exception:
+                    discovered_bots = None
             from .feishu_format import build_human_reply_post
             from .transport import Outgoing
-            content = build_human_reply_post(build_bot_handshake_text(bot_name), mention_user_id=None)
-            msg_uuid = str(uuid5(NAMESPACE_URL, f"fac-handshake:{endpoint.app_id}:{chat_id}"))
+            welcome_text = build_group_welcome_text(
+                bot_name,
+                discovered_bot_count=discovered_bots,
+                capabilities="接受本群原生 @ 协作、话题圆桌与宿主机交互审批",
+                next_step="主人发 /team 绑定同伴，或在群里直接 @我 开始协作（发 /help 查看指令）",
+            )
+            content = build_human_reply_post(welcome_text, mention_user_id=None)
+            msg_uuid = str(uuid5(NAMESPACE_URL, f"fac-handshake:{endpoint.app_id}:{window_key}"))
             self.runtime.sender.send(
                 Outgoing(endpoint.app_id, chat_id, None, msg_uuid, content)
             )

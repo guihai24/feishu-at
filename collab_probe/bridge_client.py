@@ -111,6 +111,20 @@ class BridgeClient:
     def health(self) -> tuple[int, dict[str, Any]]:
         return self.request_json("GET", "/health", timeout=10.0)
 
+    def audit(
+        self,
+        *,
+        minutes: float = 60.0,
+        relay_limit: int = 10,
+        limit: int = 30,
+    ) -> tuple[int, dict[str, Any]]:
+        return self.request_json(
+            "GET",
+            "/audit",
+            params={"minutes": minutes, "relay_limit": relay_limit, "limit": limit},
+            timeout=15.0,
+        )
+
     def events(
         self,
         *,
@@ -391,3 +405,39 @@ class BridgeClient:
             params={"type": resource_type},
             timeout=35.0,
         )
+
+
+def format_bridge_audit_text(report: dict[str, Any]) -> str:
+    """Render a concise human-readable Chinese audit report from `GET /audit`."""
+    win = report.get("window_minutes", 60)
+    st = report.get("claims_by_state") or {}
+    dec = report.get("claims_by_decision") or {}
+    lines = [
+        f"feishu-at bridge audit（最近 {win:g} 分钟）",
+        f"  入站事件: {report.get('events_count', 0)} | 认领记录: {report.get('claims_count', 0)} | 表情回执: {report.get('reactions_count', 0)}",
+        f"  认领状态: open={st.get('open', 0)} | waiting={st.get('waiting', 0)} | completed={st.get('completed', 0)} | cancelled={st.get('cancelled', 0)}",
+        f"  判定分布: fast={dec.get('fast', 0)} | escalated={dec.get('escalated', 0)} | silent={dec.get('silent', 0)} | blocked={dec.get('blocked', 0)}",
+    ]
+    budgets = report.get("relay_budgets") or {}
+    if budgets:
+        lines.append("  群聊中继预算（自最近人类发言起，仅计带原生 @ 的 Bot 消息）:")
+        for cid, b in budgets.items():
+            flag = " [已触顶暂停]" if b.get("exhausted") else ""
+            lines.append(
+                f"    - {cid}: {b.get('used_with_at', 0)}/{b.get('limit', 10)}{flag}"
+                f"（锚点={b.get('anchor_message_id') or '-'}，全部 Bot 消息={b.get('total_bot_messages', 0)}）"
+            )
+    items = report.get("recent_items") or []
+    if items:
+        lines.append("  最近入站明细（最新在前）:")
+        for it in items[:15]:
+            rx = ",".join(it.get("reactions") or []) or "-"
+            lat = f"{it['latency_seconds']}s" if it.get("latency_seconds") is not None else "-"
+            dec_s = f"{it.get('claim_decision') or '-'}/{it.get('claim_state') or '-'}"
+            reason_s = f" ({it['claim_reason']})" if it.get("claim_reason") else ""
+            stale_s = " [STALE]" if it.get("stale") else ""
+            lines.append(
+                f"    - #{it.get('seq')} {it.get('message_id')} [{it.get('chat_type')}/{it.get('sender_type')}]{stale_s}"
+                f" -> {dec_s}{reason_s} | 表情={rx} | 发出={it.get('sent_count', 0)} | 耗时={lat}"
+            )
+    return "\n".join(lines)

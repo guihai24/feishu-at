@@ -52,7 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.0.5"
+BRIDGE_VERSION = "0.2.1"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -1332,6 +1332,102 @@ class BridgeStore:
                 "stale_escalated_claims": int(stale_escalated),
             }
 
+    def audit_summary(
+        self,
+        *,
+        minutes: float = 60.0,
+        relay_limit: int = 10,
+        limit: int = 30,
+        bot_open_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Read-only diagnostic summary of recent events, claims, reactions, and per-group relay budgets."""
+        from .l1_rules import compute_chat_relay_budget
+
+        ts = self._clock() if now is None else float(now)
+        window_min = max(1.0, float(minutes))
+        cutoff = ts - window_min * 60.0
+        capped_limit = max(1, min(int(limit), 100))
+
+        with self._lock:
+            ev_rows = self._conn.execute(
+                "SELECT * FROM bridge_events WHERE received_at >= ? ORDER BY seq ASC",
+                (cutoff,),
+            ).fetchall()
+            claim_rows = self._conn.execute(
+                "SELECT * FROM bridge_claims WHERE created_at >= ? OR state IN ('open', 'waiting') ORDER BY updated_at DESC",
+                (cutoff,),
+            ).fetchall()
+            rx_rows = self._conn.execute(
+                "SELECT message_id, emoji_type, created_at FROM bridge_reactions WHERE created_at >= ? ORDER BY created_at ASC",
+                (cutoff,),
+            ).fetchall()
+
+        events = [self._row_to_event(r, bot_open_id=bot_open_id) for r in ev_rows]
+        claims = [self._row_to_claim(r) for r in claim_rows]
+        claims_by_mid = {c["message_id"]: c for c in claims}
+        reactions_by_mid: dict[str, list[str]] = {}
+        for r in rx_rows:
+            reactions_by_mid.setdefault(str(r["message_id"]), []).append(str(r["emoji_type"]))
+
+        claims_by_state: dict[str, int] = {"open": 0, "waiting": 0, "completed": 0, "cancelled": 0}
+        claims_by_decision: dict[str, int] = {"fast": 0, "escalated": 0, "silent": 0, "blocked": 0}
+        for c in claims:
+            st = c["state"]
+            dec = c["decision"]
+            claims_by_state[st] = claims_by_state.get(st, 0) + 1
+            claims_by_decision[dec] = claims_by_decision.get(dec, 0) + 1
+
+        # Compute per-group human-anchored relay budget (using all retained events for active groups)
+        group_events: dict[str, list[dict[str, Any]]] = {}
+        for ev in events:
+            if ev.get("chat_type") == "group" and ev.get("chat_id"):
+                group_events.setdefault(str(ev["chat_id"]), []).append(ev)
+        relay_budgets: dict[str, dict[str, Any]] = {
+            cid: compute_chat_relay_budget(evs, relay_limit=relay_limit)
+            for cid, evs in sorted(group_events.items())
+        }
+
+        recent_items: list[dict[str, Any]] = []
+        for ev in reversed(events):
+            if ev.get("event_type") != "im.message.receive_v1":
+                continue
+            mid = ev.get("message_id")
+            cl = claims_by_mid.get(mid) if mid else None
+            latency_s: float | None = None
+            if cl and cl.get("completed_at") is not None and cl.get("created_at") is not None:
+                latency_s = round(max(0.0, float(cl["completed_at"]) - float(cl["created_at"])), 2)
+            recent_items.append({
+                "seq": ev["seq"],
+                "message_id": mid,
+                "chat_id": ev.get("chat_id"),
+                "chat_type": ev.get("chat_type"),
+                "sender_type": ev.get("sender_type"),
+                "stale": ev.get("stale"),
+                "received_at": ev.get("received_at"),
+                "claim_state": cl["state"] if cl else None,
+                "claim_decision": cl["decision"] if cl else None,
+                "claim_reason": cl["reason"] if cl else None,
+                "waiting_for": cl.get("waiting_for") if cl else None,
+                "reactions": reactions_by_mid.get(str(mid), []) if mid else [],
+                "sent_count": len(cl.get("sent_message_ids") or []) if cl else 0,
+                "latency_seconds": latency_s,
+            })
+            if len(recent_items) >= capped_limit:
+                break
+
+        return {
+            "ok": True,
+            "window_minutes": window_min,
+            "events_count": len(events),
+            "claims_count": len(claims),
+            "reactions_count": len(rx_rows),
+            "claims_by_state": claims_by_state,
+            "claims_by_decision": claims_by_decision,
+            "relay_budgets": relay_budgets,
+            "recent_items": recent_items,
+        }
+
 
 # ---------------------------------------------------------------------------
 # Feishu REST API Client (in-process token cache + fresh-session 1x retry)
@@ -2227,6 +2323,19 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, svc.health_payload())
                 return
 
+            if path == "/audit":
+                minutes = float(_q("minutes", "60") or "60")
+                relay_limit = int(_q("relay_limit", "10") or "10")
+                limit = int(_q("limit", "30") or "30")
+                data = svc.store.audit_summary(
+                    minutes=minutes,
+                    relay_limit=relay_limit,
+                    limit=limit,
+                    bot_open_id=svc.bot_open_id,
+                )
+                self._send_json(200, data)
+                return
+
             if path == "/events":
                 since_id = int(_q("since_id", "0") or "0")
                 limit = int(_q("limit", "50") or "50")
@@ -2457,10 +2566,20 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
 
 
 def run_bridge_fixture_selftest() -> dict[str, Any]:
-    """Run all 11 offline synthetic fixtures through an isolated BridgeStore."""
+    """Run all 11 offline synthetic fixtures through BridgeStore AND shared L1 rules conformance."""
+    from .bridge_fixtures import (
+        SYNTHETIC_OWNER_OPEN_ID,
+        SYNTHETIC_PEER_OPEN_ID,
+        SYNTHETIC_SELF_OPEN_ID,
+    )
+    from .l1_rules import evaluate_inbound_event
+
     now = time.time()
     fixtures = build_synthetic_bridge_fixtures(now=now)
     results: list[dict[str, Any]] = []
+    owners = frozenset({SYNTHETIC_OWNER_OPEN_ID})
+    peers = frozenset({SYNTHETIC_PEER_OPEN_ID})
+
     with tempfile.TemporaryDirectory(prefix="feishu-bridge-selftest-") as tmp:
         store = BridgeStore(Path(tmp) / "bridge.db", stale_seconds=DEFAULT_STALE_SECONDS, clock=lambda: now)
         try:
@@ -2468,8 +2587,18 @@ def run_bridge_fixture_selftest() -> dict[str, Any]:
                 recorded: list[dict[str, Any]] = []
                 deduped_ok = True
                 for raw in case["events"]:
-                    rec, inserted = store.record_event(raw, event_type=case["event_type"], now=now)
-                    _, inserted_dup = store.record_event(raw, event_type=case["event_type"], now=now)
+                    rec, inserted = store.record_event(
+                        raw,
+                        event_type=case["event_type"],
+                        now=now,
+                        bot_open_id=SYNTHETIC_SELF_OPEN_ID,
+                    )
+                    _, inserted_dup = store.record_event(
+                        raw,
+                        event_type=case["event_type"],
+                        now=now,
+                        bot_open_id=SYNTHETIC_SELF_OPEN_ID,
+                    )
                     if not inserted or inserted_dup or rec is None:
                         deduped_ok = False
                     if rec is not None:
@@ -2480,13 +2609,37 @@ def run_bridge_fixture_selftest() -> dict[str, Any]:
                     if case["event_type"] == "im.message.receive_v1"
                     else True
                 )
-                passed = bool(recorded) and deduped_ok and stale_match and create_ms_ok
+                exp_act = case["expected_host_action"]
+                l1_ok = True
+                if exp_act == "block_on_11th_hop":
+                    actions = [
+                        evaluate_inbound_event(ev, owner_open_ids=owners, trusted_peer_open_ids=peers, relay_used=i, relay_limit=10)
+                        for i, ev in enumerate(recorded)
+                    ]
+                    l1_ok = (
+                        len(actions) == 11
+                        and all(a["action"] == "accept" and a["should_react_ok"] for a in actions[:10])
+                        and actions[10]["action"] == "blocked"
+                        and actions[10]["should_react_ok"] is False
+                    )
+                elif exp_act in {"ignore", "skip_stale", "passthrough_bot_added"}:
+                    v = evaluate_inbound_event(recorded[0], owner_open_ids=owners, trusted_peer_open_ids=peers)
+                    l1_ok = v["action"] == "ignore" and v["should_react_ok"] is False
+                elif exp_act == "silent":
+                    v = evaluate_inbound_event(recorded[0], owner_open_ids=owners, trusted_peer_open_ids=peers)
+                    l1_ok = v["action"] == "silent" and v["should_react_ok"] is False
+                elif exp_act in {"accept", "accept_keep_parent_id", "accept_dm_and_react_ok"}:
+                    v = evaluate_inbound_event(recorded[0], owner_open_ids=owners, trusted_peer_open_ids=peers)
+                    l1_ok = v["action"] == "accept" and v["should_react_ok"] is True
+
+                passed = bool(recorded) and deduped_ok and stale_match and create_ms_ok and l1_ok
                 results.append({
                     "id": case["id"],
                     "description": case["description"],
                     "events_ingested": len(recorded),
-                    "expected_host_action": case["expected_host_action"],
+                    "expected_host_action": exp_act,
                     "expected_stale": case["expected_stale"],
+                    "l1_conformance_ok": l1_ok,
                     "passed": passed,
                 })
         finally:

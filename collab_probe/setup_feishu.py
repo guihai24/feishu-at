@@ -216,6 +216,37 @@ def run_setup_feishu(
             if env_out and csec:
                 write_private_env(Path(env_out), cid, csec, prefix=env_prefix)
             bot_info = probe_bot_info(cid, csec) if csec else None
+            checklist = {
+                "preset_scopes": list(DEFAULT_SCOPES),
+                "preset_events": ["im.message.receive_v1"],
+                "preset_callbacks": ["card.action.trigger"],
+                "optional_manual_events": [
+                    {
+                        "event": "im.chat.member.bot.added_v1",
+                        "impact_if_missing": "被拉进新群时无法自动发现群 ID 并主动发送进群打招呼（需手动查 /chats 或等首次 @）",
+                    },
+                    {
+                        "event": "im.message.reaction.created_v1",
+                        "impact_if_missing": "无法通过表情事件感知同伴 Bot 已贴 OK/Typing 接单 ACK",
+                    },
+                ],
+                "next_command": (
+                    f".venv/bin/feishu-at doctor --env-file {env_out} --probe-send"
+                    if env_out
+                    else ".venv/bin/feishu-at doctor --env-file <你的0600凭据文件> --probe-send"
+                ),
+            }
+            print(
+                "\n[setup-feishu 完成体检清单]\n"
+                f"  - 已预置权限 ({len(DEFAULT_SCOPES)} 项): 含发消息、群消息、私聊、表情回执、读群列表/成员\n"
+                "  - 已预置事件/回调: im.message.receive_v1, card.action.trigger\n"
+                "  - 如需进群自动打招呼/感知同伴表情，请在开放平台按需补开并点击「发布」:\n"
+                "      * im.chat.member.bot.added_v1（未开则进群无自动打招呼）\n"
+                "      * im.message.reaction.created_v1（未开则无法感知同伴 OK 表情）\n"
+                f"  - 下一步自检: {checklist['next_command']}\n",
+                file=sys.stderr,
+                flush=True,
+            )
             return {
                 "status": "ok",
                 "mode": "repair" if app_id else "create",
@@ -224,6 +255,7 @@ def run_setup_feishu(
                 "bot_name": (bot_info or {}).get("bot_name"),
                 "bot_open_id": (bot_info or {}).get("bot_open_id"),
                 "env_saved": bool(env_out and csec),
+                "post_setup_checklist": checklist,
             }
         if action == "domain_switched":
             domain_switched = True
