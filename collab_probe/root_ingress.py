@@ -52,6 +52,9 @@ def _is_closing_ack(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return True
+    # 0) A group-join welcome is always a silent notice, whatever peer names/role text it lists.
+    if BOT_HANDSHAKE_RE.match(cleaned):
+        return True
     # 1) Explicit bracketed/parenthesized opt-out markers (e.g. handshake `（已就绪，无需回复）`)
     #    or standalone pure no-reply notices without action requests.
     if _EXPLICIT_NO_REPLY_MARKER_RE.search(cleaned) and not _ACTION_REQUEST_RE.search(cleaned):
@@ -376,22 +379,37 @@ class RootIngress:
                 if hasattr(self.runtime, "_bot_display_name")
                 else endpoint.agent
             )
-            discovered_bots: int | None = None
+            peer_names: list[str] = []
             scanner = getattr(self.runtime, "group_history_scanner", None)
             if callable(scanner):
                 try:
                     found = scanner(chat_id)
                     if isinstance(found, list):
-                        discovered_bots = len(found)
+                        for item in found:
+                            if isinstance(item, dict):
+                                nm = item.get("display_name")
+                                if isinstance(nm, str) and nm.strip():
+                                    peer_names.append(nm.strip())
                 except Exception:
-                    discovered_bots = None
+                    pass
+            try:
+                self_alias = endpoint.agent
+                for row in self.runtime.ledger.list_team_bindings(active_only=True):
+                    if row.get("alias") == self_alias:
+                        continue
+                    nm = (row.get("display_name") or row.get("alias") or "").strip()
+                    if nm:
+                        peer_names.append(nm)
+            except Exception:
+                pass
             from .feishu_format import build_human_reply_post
             from .transport import Outgoing
+            from .l1_rules import DEFAULT_ROLE_GATEWAY
             welcome_text = build_group_welcome_text(
                 bot_name,
-                discovered_bot_count=discovered_bots,
-                capabilities="接受本群原生 @ 协作、话题圆桌与宿主机交互审批",
-                next_step="主人发 /team 绑定同伴，或在群里直接 @我 开始协作（发 /help 查看指令）",
+                discovered_bot_names=peer_names,
+                role=DEFAULT_ROLE_GATEWAY,
+                team_command_hint=True,
             )
             content = build_human_reply_post(welcome_text, mention_user_id=None)
             msg_uuid = str(uuid5(NAMESPACE_URL, f"fac-handshake:{endpoint.app_id}:{window_key}"))

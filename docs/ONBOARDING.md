@@ -87,7 +87,7 @@
        --desc "飞书多 Agent 协作节点" \
        --env-out "$HOME/.local/state/fac/<agent-name>/feishu.env"
      ```
-     终端会输出授权链接（若已安装 `qrcode` 则同步显示终端二维码），请人类在浏览器/飞书打开确认。如需入群自动握手或感知同伴 `OK` 表情，后续可在开放平台按需补开 `im.chat.member.bot.added_v1`、`im.message.reaction.created_v1` 并重新发布版本。
+     终端会输出授权链接（若已安装 `qrcode` 则同步显示终端二维码），请人类在浏览器/飞书打开确认。如需入群自动握手或感知同伴 `OK` 表情：扫码创建的应用飞书默认已推送 `im.chat.member.bot.added_v1`、`im.message.reaction.created_v1`（已在真机验证）；仅手动建应用或修复老应用时才需在开放平台补开并重新发布版本。
    - **方式 B（手动在开放平台创建）**：
      - **`[需人类在开放平台操作]`** 登录 [飞书开放平台](https://open.feishu.cn/app) → 创建「企业自建应用」→ 添加「机器人」能力 → 「事件与回调」选择「使用长连接接收事件」→ 按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#11-飞书应用基础权限与事件清单) 勾选权限、事件与回调 → **创建版本并点击「发布」**。
      - 将 `App ID` 与 `App Secret` 写入权限为 `0600` 的凭据文件（示例前缀 `FEISHU_APP_ID=`、`FEISHU_APP_SECRET=`）。
@@ -196,6 +196,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   - [ ] **身份作用域**：`allowed_users` 与 `trusted_peer_open_ids` 均采集自**本应用视角 `ou_...`**，跨机对账用 `cli_...` `app_id` 确认，绝不复制其他 Bot 配置里的 `ou_...`；
   - [ ] **入站规范与规则复用**：走 `GET /events` Long-Poll 并落盘 `last_seq`，读顶层规范化 `chat_type` / `message_type` / `mentions[].is_self`（兼容 WS/REST 双形态），直接复用 `collab_probe.l1_rules` 或按 [examples/bridge-host/](../examples/bridge-host/) 落地严格 4 步顺序、防误杀叫停与 4 要素入群欢迎（30 分钟按群去重）；
   - [ ] **派发防分叉与叫停闸**：派发同伴时 `send` 带 `--claim-id <人类原消息ID>` 并立刻 `wait-claim`（跨聊带 `--extra '{"dispatched_chat_id":"<oc_目标群>"}'`），180s 巡查只扫 `state=open&decision=escalated`；
+  - [ ] **面向用户的文案是人话**：进群欢迎语用 `collab_probe.l1_rules.build_group_welcome_text`（列同伴**名字**、一句话专长 `--role`、3 条用法、未发现同伴如何纳入），所有回执/拦截提示不含 `认领`/`骨架`/`claim` 等工程词；主人私聊发「状态」/「刚才怎么没回」走 `format_human_status_reply`（读 `health` + `audit` + 本机记录的最近拦截原因）；
   - [ ] **上线三联自检**：① `feishu-at bridge selftest-fixtures` 11/11 全过；② `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send` 全 `[PASS]`；③ `feishu-at bridge audit --state-dir <dir>` 确认认领与预算统计可读，并完成人工 1 简单 + 1 复杂双消息回源实测。
 
 > **群聊接入前必查 4 项（Muse / 自研连接器）**：
@@ -218,7 +219,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 5. **跑通 `doctor` 与首条静默期测试 DM**：执行 `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（核对 `local_receivers` 识别到 `feishu-at-bridge` 单实例且由 systemd 托管），发 1 条简单测试 DM 验证新 `uuid5` + 原子认领 + `OK` 回执全链路，再恢复正常流量与 `kill` 自愈验证。
 
 1. **`[需人类在开放平台操作]`** 在飞书开放平台创建企业自建应用，开启机器人能力，事件订阅选「长连接（WebSocket）」，按下方 **能力 → 权限 → 错误码速查表** 与 **事件 → 功能对照表** 开通所需权限/事件，**创建版本并点击「发布」**，并在飞书客户端将机器人拉入协作群。
-   - 提示：如果机器上有 Python 3.12 环境，也可直接运行本仓库的 `feishu-at setup-feishu` 一次性扫码预置全套 L1 权限与 `im.message.receive_v1` / `card.action.trigger`，再把生成的 `APP_ID`/`APP_SECRET` 交给外部框架使用（注意 `reaction.created_v1` 与 `bot.added_v1` 不在默认预置中，见下表）。
+   - 提示：如果机器上有 Python 3.12 环境，也可直接运行本仓库的 `feishu-at setup-feishu` 一次性扫码预置全套 L1 权限与 `im.message.receive_v1` / `card.action.trigger`，再把生成的 `APP_ID`/`APP_SECRET` 交给外部框架使用（扫码创建的应用飞书默认已推送 `reaction.created_v1` 与 `bot.added_v1`，仅手动建应用时需补开，见下表）。
 2. **`[Bot 自动执行]`** 使用框架原生通道或轻量常驻连接器建立单一 WebSocket 长连接，凭据存放于 `0600` 文件或受保护环境变量中。
 3. **`[Bot 自动执行]` 🔴 必做**：无论新建还是已有，**必须继续完成下方 Step 2.3（外部框架配置核对）与 Step 2.4（`feishu-at doctor` 在线自检）**，切勿跳过！
 
@@ -303,8 +304,8 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 |---|---|---|---|
 | `im.message.receive_v1` | **是** | 接收私聊/群聊消息与 `@` 事件（L1/L2 必选） | Bot 完全收不到任何消息 |
 | `card.action.trigger` | **是** | L2 审批卡、`/team` 绑定卡、`/roundtable` 确认卡与新群启用卡回调 | 点击卡片按钮无响应（纯 L1 外部框架无需关心） |
-| `im.message.reaction.created_v1` | **否**（按需手动补开并发布） | 感知同伴 Bot 贴出的 `OK` / `Typing` / `OnIt` 接单 ACK（延长等待超时判断） | 无法通过表情事件确认同伴已接单，仅靠消息回报判断 |
-| `im.chat.member.bot.added_v1` | **否**（按需手动补开并发布） | 入群自动发现群 `chat_id` 与触发自动握手消息 | 被拉进新群时无通知，需等首次 `@Bot` 或手动查 `/im/v1/chats` 获取群 ID |
+| `im.message.reaction.created_v1` | **扫码创建后飞书默认已推送（实测）**；手动建应用/老应用需手动补开并发布 | 感知同伴 Bot 贴出的 `OK` / `Typing` / `OnIt` 接单 ACK（延长等待超时判断） | 无法通过表情事件确认同伴已接单，仅靠消息回报判断 |
+| `im.chat.member.bot.added_v1` | **扫码创建后飞书默认已推送（实测）**；手动建应用/老应用需手动补开并发布 | 入群自动发现群 `chat_id` 与触发 4 要素人话欢迎语 | 被拉进新群时无通知，需等首次 `@Bot` 或手动查 `/im/v1/chats` 获取群 ID |
 
 ---
 

@@ -27,14 +27,20 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from collections import deque
 from collab_probe.bridge_client import BridgeClient
 from collab_probe.l1_rules import (
     DEFAULT_RELAY_LIMIT,
+    DEFAULT_ROLE_AUTONOMOUS_HOST,
     bot_welcome_idempotency_key,
     build_group_welcome_text,
     build_help_text,
     evaluate_inbound_event,
+    format_human_status_reply,
 )
+
+# Verdicts that never create a claim (so `/audit` cannot show them) but explain "why no reply".
+_REMEMBERED_IGNORE_REASONS = {"untrusted_peer_bot", "untrusted_human", "stale_event"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("bridge_host")
@@ -76,7 +82,8 @@ def handle_accepted_task(
     mid = str(event["message_id"])
     chat_id = str(event["chat_id"])
     mention = verdict["extra"].get("reply_mention_user_id")
-    reply_text = f"已通过 `examples/bridge-host` 最小骨架收到消息：{verdict['text']}"
+    # Plain-language placeholder: replace this whole function with your real host turn.
+    reply_text = "收到了，我在。飞书通道已经连通，接上主模型后就能直接帮你处理任务。"
     client.send(
         chat_id=chat_id,
         text=reply_text,
@@ -85,6 +92,10 @@ def handle_accepted_task(
         mention_user_id=mention,
         owner="bridge-host-example",
     )
+    try:
+        client.react(message_id=mid, emoji_type="DONE")  # OK -> DONE closes the visible progress trail
+    except Exception as exc:  # reactions never block the task
+        logger.debug("DONE reaction skipped: %s", exc)
 
 
 def run_host_loop(args: argparse.Namespace) -> int:
@@ -104,6 +115,7 @@ def run_host_loop(args: argparse.Namespace) -> int:
     # Per-group in-memory relay counter (authoritatively synced with human anchors)
     relay_used: dict[str, int] = {}
     relay_notified: dict[str, bool] = {}
+    recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
     last_watchdog_at = 0.0
     stopping = False
 
@@ -140,15 +152,18 @@ def run_host_loop(args: argparse.Namespace) -> int:
 
                 # 1. Group join 4-element welcome (30-min chat-scoped dedupe)
                 if ev_type == "im.chat.member.bot.added_v1" and chat_id:
-                    h_cnt, b_cnt = None, None
+                    h_names: list[str] = []
                     pc, pd = client.list_chat_peers(chat_id=chat_id, page_size=50, max_pages=1)
                     if pc == 200 and pd.get("ok"):
-                        h_cnt = len(pd.get("humans") or [])
-                        b_cnt = len(pd.get("discovered_bots") or [])
+                        h_names = [
+                            str(b.get("display_name") or "")
+                            for b in (pd.get("discovered_bots") or [])
+                            if isinstance(b, dict)
+                        ]
                     welcome = build_group_welcome_text(
                         args.name,
-                        human_count=h_cnt,
-                        discovered_bot_count=b_cnt,
+                        discovered_bot_names=h_names,
+                        role=args.role,
                     )
                     client.send(
                         chat_id=chat_id,
@@ -180,12 +195,27 @@ def run_host_loop(args: argparse.Namespace) -> int:
                 mid = str(ev.get("message_id") or "")
                 act = verdict["action"]
 
-                if act == "stop" and chat_id:
-                    _, cancel_res = client.cancel_claims(chat_id=chat_id, owner="bridge-host", reason="human_stop")
-                    cnt = cancel_res.get("cancelled_count", 0)
+                if act == "ignore" and verdict["reason"] in _REMEMBERED_IGNORE_REASONS:
+                    recent_decisions.append({"reason": verdict["reason"], "at": time.time()})
+                elif act == "status" and mid and chat_id:
+                    client.claim(message_id=mid, decision="fast", owner="bridge-host", reason="human_status", extra=verdict["extra"])
+                    _, health = client.health()
+                    _, audit = client.audit(minutes=60.0, relay_limit=args.relay_limit)
                     client.send(
                         chat_id=chat_id,
-                        text=f"已按人类指令停止本会话在途任务（已取消 {cnt} 条认领，无需回复）。",
+                        text=format_human_status_reply(health, audit, recent_decisions=list(recent_decisions)),
+                        reply_to_message_id=mid,
+                        origin_message_id=mid,
+                        mention_user_id=verdict["extra"].get("reply_mention_user_id"),
+                        owner="bridge-host",
+                    )
+                elif act == "stop" and chat_id:
+                    _, cancel_res = client.cancel_claims(chat_id=chat_id, owner="bridge-host", reason="human_stop")
+                    cnt = cancel_res.get("cancelled_count", 0)
+                    done = f"好的，已停下手头的任务（取消了 {cnt} 项未完成的工作）。需要继续时重新 @我 即可。" if cnt else "好的，我这边目前没有在跑的任务。"
+                    client.send(
+                        chat_id=chat_id,
+                        text=done,
                         reply_to_message_id=mid or None,
                         idempotency_key=f"stop-ack:{mid or seq}",
                         owner="bridge-host",
@@ -213,7 +243,7 @@ def run_host_loop(args: argparse.Namespace) -> int:
                         relay_notified[chat_id] = True
                         client.send(
                             chat_id=chat_id,
-                            text=f"本轮群内 Bot 原生 @ 接力已达上限（{args.relay_limit} 跳），已暂停自动响应并交还人类（无需回复）。",
+                            text=f"这一轮机器人之间的自动接力已达 {args.relay_limit} 次上限，为防止刷屏先暂停了。想继续的话，直接回复一句话或重新 @我 即可。（无需回复）",
                             idempotency_key=f"relay-cap:{chat_id}:{mid}",
                             owner="bridge-host",
                         )
@@ -255,6 +285,7 @@ def run_host_loop(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="Minimal L1 bridge host skeleton")
     p.add_argument("--name", default="Muse", help="display name for group welcomes & help")
+    p.add_argument("--role", default=DEFAULT_ROLE_AUTONOMOUS_HOST, help="one plain-language sentence: what this bot is good at (shown in the group welcome)")
     p.add_argument("--bridge-state-dir", required=True, help="bridge state dir with bridge.addr & bridge.token")
     p.add_argument("--host-state-dir", required=True, help="host state dir for last_seq.json & inflight/")
     p.add_argument("--owner-open-id", action="append", required=True, help="authorized human open_id (ou_..., repeatable)")

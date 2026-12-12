@@ -220,7 +220,13 @@ def run_setup_feishu(
                 "preset_scopes": list(DEFAULT_SCOPES),
                 "preset_events": ["im.message.receive_v1"],
                 "preset_callbacks": ["card.action.trigger"],
-                "optional_manual_events": [
+                # Verified on real PersonalAgent apps: Feishu pushes these two events by default after
+                # scan-to-create, even though they are not part of DEFAULT_ADDONS.
+                "platform_default_events": [
+                    "im.chat.member.bot.added_v1",
+                    "im.message.reaction.created_v1",
+                ],
+                "manual_events_only_for_manual_apps": [
                     {
                         "event": "im.chat.member.bot.added_v1",
                         "impact_if_missing": "被拉进新群时无法自动发现群 ID 并主动发送进群打招呼（需手动查 /chats 或等首次 @）",
@@ -238,11 +244,10 @@ def run_setup_feishu(
             }
             print(
                 "\n[setup-feishu 完成体检清单]\n"
-                f"  - 已预置权限 ({len(DEFAULT_SCOPES)} 项): 含发消息、群消息、私聊、表情回执、读群列表/成员\n"
+                f"  - 已预置权限 ({len(DEFAULT_SCOPES)} 项): 含发消息、群消息(group_msg)、私聊、表情回执、读群列表/成员\n"
                 "  - 已预置事件/回调: im.message.receive_v1, card.action.trigger\n"
-                "  - 如需进群自动打招呼/感知同伴表情，请在开放平台按需补开并点击「发布」:\n"
-                "      * im.chat.member.bot.added_v1（未开则进群无自动打招呼）\n"
-                "      * im.message.reaction.created_v1（未开则无法感知同伴 OK 表情）\n"
+                "  - 扫码创建后飞书默认还会推送（实测）: im.chat.member.bot.added_v1（进群打招呼）、im.message.reaction.created_v1（感知同伴 OK 表情）\n"
+                "  - 仅当你是在开放平台手动建应用、或修复很早以前创建的老应用时，才需手动补开上面两个事件并点击「发布」\n"
                 f"  - 下一步自检: {checklist['next_command']}\n",
                 file=sys.stderr,
                 flush=True,

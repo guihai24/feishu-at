@@ -86,16 +86,22 @@ def test_human_stop_command_positive_and_anti_false_positive():
 def test_closing_ack_and_group_welcome_compatibility():
     welcome = build_group_welcome_text(
         "Muse-2",
-        human_count=1,
-        discovered_bot_count=3,
+        discovered_bot_names=["Muse-1", "Mini-Hermes"],
+        role="日常信息整理、长期记忆与跨群协同",
     )
     assert BOT_HANDSHAKE_RE.match(welcome) is not None
     assert BOT_HANDSHAKE_RE.match(welcome).group(1) == "Muse-2"
     assert is_closing_ack(welcome) is True
-    assert "可见 1 位人类成员" in welcome
-    assert "历史已发现 3 位同伴 Bot" in welcome
-    assert "我能做什么" in welcome
-    assert "下一步" in welcome
+    # Plain language: names (not counts), role, trust boundary, 3 usage lines, how to add missing peers.
+    assert "Muse-1、Mini-Hermes" in welcome
+    assert "我擅长：日常信息整理、长期记忆与跨群协同" in welcome
+    assert "仅响应主人与已确认的同伴" in welcome
+    assert "OK 表情" in welcome and "停止" in welcome and "帮助" in welcome and "状态" in welcome
+    assert "被 @ 一次即可识别" in welcome
+    assert len(welcome.splitlines()) <= 8
+    # No engineering jargon / internal ids leak into user-facing welcome.
+    for jargon in ("骨架", "Bridge", "bridge", "uuid", "认领", "claim", "ou_", "cli_", "历史已发现", "可见 "):
+        assert jargon not in welcome
 
     # 30-min chat-scoped dedupe key stability
     k1 = bot_welcome_idempotency_key("oc_g1", window_seconds=1800, now=1800 * 100 + 10)
@@ -112,7 +118,70 @@ def test_closing_ack_and_group_welcome_compatibility():
     assert is_help_command("帮助") is True
     assert is_help_command("/help") is True
     assert is_help_command("帮我写帮助文档") is False
-    assert "10 跳" in build_help_text("Muse-2", relay_limit=10)
+    assert "10 次" in build_help_text("Muse-2", relay_limit=10)
+
+
+def test_welcome_stays_silent_even_when_peer_names_contain_action_words():
+    welcome = build_group_welcome_text(
+        "Muse-2",
+        discovered_bot_names=["数据分析助手", "代码检查Bot", "执行官"],
+        role="请帮我分析并检查执行结果",
+    )
+    assert BOT_HANDSHAKE_RE.match(welcome)
+    assert is_closing_ack(welcome) is True
+
+
+def test_welcome_names_are_sanitized_deduped_truncated_and_never_ids():
+    names = ["Alice", "Alice", "ou_abcdef123456", "cli_a1b2c3", "  ", "Muse-2"] + [f"Bot{i}" for i in range(10)]
+    welcome = build_group_welcome_text("Muse-2", discovered_bot_names=names)
+    assert "ou_" not in welcome and "cli_" not in welcome
+    assert welcome.count("Alice") == 1
+    assert "Muse-2、" not in welcome  # never lists itself
+    assert "Bot6" in welcome and "Bot7" not in welcome  # Alice + Bot0..Bot6 = 8 listed
+    assert "等共 11 位" in welcome  # truncated tail keeps the true total (Alice + Bot0..Bot9)
+
+    empty = build_group_welcome_text("Muse-2")
+    assert "暂时还没认识" in empty and "被 @ 一次即可识别" in empty
+
+    l2 = build_group_welcome_text("Codex-1", team_command_hint=True)
+    assert "/team" in l2 and "/stop" in l2 and "/status" in l2
+
+
+def test_status_query_matcher_and_human_status_reply():
+    from collab_probe.l1_rules import format_human_status_reply, humanize_decision_reason, is_status_query
+
+    for q in ("状态", "刚才怎么没回", "怎么没回？", "为什么没回我", "在线吗"):
+        assert is_status_query(q) is True
+    for q in ("帮我查一下状态页面的代码", "状态码 409 是什么意思", "今天几号"):
+        assert is_status_query(q) is False
+
+    now = 10_000.0
+    health = {"connected": True, "connected_since": now - 7200, "last_event_at": now - 30, "open_claims": 1, "waiting_claims": 2}
+    audit = {
+        "relay_budgets": {"oc_g1": {"exhausted": True}},
+        "recent_items": [
+            {"received_at": now - 600, "claim_decision": "silent", "claim_state": "completed", "claim_reason": "closing_ack", "stale": False},
+            {"received_at": now - 100, "claim_decision": "blocked", "claim_state": "completed", "claim_reason": "relay_budget_exhausted", "stale": False},
+            {"received_at": now - 50, "claim_decision": "fast", "claim_state": "completed", "claim_reason": "accepted_human", "stale": False},
+        ],
+    }
+    text = format_human_status_reply(health, audit, now=now)
+    assert "我在线" in text and "2 小时" in text
+    assert "1 项任务在处理" in text and "2 项在等同伴回复" in text
+    assert "接力已达上限" in text
+    assert "最近一次没有回复的原因" in text and "自动接力次数已达上限" in text
+    for jargon in ("claim", "relay_budget_exhausted", "silent", "409", "uuid"):
+        assert jargon not in text
+
+    # Host-side ignored verdicts (never claimed, so absent from /audit) win when newer.
+    text2 = format_human_status_reply(
+        health, audit, recent_decisions=[{"reason": "untrusted_peer_bot", "at": now - 10}], now=now
+    )
+    assert "还没经过主人确认的机器人" in text2
+
+    down = format_human_status_reply({"connected": False, "reconnecting": False}, {}, now=now)
+    assert "断开" in down and "联系运维" in down
+    assert humanize_decision_reason("totally_unknown")[0]
 
 
 def test_evaluate_inbound_strict_4_step_order():

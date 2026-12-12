@@ -114,6 +114,10 @@ def is_closing_ack(text: str) -> bool:
     cleaned = (text or "").strip()
     if not cleaned:
         return True
+    # A group-join handshake/welcome is ALWAYS a silent notice, no matter what peer names or
+    # role text it lists (a peer nickname such as `数据分析助手` must never turn it into a task).
+    if BOT_HANDSHAKE_RE.match(cleaned):
+        return True
     if _EXPLICIT_NO_REPLY_MARKER_RE.search(cleaned) and not _ACTION_REQUEST_RE.search(cleaned):
         return True
     if _STANDALONE_NO_REPLY_RE.match(cleaned):
@@ -147,28 +151,209 @@ def is_help_command(text: str) -> bool:
     return bool(cleaned and _HELP_COMMAND_RE.fullmatch(cleaned))
 
 
+DEFAULT_ROLE_AUTONOMOUS_HOST = "日常信息整理、长期记忆与跨群协同"
+DEFAULT_ROLE_GATEWAY = "接收群里的 @ 任务，在本机执行并把结果带回群里"
+MAX_WELCOME_PEER_NAMES = 8
+
+_ID_LIKE_RE = re.compile(r"^(?:ou|oc|cli|om)_[0-9A-Za-z]+$")
+
+
+def _clean_peer_names(names: Iterable[str] | None, *, exclude: str = "", limit: int = MAX_WELCOME_PEER_NAMES) -> tuple[list[str], int]:
+    """Sanitize display names for a welcome: one line, <=24 chars, never an internal ID, deduped."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in names or []:
+        name = re.sub(r"\s+", " ", str(raw or "")).strip()[:24].strip()
+        if not name or _ID_LIKE_RE.match(name) or name == exclude or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    extra = max(0, len(out) - int(limit))
+    return out[: int(limit)], extra
+
+
 def build_group_welcome_text(
     bot_name: str,
     *,
-    human_count: int | None = None,
+    discovered_bot_names: Iterable[str] | None = None,
     discovered_bot_count: int | None = None,
-    capabilities: str = "接收本群原生 @ 协作派发、私聊直达与跨群回源汇报",
-    next_step: str = "主人直接 @我 下达任务，或发「帮助」查看协作与叫停规则",
+    human_count: int | None = None,
+    role: str | None = None,
+    capabilities: str | None = None,
+    trusted_only: bool = True,
+    team_command_hint: bool = False,
+    max_names: int = MAX_WELCOME_PEER_NAMES,
 ) -> str:
-    """Build a 4-element group welcome that matches `BOT_HANDSHAKE_RE` AND stays closing-ack silent."""
+    """Build a plain-language group welcome (<= 8 lines, no jargon, no internal IDs).
+
+    Layout: who I am -> what I am good at -> which peers I already know (by NAME) -> 3 ways to use me.
+    The first line always matches `BOT_HANDSHAKE_RE`, and `is_closing_ack()` treats any text that
+    starts with it as silent, so peer bots never answer a welcome.
+
+    `human_count` / `discovered_bot_count` are accepted only for backward compatibility: counts are
+    used when no names are known; names always win.
+    """
     label = (bot_name or "").strip() or "Agent"
+    job = (role or capabilities or "").strip() or DEFAULT_ROLE_AUTONOMOUS_HOST
+    job = re.sub(r"\s+", " ", job)[:80]
     lines = [f"大家好，我是 {label}（已就绪，无需回复）。"]
-    if human_count is not None or discovered_bot_count is not None:
-        parts: list[str] = []
-        if human_count is not None:
-            parts.append(f"可见 {int(human_count)} 位人类成员")
-        if discovered_bot_count is not None:
-            parts.append(f"历史已发现 {int(discovered_bot_count)} 位同伴 Bot（飞书接口不直接列出未发言机器人）")
-        lines.append(f"- 当前群可见状态：{'，'.join(parts)}")
-    if capabilities:
-        lines.append(f"- 我能做什么：{capabilities}")
-    if next_step:
-        lines.append(f"- 下一步：{next_step}")
+
+    scope = "（仅响应主人与已确认的同伴）" if trusted_only else ""
+    lines.append(f"- 我擅长：{job}{scope}")
+
+    names, extra = _clean_peer_names(discovered_bot_names, exclude=label, limit=max_names)
+    join_hint = (
+        "其余同伴在群里发一句话或被 @ 一次即可识别，"
+        + ("发 /team 勾选即可绑定协作" if team_command_hint else "经主人确认后即可互相协作")
+    )
+    if names:
+        tail = f" 等共 {len(names) + extra} 位" if extra else ""
+        lines.append(f"- 已认识本群同伴：{'、'.join(names)}{tail}（{join_hint}）")
+    elif discovered_bot_count:
+        lines.append(f"- 已认识 {int(discovered_bot_count)} 位本群同伴（{join_hint}）")
+    else:
+        lines.append(f"- 暂时还没认识本群的其他机器人（{join_hint}）")
+
+    lines.append("- 怎么用我：")
+    lines.append("  1. 在群里 @我 下任务，或直接私聊我（我给你的消息贴上 OK 表情，就代表已接单）")
+    stop_hint = "随时发 /stop，" if team_command_hint else "随时发「停止」或「不用了」，"
+    lines.append(f"  2. {stop_hint}我会立刻停下手头的任务")
+    if team_command_hint:
+        lines.append("  3. 发 /help 看完整规则，私聊发 /status 看我是否在线")
+    else:
+        lines.append("  3. 发「帮助」看完整规则，私聊发「状态」看我是否在线、刚才为什么没回")
+    return "\n".join(lines)
+
+
+_STATUS_QUERY_RE = re.compile(
+    r"^(?:状态|查看状态|你的状态|在线吗|你在线吗|你还在吗|在不在"
+    r"|刚才怎么没回|刚刚怎么没回|怎么没回|怎么没回我|为什么没回|为什么没回我|刚才为什么没回|刚才怎么没反应|怎么没反应)[？?！!。.\s]*$",
+    re.IGNORECASE,
+)
+
+
+def is_status_query(text: str) -> bool:
+    """True for a short natural-language status question (e.g. `状态`, `刚才怎么没回`)."""
+    cleaned = _MENTION_KEY_RE.sub("", (text or "")).strip()
+    return bool(cleaned and len(cleaned) <= 16 and _STATUS_QUERY_RE.fullmatch(cleaned))
+
+
+# reason code -> (what happened, what the user can do next). Plain language only.
+_HUMAN_REASONS: dict[str, tuple[str, str]] = {
+    "closing_ack": (
+        "对方发的是「收到 / 谢谢 / 无需回复」这类收口消息，按规则保持静默，避免机器人互相回复停不下来",
+        "如果其实是要我做事，换个说法直接 @我 即可",
+    ),
+    "relay_budget_exhausted": (
+        "群里机器人之间的自动接力次数已达上限，先暂停了，防止刷屏",
+        "你在群里发一句话或重新 @我，就会重新计数并继续",
+    ),
+    "human_stop": (
+        "你发了叫停指令，我已经取消了当时在途的任务",
+        "需要继续的话，重新 @我 下任务即可",
+    ),
+    "untrusted_peer_bot": (
+        "有一个还没经过主人确认的机器人 @了我，为安全起见我没有执行",
+        "确认它可信后，请把它加入我的可信同伴名单",
+    ),
+    "untrusted_human": (
+        "有一位不在主人名单里的人找我，为安全起见我没有响应",
+        "需要让他使用的话，请把他加入主人名单",
+    ),
+    "stale_event": (
+        "那是一条较早之前被飞书重新推送的旧消息，我跳过了，避免半夜补回复",
+        "如果还需要处理，请重新发一条",
+    ),
+}
+
+
+def humanize_decision_reason(reason: str | None) -> tuple[str, str]:
+    """Translate an internal decision/reason code into (what happened, what to do next)."""
+    code = str(reason or "").strip()
+    if code in _HUMAN_REASONS:
+        return _HUMAN_REASONS[code]
+    if code.startswith("cancel") or "stop" in code:
+        return _HUMAN_REASONS["human_stop"]
+    return ("这条消息被我的规则拦下了", "如果它本该处理，请重新 @我 再发一次，或联系运维查看审计记录")
+
+
+def _fmt_age(seconds: float) -> str:
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s} 秒"
+    if s < 3600:
+        return f"{s // 60} 分钟"
+    if s < 86400:
+        return f"{s // 3600} 小时 {(s % 3600) // 60} 分钟"
+    return f"{s // 86400} 天 {(s % 86400) // 3600} 小时"
+
+
+def format_human_status_reply(
+    health: dict[str, Any] | None,
+    audit: dict[str, Any] | None,
+    *,
+    recent_decisions: Iterable[dict[str, Any]] | None = None,
+    now: float | None = None,
+) -> str:
+    """Render Bridge `/health` + `/audit` (+ host-side ignored decisions) as 3-5 plain-language lines.
+
+    `recent_decisions` items look like `{"reason": "untrusted_peer_bot", "at": <epoch seconds>}`;
+    they cover verdicts that never create a claim (and so never appear in `/audit`).
+    """
+    ts = time.time() if now is None else float(now)
+    h = health if isinstance(health, dict) else {}
+    a = audit if isinstance(audit, dict) else {}
+    lines: list[str] = []
+
+    if not h:
+        lines.append("我暂时读不到自己的连接状态，请联系运维检查服务是否在运行。")
+    elif h.get("connected"):
+        since = h.get("connected_since")
+        up = f"，已连续在线 {_fmt_age(ts - float(since))}" if isinstance(since, (int, float)) else ""
+        lines.append(f"我在线，飞书连接正常{up}。")
+        last_ev = h.get("last_event_at")
+        if isinstance(last_ev, (int, float)):
+            lines.append(f"最近一次收到消息是 {_fmt_age(ts - float(last_ev))}前。")
+    elif h.get("reconnecting"):
+        lines.append("我的飞书连接刚刚断开了，正在自动重连，通常几分钟内恢复；期间发给我的消息稍后会补上。")
+    else:
+        lines.append("我的飞书连接目前是断开的，请联系运维查看服务日志后重启。")
+
+    open_n = int(h.get("open_claims") or 0)
+    wait_n = int(h.get("waiting_claims") or 0)
+    if open_n or wait_n:
+        lines.append(f"手头有 {open_n} 项任务在处理，{wait_n} 项在等同伴回复。")
+    elif h:
+        lines.append("手头没有未完成的任务。")
+
+    exhausted = [c for c, b in (a.get("relay_budgets") or {}).items() if isinstance(b, dict) and b.get("exhausted")]
+    if exhausted:
+        lines.append(f"有 {len(exhausted)} 个群里的机器人自动接力已达上限，处于暂停状态（在群里发一句话即可继续）。")
+
+    # Latest blocked / silenced / cancelled / stale verdict, from audit claims and host-side decisions.
+    candidates: list[tuple[float, str]] = []
+    for it in a.get("recent_items") or []:
+        if not isinstance(it, dict):
+            continue
+        dec, state = it.get("claim_decision"), it.get("claim_state")
+        reason = it.get("claim_reason")
+        if it.get("stale"):
+            reason = "stale_event"
+        elif state == "cancelled":
+            reason = reason or "human_stop"
+        elif dec not in {"silent", "blocked"}:
+            continue
+        candidates.append((float(it.get("received_at") or 0.0), str(reason or dec or "")))
+    for d in recent_decisions or []:
+        if isinstance(d, dict) and d.get("reason"):
+            candidates.append((float(d.get("at") or 0.0), str(d["reason"])))
+    if candidates:
+        at, reason = max(candidates, key=lambda c: c[0])
+        what, todo = humanize_decision_reason(reason)
+        when = f"（{_fmt_age(ts - at)}前）" if at > 0 else ""
+        lines.append(f"最近一次没有回复的原因{when}：{what}。{todo}。")
+    else:
+        lines.append("最近一小时内没有被拦截或保持静默的消息；如果你发的消息没收到回复，请确认群里是原生 @ 了我。")
     return "\n".join(lines)
 
 
@@ -187,12 +372,13 @@ def bot_welcome_idempotency_key(
 def build_help_text(bot_name: str, *, relay_limit: int = DEFAULT_RELAY_LIMIT) -> str:
     label = (bot_name or "").strip() or "Agent"
     return "\n".join([
-        f"**{label} 飞书协作规则速查**",
-        "- **怎么找我**：私聊直接说话；群里原生 `@我` 才会响应（普通群聊不打扰）。",
-        "- **严格回源**：群内派发默认在群里引用汇报；私聊派发到群里的任务，结果自动回原私聊。",
-        "- **怎么叫停**：在群里或私聊直接发短句 `/stop`、`停`、`停止`、`结束`、`不用了`、`别数了`，会立即取消本会话在途任务（包含「停止/结束」的长任务句不会误触发）。",
-        f"- **防死循环预算**：每轮人类发言后，群内 Bot 间原生 `@` 自动接力上限 **{int(relay_limit)} 跳**；触顶后自动暂停，等人类发言即可重置继续。",
-        "- **静默收口**：同伴发「收到 / 谢谢 / 无需回复」等纯确认消息时保持绝对静默（不贴表情、不回文本）；可在终端跑 `feishu-at bridge audit` 查看最近判定明细。",
+        f"**{label} 使用说明**",
+        "- **怎么找我**：私聊直接说话；群里需要 @我 我才会响应，平时不打扰大家。",
+        "- **结果送到哪**：群里 @我 的任务，我在群里引用你的消息回复；你在私聊里让我找群里同伴办的事，结果会回到私聊。",
+        "- **怎么叫停**：直接发「停止」「不用了」「别数了」或 /stop，我会立刻停下手头任务（一句话里带「停止」的正常任务不会被误停）。",
+        f"- **防刷屏上限**：你每发一句话，群里机器人之间最多自动互相 @ 接力 {int(relay_limit)} 次，到上限我会暂停，你再说一句话就能继续。",
+        "- **我没回你？**：私聊发「状态」，我会告诉你我是否在线，以及最近一次为什么没有回复。",
+        "- **同伴之间**：对方发「收到 / 谢谢 / 无需回复」这类收口消息时我保持安静，避免机器人互相回复停不下来。",
     ])
 
 
@@ -301,6 +487,16 @@ def evaluate_inbound_event(
             "action": "help",
             "should_react_ok": False,
             "reason": "human_help",
+            "text": text,
+            "claim_decision": "fast",
+            "extra": extra,
+        }
+
+    if is_owner and is_status_query(text):
+        return {
+            "action": "status",
+            "should_react_ok": False,
+            "reason": "human_status_query",
             "text": text,
             "claim_decision": "fast",
             "extra": extra,
