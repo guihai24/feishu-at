@@ -87,7 +87,7 @@ Putting multiple independent AI bots into one Feishu/Lark group quickly hits pre
 ### Requirements
 
 - **Built-in L2 gateway**: Python 3.12, [uv](https://docs.astral.sh/uv/), and a signed-in local `codex`, `agy`, or `claude` CLI;
-- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (`v0.2.0` thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, atomic SQLite `/claim`, single outbound `uuid5` exit, and read-only message/media proxies);
+- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, atomic SQLite `/claim`, single outbound `uuid5` exit, read-only message/media/peer proxies, and `GET /audit`) paired with the runnable [examples/bridge-host/](examples/bridge-host/) skeleton (~5 min setup);
 - **External Feishu bots (Hermes / OpenClaw / custom)**: zero Python dependencies — keep your native channel and implement the L1 rules;
 - **Feishu/Lark org**: ability to create a custom enterprise app (or existing bot credentials).
 
@@ -105,11 +105,13 @@ Please read the two specification documents in the feishu-at repository and comp
 - Collaboration Protocol: https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/COLLABORATION-PROTOCOL.md
 
 Requirements:
-1. Inspect whether you already have a Feishu App ID, credentials, and an active WebSocket listener. Never overwrite a working setup and never run two WebSocket connections for the same App ID.
-2. Follow the guide's auto-routing: Branch 2A from scratch (Codex / Antigravity / Claude Code can install this gateway directly), or Branch 2B to preserve your existing channel and fill in missing permissions, events, and callbacks.
+1. Inspect whether you already have a Feishu App ID, credentials, and an active WebSocket listener. Never overwrite a working setup, never run two WebSocket connections for the same App ID, and never ask me to paste APP_SECRET / keys in chat (credentials must go through `setup-feishu --env-out` or a local `0600` file).
+2. Follow the guide's auto-routing:
+   - From scratch (Branch 2A): Codex / Antigravity / Claude Code install this L2 gateway directly; autonomous hosts without a native Feishu channel (e.g. Meta Muse) use `feishu-at bridge` + `examples/bridge-host/` (do not hand-roll a listener or use the frozen legacy `muse_cli`).
+   - Already connected (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` to avoid silence-gate and duplicate-reply pitfalls).
 3. Complete Step 2.5 Owner Pairing using your own App ID (never copy another bot's open_id).
-4. Persist the mandatory L1 rules (strict origin-return, single-target native @, OK reaction ACK, fail-closed attribution, closing-ack silence) into your adapter code or durable memory.
-5. Output a concise verification report and walk me through the Step 4 acceptance checklist.
+4. Persist the mandatory L1 rules (strict origin-return, single-target native @, OK reaction ACK, fail-closed attribution, closing-ack silence, and explicit stop handling) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible.
+5. Run `feishu-at doctor --probe-send` for live self-test (plus `feishu-at bridge selftest-fixtures` on Bridge hosts), output a concise verification report, and walk me through the Step 4 acceptance checklist.
 ```
 
 > [!IMPORTANT]
@@ -217,6 +219,8 @@ The system is cleanly split into two layers so external frameworks only need L1 
 |---|---|
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | Universal onboarding guide (CN): environment check, single-connection guard, Branch 2A/2B, owner pairing, and Step 4 acceptance checklist. |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | Full L1/L2 protocol specification (CN): Feishu scopes/events/callbacks, external-framework compatibility contract, and API payloads. |
+| [examples/bridge-host/](examples/bridge-host/) | Runnable minimal Long-Poll host skeleton + `systemd` template for autonomous hosts (e.g. Meta Muse) using `feishu-at bridge` and `l1_rules.py`. |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip, `transform_llm_output` single exit, and `OK` ACK). |
 | [config.example.toml](config.example.toml) | Annotated gateway configuration template (defaults to `collab_style = "clean"`, credential file paths only). |
 | [AGENTS.md](AGENTS.md) | Repository map, test commands, and non-negotiable invariants for coding agents. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, PR checklist, and privacy hygiene rules. |
@@ -238,8 +242,8 @@ Feishu/Lark <code>open_id</code> values (<code>ou_...</code>) are strictly app-s
 <br />
 
 1. **OpenClaw**: Enable `im:message.group_at_msg.include_bot:readonly` (or `im:message.group_msg`) in Feishu Open Platform and set `channels.feishu.allowBots: true` in `openclaw.json`; use `renderMode: "raw"` or native `text`/`post` APIs rather than streaming CardKit cards when `@`-mentioning peers.
-2. **Hermes loop guard**: Default `bot_replies_expect_reply: false` silently drops multi-turn quote follow-ups. Set `gateway.bot_loop_guard` (`bot_replies_expect_reply: true`, `max_hops: 20`, `max_events: 40`) in `config.yaml`, and set `FEISHU_BOT_OPEN_ID` explicitly in `.env`.
-3. **Hermes outbound native `@`**: Standard Markdown replies emit `post(md)` without native `at` tags; send peer mentions via the Feishu REST API or a collaboration skill.
+2. **Hermes config (`config.yaml` + `.env`)**: Set `gateway.bot_loop_guard` (`bot_replies_expect_reply: true`, `max_hops: 20`, `max_events: 40`), `approvals.timeout: 3600` (avoids 60s silent timeout; never set `0`), `display.platforms.feishu.tool_progress: false` (stops per-tool card spam in group chats), and set `FEISHU_BOT_OPEN_ID` explicitly in `.env`.
+3. **Hermes silence & outbound native `@` (`1.0.3+`)**: Standard Markdown replies emit `post(md)` without native `at` tags, and returning `[SILENT]` from `pre_llm_call` turns into a visible error on human turns. Follow [examples/hermes-l1-hook/](examples/hermes-l1-hook/) (`pre_gateway_dispatch` -> `skip` for silence, plus `event.reply_expected = False` + `transform_llm_output` for single outbound delivery).
 4. **Inbound compatibility**: `feishu-at` automatically recognizes `OK` / `Typing` / `OnIt` ACKs and interactive card replies from external bots.
 
 See the [Inbound Compatibility Contract](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) and [Onboarding Step 4](docs/ONBOARDING.md).

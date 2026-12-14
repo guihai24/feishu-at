@@ -87,7 +87,7 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 ### 前置条件
 
 - **内置 L2 网关**：Python 3.12、[uv](https://docs.astral.sh/uv/)，以及本机已安装并登录的 `codex` / `agy` / `claude` CLI 之一；
-- **无原生飞书通道的自治宿主（如 Meta Muse）**：直接运行 `feishu-at bridge`（`v0.2.0` 轻量回环 HTTP 传输桥，内置单 WS、代理、token 缓存、Long-Poll 事件流、SQLite 原子认领、统一 `uuid5` 单一出口与只读消息/图片代理）；
+- **无原生飞书通道的自治宿主（如 Meta Muse）**：直接运行 `feishu-at bridge`（轻量回环 HTTP 传输桥，内置单 WS、代理、token 缓存、Long-Poll `/events`、SQLite 原子认领、统一 `uuid5` 单一出口、只读消息/图片/同伴代理与 `GET /audit` 审计）并搭配 [examples/bridge-host/](examples/bridge-host/) 骨架 5 分钟上手；
 - **已有飞书通道的外部 Bot（Hermes / OpenClaw 等）**：零 Python 依赖，只需保留原生通道并按 L1 协议配置即可；
 - **飞书环境**：一个可创建企业自建应用的飞书组织（或现成 Bot 凭据）。
 
@@ -105,11 +105,13 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 - 协作协议：https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/COLLABORATION-PROTOCOL.md
 
 执行要求：
-1. 先客观检查你当前是否已有飞书 App ID、凭据及长连接进程，绝不覆盖正常运行配置，确保同一个 App ID 不同时运行两条 WebSocket 连接。
-2. 按接入指南自动分流：尚未接入飞书按 Branch 2A 从零配置（Codex / Antigravity / Claude Code 可直接克隆并安装本仓库网关）；已接入飞书按 Branch 2B 保留原通道并补齐缺失权限、事件与回调。
+1. 先客观检查你当前是否已有飞书 App ID、凭据及长连接进程，绝不覆盖正常运行配置，确保同一个 App ID 不同时运行两条 WebSocket 连接；严禁要求我在聊天窗口里粘贴 APP_SECRET / 密钥（凭据必须走 setup-feishu --env-out 或本机终端 0600 文件）。
+2. 按接入指南自动分流：
+   - 尚未接入飞书（Branch 2A）：Codex / Antigravity / Claude Code 直接安装本仓库 L2 网关；无原生通道的自主宿主（如 Meta Muse）直接使用 `feishu-at bridge` + `examples/bridge-host/`（勿从零手写监听器，也勿用已冻结的 `muse_cli`）；
+   - 已接入飞书（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑）。
 3. 用你自己的 App ID 完成 Step 2.5 主人配对（不复制其他 Bot 的 open_id）。
-4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、OK 表情回执、严格归属、纯确认消息静默）固化到你的代码或持久记忆中。
-5. 完成后输出简明检查报告，并带我跑完 Step 4 验收清单。
+4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、OK 表情回执、严格归属、纯确认消息静默与显式叫停）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移。
+5. 运行 `feishu-at doctor --probe-send` 完成在线探针自检（Bridge 宿主加跑 `feishu-at bridge selftest-fixtures`），输出简明检查报告并带我跑完 Step 4 验收清单。
 ```
 
 > [!IMPORTANT]
@@ -217,6 +219,8 @@ uv pip install --python .venv/bin/python --no-deps -e .
 |---|---|
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | 通用接入指南：现状体检、单连接防冲突、从零/增量分流、主人配对与验收清单。 |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | 协作协议规范：飞书权限/事件/回调清单、L1 契约、外部框架兼容要求与 L2 扩展定义。 |
+| [examples/bridge-host/](examples/bridge-host/) | 自主宿主（如 Meta Muse）基于 `feishu-at bridge` + `l1_rules.py` 的可运行最小 Long-Poll 骨架与 `systemd` 模板。 |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默、`transform_llm_output` 单一出口与 `OK` 回执）。 |
 | [config.example.toml](config.example.toml) | 网关配置模板（默认 `collab_style = "clean"`，仅引用本地凭据文件路径）。 |
 | [AGENTS.md](AGENTS.md) | 面向 Coding Agent 的仓库结构、测试命令与开发不变量。 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发环境、PR 自查清单与脱敏规范。 |
@@ -238,8 +242,8 @@ uv pip install --python .venv/bin/python --no-deps -e .
 <br />
 
 1. **OpenClaw**：需在飞书开放平台开启 `im:message.group_at_msg.include_bot:readonly`（或 `im:message.group_msg`），并在 `openclaw.json` 中设置 `channels.feishu.allowBots: true`；主动 `@` 同伴时勿依赖流式 CardKit，应走 `renderMode: "raw"` 或原生 `text` / `post` API。
-2. **Hermes 防环配置**：默认 `bot_replies_expect_reply: false` 会静默拦截多轮引用追问，需在 `config.yaml` 配置 `gateway.bot_loop_guard`（`bot_replies_expect_reply: true`、`max_hops: 20`、`max_events: 40`），并在 `.env` 显式写入 `FEISHU_BOT_OPEN_ID` 兜底启动探测。
-3. **Hermes 出站原生 `@`**：默认 Markdown 回复会发成不带原生 `at` 元素的 `post(md)`，向同伴派发或回报时需走飞书 REST API 或专用协作 Skill 发送原生 `@`。
+2. **Hermes 关键配置（`config.yaml` + `.env`）**：设置 `gateway.bot_loop_guard`（`bot_replies_expect_reply: true`、`max_hops: 20`、`max_events: 40`）、`approvals.timeout: 3600`（避免默认 60s 静默超时，严禁设为 `0`）、`display.platforms.feishu.tool_progress: false`（关闭群内工具调用刷卡片噪音），并在 `.env` 显式写入 `FEISHU_BOT_OPEN_ID` 兜底启动探测。
+3. **Hermes 静默与出站原生 `@`（`1.0.3+`）**：默认 Markdown 回复会发成不带原生 `at` 元素的 `post(md)`，且 `pre_llm_call` 返回 `[SILENT]` 在人类回合会被替换成报错；请直接参考 [examples/hermes-l1-hook/](examples/hermes-l1-hook/)，静默走 `pre_gateway_dispatch` → `skip`、出站配合 `event.reply_expected = False` + `transform_llm_output` 收敛防双发。
 4. **入站兼容**：`feishu-at` 已自动兼容外部 Bot 的 `OK` / `Typing` / `OnIt` 接单表情及入站交互卡片回报解析。
 
 详见 [L1 外部框架入站兼容性契约](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 与 [接入指南 Step 4](docs/ONBOARDING.md)。
