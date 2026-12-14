@@ -1419,6 +1419,19 @@ def run_doctor(
     if approval_check is not None:
         checks.append(approval_check)
 
+    # 8. External framework (Hermes) collaboration config consistency check (read-only, zero PII)
+    hermes_cfg_check = check_external_hermes_config(
+        config_path=config_path,
+        agent=agent,
+        env_file=env_file,
+        target_app_id=app_id,
+        local_receiver_checks=local_receiver_checks,
+        home_dir=home_dir,
+        environ=environ,
+    )
+    if hermes_cfg_check is not None:
+        checks.append(hermes_cfg_check)
+
     return _finalize_report(app_id, bot_name, bot_open_id, resolved_chat_id, checks, warnings)
 
 
@@ -1517,6 +1530,161 @@ def _is_hermes_target(
             if "hermes" in detected:
                 return True, None
     return False, None
+
+
+def _read_non_secret_env_keys(path: Path, allowed_keys: frozenset[str]) -> dict[str, str]:
+    """Read ONLY explicitly whitelisted non-secret keys from a .env file (never reads secrets/tokens)."""
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    try:
+        for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            key = k.strip()
+            if key in allowed_keys:
+                out[key] = v.strip().strip('"').strip("'")
+    except OSError:
+        return {}
+    return out
+
+
+def check_external_hermes_config(
+    *,
+    config_path: str | Path | None = None,
+    agent: str | None = None,
+    env_file: str | Path | None = None,
+    target_app_id: str | None = None,
+    local_receiver_checks: list[dict[str, Any]] | None = None,
+    home_dir: Path | None = None,
+    environ: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
+    """Read-only, zero-PII check of Hermes L1 collaboration settings.
+
+    Inspects ONLY non-secret collaboration toggles (`FEISHU_ALLOW_BOTS`, `FEISHU_REACTIONS`,
+    `gateway.bot_loop_guard.bot_replies_expect_reply`, `display.platforms.feishu.tool_progress`).
+    Returns SKIP (never FAIL) when local Hermes config files are absent.
+    """
+    home = (home_dir or Path.home()).expanduser().resolve()
+    should_check, env_hint = _is_hermes_target(
+        config_path=config_path,
+        agent=agent,
+        env_file=env_file,
+        target_app_id=target_app_id,
+        local_receiver_checks=local_receiver_checks,
+        home=home,
+        environ=environ,
+    )
+    if not should_check:
+        return None
+
+    cfg_yaml = _resolve_hermes_config_path(
+        env_file=env_hint or env_file,
+        target_app_id=target_app_id,
+        home=home,
+        environ=environ,
+    )
+    env_candidates: list[Path] = []
+    if env_hint:
+        env_candidates.append(Path(env_hint).expanduser())
+    if env_file:
+        env_candidates.append(Path(env_file).expanduser())
+    env_candidates.append(cfg_yaml.parent / ".env")
+
+    non_secret_keys = frozenset({"FEISHU_ALLOW_BOTS", "FEISHU_REACTIONS"})
+    env_vals: dict[str, str] = {}
+    found_env_file = False
+    for cand in env_candidates:
+        if cand.is_file():
+            found_env_file = True
+            for k, v in _read_non_secret_env_keys(cand, non_secret_keys).items():
+                env_vals.setdefault(k, v)
+    env_src = environ if environ is not None else os.environ
+    for k in non_secret_keys:
+        if k not in env_vals and str(env_src.get(k) or "").strip():
+            env_vals[k] = str(env_src[k]).strip()
+
+    if not cfg_yaml.is_file() and not found_env_file:
+        return {
+            "name": "external_hermes_config",
+            "status": "skip",
+            "required": False,
+            "summary": f"未找到 Hermes 本地配置文件（{cfg_yaml}），跳过 L1 配置一致性检查",
+            "details": {"framework": "hermes", "config_path": str(cfg_yaml)},
+        }
+
+    yaml_data: dict[str, Any] = {}
+    if cfg_yaml.is_file():
+        try:
+            import yaml  # type: ignore
+
+            loaded = yaml.safe_load(cfg_yaml.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                yaml_data = loaded
+        except Exception as exc:
+            return {
+                "name": "external_hermes_config",
+                "status": "skip",
+                "required": False,
+                "summary": f"无法解析 Hermes 配置文件（{cfg_yaml}：{type(exc).__name__}），跳过检查",
+                "details": {"framework": "hermes", "config_path": str(cfg_yaml)},
+            }
+
+    issues: list[str] = []
+    snippets: list[str] = []
+
+    allow_bots = env_vals.get("FEISHU_ALLOW_BOTS", "").strip().lower()
+    if allow_bots not in {"mentions", "all"}:
+        issues.append(f"FEISHU_ALLOW_BOTS={allow_bots or '未设置'}（默认会拒收同伴 Bot @）")
+        snippets.append("FEISHU_ALLOW_BOTS=mentions")
+
+    gw = yaml_data.get("gateway") if isinstance(yaml_data.get("gateway"), dict) else {}
+    blg = gw.get("bot_loop_guard") if isinstance(gw.get("bot_loop_guard"), dict) else {}
+    if blg.get("bot_replies_expect_reply") is not True:
+        issues.append("gateway.bot_loop_guard.bot_replies_expect_reply 未设为 true（第 2 轮引用追问会被吞）")
+        snippets.append("gateway:\n  bot_loop_guard:\n    bot_replies_expect_reply: true\n    max_hops: 20\n    max_events: 40")
+
+    disp = yaml_data.get("display") if isinstance(yaml_data.get("display"), dict) else {}
+    plats = disp.get("platforms") if isinstance(disp.get("platforms"), dict) else {}
+    f_disp = plats.get("feishu") if isinstance(plats.get("feishu"), dict) else {}
+    if f_disp.get("tool_progress") is not False:
+        issues.append("display.platforms.feishu.tool_progress 未设为 false（工具调用会往群里刷卡片）")
+        snippets.append("display:\n  platforms:\n    feishu:\n      tool_progress: false")
+
+    raw_rx = env_vals.get("FEISHU_REACTIONS", "").strip().lower()
+    reaction_owner = (
+        "plugin_ok (FEISHU_REACTIONS=false)"
+        if raw_rx in {"false", "0", "no", "off"}
+        else "hermes_native (Typing+CrossMark; 插件勿叠贴 OK)"
+    )
+
+    if issues:
+        return {
+            "name": "external_hermes_config",
+            "status": "warn",
+            "required": False,
+            "summary": f"Hermes L1 配置有 {len(issues)} 项待补齐：{'；'.join(issues)}（表情责任方：{reaction_owner}）",
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "issues": issues,
+                "reaction_owner": reaction_owner,
+                "fix_snippet": "\n".join(snippets),
+            },
+        }
+    return {
+        "name": "external_hermes_config",
+        "status": "pass",
+        "required": False,
+        "summary": f"Hermes L1 核心配置一致（FEISHU_ALLOW_BOTS={allow_bots}、bot_replies_expect_reply=true、tool_progress=false；表情责任方：{reaction_owner}）",
+        "details": {
+            "framework": "hermes",
+            "config_path": str(cfg_yaml),
+            "reaction_owner": reaction_owner,
+        },
+    }
 
 
 def check_external_approval_policy(

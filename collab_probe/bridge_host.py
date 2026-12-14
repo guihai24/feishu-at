@@ -1,0 +1,570 @@
+"""Reusable pure-stdlib L1 host runtime for `feishu-at bridge` autonomous hosts (e.g. Meta Muse).
+
+Zero third-party dependencies (imports only `collab_probe.bridge_client` and `collab_probe.l1_rules`).
+Promotes the battle-tested `examples/bridge-host` loop into a single importable runtime so all
+autonomous host nodes share identical deterministic plumbing and receive upgrades via `git pull`:
+
+  1. Long-Poll `GET /events?since_id=&wait_seconds=25` with persisted `last_seq`
+  2. Strict 4-step inbound evaluation (`stale`/auth -> stop/help/status/silence/budget -> claim -> OK)
+  3. Unified deterministic `collect_turn_context()` (`GET /messages?page_size=10` + `parent_id` +
+     optional `recent_work.jsonl`, fail-open under 2s, head-tail truncation, sender role tags)
+     injected into BOTH `on_fast_turn` and `on_escalated_turn` — structurally preventing
+     fast-path context amnesia on short follow-ups and progress queries
+  4. Pluggable `classify_turn(event, verdict, turn_context) -> "fast" | "escalated"` escape hatch
+     so hosts own their business routing while the runtime owns context, claims, and `OK -> DONE`
+  5. Sanitized cross-host group welcome (`runtime_env` + `responsibilities`), human `状态`/`停止`/`帮助`,
+     and 60s stale-claim / expired-waiting watchdog.
+"""
+from __future__ import annotations
+
+from collections import deque
+import json
+import logging
+import os
+from pathlib import Path
+import platform as _platform
+import signal
+import time
+from typing import Any, Callable
+
+from .bridge_client import BridgeClient
+from .l1_rules import (
+    DEFAULT_RELAY_LIMIT,
+    DEFAULT_ROLE_AUTONOMOUS_HOST,
+    bot_welcome_idempotency_key,
+    build_group_welcome_text,
+    build_help_text,
+    evaluate_inbound_event,
+    extract_event_text,
+    format_human_status_reply,
+    truncate_head_tail,
+)
+
+logger = logging.getLogger("collab_probe.bridge_host")
+
+_REMEMBERED_IGNORE_REASONS = frozenset({"untrusted_peer_bot", "untrusted_human", "stale_event"})
+DEFAULT_CONTEXT_TIMEOUT = 2.0
+
+TurnClassifier = Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], str]
+TurnHandler = Callable[[BridgeClient, dict[str, Any], dict[str, Any], dict[str, Any]], None]
+
+
+def default_runtime_env() -> str:
+    sys_name = _platform.system()
+    if sys_name == "Darwin":
+        return "自主宿主 · macOS 本地"
+    if sys_name == "Linux":
+        return "自主宿主 · Linux 环境"
+    return f"自主宿主 · {sys_name or '本机'}"
+
+
+def load_last_seq(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        return int(json.loads(path.read_text(encoding="utf-8")).get("last_seq", 0))
+    except Exception:
+        return 0
+
+
+def save_last_seq(path: Path, seq: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"last_seq": int(seq)}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def extract_rest_message_text(item: dict[str, Any]) -> str:
+    """Extract clean readable text from a Feishu REST `/im/v1/messages` item."""
+    msg_type = str(item.get("msg_type") or item.get("message_type") or "").strip()
+    body = item.get("body") if isinstance(item.get("body"), dict) else {}
+    raw_content = body.get("content") if isinstance(body, dict) else item.get("content")
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return ""
+    fake_ev = {"event": {"message": {"message_type": msg_type, "content": raw_content}}}
+    return extract_event_text(fake_ev)
+
+
+def sender_role_tag(
+    sender_type: str,
+    sender_id: str,
+    *,
+    owners: set[str],
+    bot_app_id: str | None = None,
+    bot_open_id: str | None = None,
+) -> str:
+    stype = (sender_type or "").strip().lower()
+    sid = (sender_id or "").strip()
+    if stype in {"app", "bot"}:
+        if (bot_app_id and sid == bot_app_id) or (bot_open_id and sid == bot_open_id):
+            return "[自己]"
+        return "[同伴]"
+    if stype == "user":
+        return "[主人]" if sid in owners else "[用户]"
+    return "[消息]"
+
+
+def read_recent_work(context_file: str | Path | None, *, max_items: int = 10) -> list[dict[str, Any]]:
+    """Read tail lines of optional cross-channel `recent_work.jsonl` (fail-open, <5ms)."""
+    if not context_file:
+        return []
+    path = Path(context_file).expanduser()
+    if not path.is_file():
+        return []
+    items: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines()[-max_items:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    items.append(obj)
+            except Exception:
+                continue
+    except Exception as exc:
+        logger.debug("recent_work read skipped: %s", exc)
+    return items
+
+
+def collect_turn_context(
+    client: Any,
+    event: dict[str, Any],
+    *,
+    owners: set[str],
+    bot_app_id: str | None = None,
+    bot_open_id: str | None = None,
+    fallback_buffer: list[dict[str, Any]] | None = None,
+    context_file: str | Path | None = None,
+    page_size: int = 10,
+    timeout: float = DEFAULT_CONTEXT_TIMEOUT,
+) -> dict[str, Any]:
+    """Deterministically assemble same-channel + quoted-parent + cross-channel context.
+
+    Shared across BOTH fast and escalated turns so short follow-ups and progress queries
+    never suffer context amnesia regardless of which path handles them.
+    """
+    chat_id = str(event.get("chat_id") or "")
+    raw_msg = ((event.get("raw") or {}).get("event") or {}).get("message") or {}
+    parent_id = str(raw_msg.get("parent_id") or "").strip() if isinstance(raw_msg, dict) else ""
+
+    recent_messages: list[dict[str, Any]] = []
+    seen_mids: set[str] = set()
+    context_incomplete = False
+    source = "empty"
+
+    try:
+        status, data = client.list_messages(chat_id=chat_id, page_size=page_size, timeout=timeout)
+        if status == 200 and data.get("ok"):
+            items = list(data.get("items") or [])
+            for item in reversed(items):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("message_id") or "").strip()
+                text = extract_rest_message_text(item)
+                if not text:
+                    continue
+                sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+                role_tag = sender_role_tag(
+                    str(sender.get("sender_type") or ""),
+                    str(sender.get("id") or ""),
+                    owners=owners,
+                    bot_app_id=bot_app_id,
+                    bot_open_id=bot_open_id,
+                )
+                recent_messages.append({
+                    "role": role_tag,
+                    "message_id": mid,
+                    "text": truncate_head_tail(text),
+                })
+                if mid:
+                    seen_mids.add(mid)
+            source = "bridge_api"
+        else:
+            context_incomplete = True
+    except Exception as exc:
+        logger.warning("context list_messages failed (fail-open): %s", exc)
+        context_incomplete = True
+
+    if context_incomplete and fallback_buffer:
+        for item in fallback_buffer[-page_size:]:
+            recent_messages.append(dict(item))
+            if item.get("message_id"):
+                seen_mids.add(str(item["message_id"]))
+        source = "fallback_buffer"
+
+    quoted_parent: dict[str, Any] | None = None
+    if parent_id and parent_id not in seen_mids:
+        try:
+            ps, pdata = client.get_message(parent_id, timeout=timeout)
+            if ps == 200 and pdata.get("ok"):
+                pmsg = pdata.get("message") if isinstance(pdata.get("message"), dict) else {}
+                ptext = extract_rest_message_text(pmsg)
+                if ptext:
+                    quoted_parent = {"message_id": parent_id, "text": truncate_head_tail(ptext)}
+            else:
+                context_incomplete = True
+        except Exception as exc:
+            logger.warning("context get_message(parent_id) failed (fail-open): %s", exc)
+            context_incomplete = True
+
+    return {
+        "recent_messages": recent_messages,
+        "quoted_parent": quoted_parent,
+        "recent_work": read_recent_work(context_file),
+        "context_incomplete": context_incomplete,
+        "source": source,
+    }
+
+
+def default_placeholder_turn_handler(
+    client: BridgeClient,
+    event: dict[str, Any],
+    verdict: dict[str, Any],
+    turn_context: dict[str, Any],
+) -> None:
+    """Plain-language placeholder handler for initial smoke testing before wiring a real LLM."""
+    _ = turn_context
+    mid = str(event["message_id"])
+    chat_id = str(event["chat_id"])
+    mention = verdict["extra"].get("reply_mention_user_id")
+    client.send(
+        chat_id=chat_id,
+        text="收到了，我在。飞书通道已经连通，接上主模型后就能直接帮你处理任务。",
+        reply_to_message_id=mid,
+        origin_message_id=mid,
+        mention_user_id=mention,
+        owner="bridge-host",
+    )
+
+
+class BridgeHostRuntime:
+    """Single-source L1 host runtime with unified dual-path context pre-injection.
+
+    Hosts plug in business callbacks (`on_escalated_turn`, optional `on_fast_turn`, optional
+    `classify_turn`) while this runtime enforces:
+      - 4-step inbound order (`stale`/auth -> stop/help/status/silence/budget -> claim -> OK)
+      - Unified `collect_turn_context()` delivered to BOTH fast and escalated handlers
+      - `OK` posted BEFORE context fetch; `DONE` posted after fast handler returns
+      - Sanitized group welcome (`runtime_env` + `responsibilities`), human `状态`/`停止`/`帮助`,
+        and periodic 180s stale / expired waiting watchdog.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        bridge_state_dir: str | Path | None = None,
+        host_state_dir: str | Path,
+        owner_open_ids: set[str] | list[str],
+        trusted_peer_open_ids: set[str] | list[str] = (),
+        runtime_env: str | None = None,
+        responsibilities: str | None = None,
+        context_file: str | Path | None = None,
+        context_timeout: float = DEFAULT_CONTEXT_TIMEOUT,
+        relay_limit: int = DEFAULT_RELAY_LIMIT,
+        on_escalated_turn: TurnHandler | None = None,
+        on_fast_turn: TurnHandler | None = None,
+        classify_turn: TurnClassifier | None = None,
+        auto_done_on_escalated: bool = False,
+        client: Any | None = None,
+        owner_label: str = "bridge-host",
+    ) -> None:
+        self.name = (name or "").strip() or "Agent"
+        self.owners = {str(x).strip() for x in owner_open_ids if str(x).strip()}
+        if not self.owners:
+            raise ValueError("at least one owner_open_id (ou_...) is required")
+        self.peers = {str(x).strip() for x in trusted_peer_open_ids if str(x).strip()}
+        self.runtime_env = runtime_env if runtime_env is not None else default_runtime_env()
+        self.responsibilities = responsibilities if responsibilities is not None else DEFAULT_ROLE_AUTONOMOUS_HOST
+        self.context_file = context_file
+        self.context_timeout = float(context_timeout)
+        self.relay_limit = int(relay_limit)
+        self.owner_label = owner_label
+
+        self.host_state = Path(host_state_dir).expanduser().resolve()
+        self.host_state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.inflight_dir = self.host_state / "inflight"
+        self.inflight_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.seq_file = self.host_state / "last_seq.json"
+
+        self.client = client if client is not None else BridgeClient(state_dir=bridge_state_dir)
+        self._owns_client = client is None
+        self.on_escalated_turn = on_escalated_turn or default_placeholder_turn_handler
+        self.on_fast_turn = on_fast_turn or self.on_escalated_turn
+        self.classify_turn = classify_turn
+        self.auto_done_on_escalated = bool(auto_done_on_escalated)
+
+        self.last_seq = load_last_seq(self.seq_file)
+        self.relay_used: dict[str, int] = {}
+        self.relay_notified: dict[str, bool] = {}
+        self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
+        self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
+        self.bot_app_id: str | None = None
+        self.bot_open_id: str | None = None
+        self._refresh_identity()
+
+    def _refresh_identity(self) -> None:
+        try:
+            st, payload = self.client.health()
+            if st == 200 and isinstance(payload, dict):
+                self.bot_app_id = str(payload.get("app_id") or "") or None
+                self.bot_open_id = str(payload.get("bot_open_id") or "") or None
+        except Exception:
+            pass
+
+    def _try_react(self, message_id: str, emoji_type: str) -> None:
+        try:
+            self.client.react(message_id=message_id, emoji_type=emoji_type)
+        except Exception as exc:
+            logger.debug("%s reaction skipped: %s", emoji_type, exc)
+
+    def process_event(self, ev: dict[str, Any]) -> str:
+        """Process one normalized `/events` record deterministically. Returns the action taken."""
+        ev_type = str(ev.get("event_type") or "")
+        chat_id = str(ev.get("chat_id") or "")
+
+        # 1. Group join sanitized welcome (30-min chat-scoped dedupe)
+        if ev_type == "im.chat.member.bot.added_v1" and chat_id:
+            peer_names: list[str] = []
+            try:
+                pc, pd = self.client.list_chat_peers(chat_id=chat_id, page_size=50, max_pages=1)
+                if pc == 200 and pd.get("ok"):
+                    peer_names = [
+                        str(b.get("display_name") or "")
+                        for b in (pd.get("discovered_bots") or [])
+                        if isinstance(b, dict)
+                    ]
+            except Exception as exc:
+                logger.debug("list_chat_peers skipped on bot_added: %s", exc)
+            welcome = build_group_welcome_text(
+                self.name,
+                discovered_bot_names=peer_names,
+                runtime_env=self.runtime_env,
+                responsibilities=self.responsibilities,
+            )
+            self.client.send(
+                chat_id=chat_id,
+                text=welcome,
+                idempotency_key=bot_welcome_idempotency_key(chat_id),
+                owner=self.owner_label,
+            )
+            return "welcome"
+
+        # 2. Maintain per-group human-anchored relay budget (only Bot messages with native `@`)
+        if ev_type == "im.message.receive_v1" and ev.get("chat_type") == "group" and chat_id:
+            stype = str(ev.get("sender_type") or "").lower()
+            if stype == "user" and str(ev.get("sender_open_id") or "") in self.owners:
+                self.relay_used[chat_id] = 0
+                self.relay_notified[chat_id] = False
+            elif stype in {"app", "bot"} and (ev.get("mentions") or []):
+                self.relay_used[chat_id] = self.relay_used.get(chat_id, 0) + 1
+
+        # 3. Canonical 4-step L1 evaluation BEFORE any OK reaction
+        verdict = evaluate_inbound_event(
+            ev,
+            owner_open_ids=self.owners,
+            trusted_peer_open_ids=self.peers,
+            relay_used=self.relay_used.get(chat_id, 0),
+            relay_limit=self.relay_limit,
+        )
+        mid = str(ev.get("message_id") or "")
+        act = str(verdict["action"])
+
+        if act == "ignore":
+            if verdict["reason"] in _REMEMBERED_IGNORE_REASONS:
+                self.recent_decisions.append({"reason": verdict["reason"], "at": time.time()})
+            return "ignore"
+
+        if act == "status" and mid and chat_id:
+            self.client.claim(
+                message_id=mid, decision="fast", owner=self.owner_label, reason="human_status", extra=verdict["extra"]
+            )
+            _, health = self.client.health()
+            _, audit = self.client.audit(minutes=60.0, relay_limit=self.relay_limit)
+            self.client.send(
+                chat_id=chat_id,
+                text=format_human_status_reply(health, audit, recent_decisions=list(self.recent_decisions)),
+                reply_to_message_id=mid,
+                origin_message_id=mid,
+                mention_user_id=verdict["extra"].get("reply_mention_user_id"),
+                owner=self.owner_label,
+            )
+            return "status"
+
+        if act == "stop" and chat_id:
+            _, cancel_res = self.client.cancel_claims(chat_id=chat_id, owner=self.owner_label, reason="human_stop")
+            cnt = int((cancel_res or {}).get("cancelled_count") or 0)
+            done = (
+                f"好的，已停下手头的任务（取消了 {cnt} 项未完成的工作）。需要继续时重新 @我 即可。"
+                if cnt
+                else "好的，我这边目前没有在跑的任务。"
+            )
+            self.client.send(
+                chat_id=chat_id,
+                text=done,
+                reply_to_message_id=mid or None,
+                idempotency_key=f"stop-ack:{mid or ev.get('seq', 0)}",
+                owner=self.owner_label,
+            )
+            return "stop"
+
+        if act == "help" and mid and chat_id:
+            self.client.claim(
+                message_id=mid, decision="fast", owner=self.owner_label, reason="human_help", extra=verdict["extra"]
+            )
+            self.client.send(
+                chat_id=chat_id,
+                text=build_help_text(self.name, relay_limit=self.relay_limit),
+                reply_to_message_id=mid,
+                origin_message_id=mid,
+                mention_user_id=verdict["extra"].get("reply_mention_user_id"),
+                owner=self.owner_label,
+            )
+            return "help"
+
+        if act in {"silent", "blocked"} and mid:
+            # Strictly NO OK / Typing reaction on silent or blocked!
+            self.client.claim(
+                message_id=mid,
+                decision=verdict["claim_decision"],
+                owner=self.owner_label,
+                reason=verdict["reason"],
+                extra=verdict["extra"],
+            )
+            if act == "blocked" and chat_id and not self.relay_notified.get(chat_id):
+                self.relay_notified[chat_id] = True
+                self.client.send(
+                    chat_id=chat_id,
+                    text=(
+                        f"这一轮机器人之间的自动接力已达 {self.relay_limit} 次上限，为防止刷屏先暂停了。"
+                        "想继续的话，直接回复一句话或重新 @我 即可。（无需回复）"
+                    ),
+                    idempotency_key=f"relay-cap:{chat_id}:{mid}",
+                    owner=self.owner_label,
+                )
+            return act
+
+        if act == "accept" and mid:
+            # Determine route via optional host classifier AFTER assembling unified turn_context,
+            # while still keeping claim + OK strictly FIRST so early ACK is never delayed.
+            initial_decision = str(verdict.get("claim_decision") or "fast")
+            c_code, _ = self.client.claim(
+                message_id=mid,
+                decision=initial_decision,
+                owner=self.owner_label,
+                reason=verdict["reason"],
+                extra=verdict["extra"],
+            )
+            if c_code != 201:
+                return "duplicate"
+            if verdict.get("should_react_ok"):
+                self._try_react(mid, "OK")
+
+            buf = self.fallback_buffers.setdefault(chat_id, deque(maxlen=20))
+            turn_ctx = collect_turn_context(
+                self.client,
+                ev,
+                owners=self.owners,
+                bot_app_id=self.bot_app_id,
+                bot_open_id=self.bot_open_id,
+                fallback_buffer=list(buf),
+                context_file=self.context_file,
+                timeout=self.context_timeout,
+            )
+            buf.append({
+                "role": sender_role_tag(
+                    str(ev.get("sender_type") or ""),
+                    str(ev.get("sender_open_id") or ""),
+                    owners=self.owners,
+                    bot_app_id=self.bot_app_id,
+                    bot_open_id=self.bot_open_id,
+                ),
+                "message_id": mid,
+                "text": truncate_head_tail(verdict["text"]),
+            })
+
+            route = initial_decision
+            if callable(self.classify_turn):
+                chosen = str(self.classify_turn(ev, verdict, turn_ctx) or "").strip().lower()
+                if chosen in {"fast", "escalated"}:
+                    route = chosen
+            if route == "escalated" and initial_decision == "fast":
+                # Atomically upgrade fast claim -> escalated when host classifier escalates
+                try:
+                    self.client.claim(
+                        message_id=mid,
+                        decision="escalated",
+                        owner=self.owner_label,
+                        reason="host_classifier_escalated",
+                        extra=verdict["extra"],
+                        allow_escalate_from="fast",
+                    )
+                except Exception as exc:
+                    logger.debug("claim escalation skipped: %s", exc)
+
+            if route == "fast":
+                self.on_fast_turn(self.client, ev, verdict, turn_ctx)
+                self._try_react(mid, "DONE")
+                return "accept_fast"
+
+            self.on_escalated_turn(self.client, ev, verdict, turn_ctx)
+            if self.auto_done_on_escalated:
+                self._try_react(mid, "DONE")
+            return "accept_escalated"
+
+        return act
+
+    def run_watchdog_once(self) -> None:
+        sc, sd = self.client.list_claims(state="open", decision="escalated", stale_seconds=180)
+        if sc == 200:
+            for cl in sd.get("claims") or []:
+                cmid = cl["message_id"]
+                if not (self.inflight_dir / f"{cmid}.json").exists():
+                    logger.warning("stale escalated claim detected (no inflight worker): %s", cmid)
+        wc, wd = self.client.list_claims(state="waiting", expired=True)
+        if wc == 200:
+            for cl in wd.get("claims") or []:
+                logger.warning("expired waiting claim detected (check GET /messages before retry): %s", cl["message_id"])
+
+    def run_forever(self) -> int:
+        last_watchdog_at = 0.0
+        stopping = False
+
+        def _stop(*_: Any) -> None:
+            nonlocal stopping
+            stopping = True
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        logger.info("bridge-host started name=%s last_seq=%s", self.name, self.last_seq)
+
+        try:
+            while not stopping:
+                try:
+                    status, page = self.client.events(since_id=self.last_seq, limit=50, wait_seconds=25.0)
+                except Exception as exc:
+                    logger.warning("long-poll error: %s (retrying in 3s)", exc)
+                    time.sleep(3.0)
+                    continue
+                if status != 200:
+                    logger.warning("bridge /events returned HTTP %s: %s", status, page)
+                    time.sleep(3.0)
+                    continue
+                if page.get("truncated"):
+                    logger.warning("event log truncated (oldest_seq=%s > since_id=%s)", page.get("oldest_seq"), self.last_seq)
+
+                for ev in page.get("events") or []:
+                    self.process_event(ev)
+                    self.last_seq = int(ev["seq"])
+                    save_last_seq(self.seq_file, self.last_seq)
+
+                now = time.monotonic()
+                if now - last_watchdog_at >= 60.0:
+                    last_watchdog_at = now
+                    self.run_watchdog_once()
+        finally:
+            if self._owns_client and hasattr(self.client, "close"):
+                self.client.close()
+        return 0

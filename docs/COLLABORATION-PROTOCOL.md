@@ -69,8 +69,8 @@
    - 禁止在纯文本里手打 `@BotName` 冒充原生 `@`（对方收不到有效 mention）。
    - 回复正文若已在消息头部带原生 `@目标`，正文中不再重复冗余的 `@目标` 前缀（例如避免出现 `@Muse 结果：@Muse ...`）。
 
-3. **表情回执轨迹（Ack & Status Trail）**
-   - **接单必贴 `OK`**：收到有效任务并确认受理后，第一时间给该条触发消息添加飞书表情 `OK`。
+3. **表情回执轨迹（Ack & Status Trail）与单一表情责任方原则**
+   - **接单必有唯一回执（Single Reaction Owner）**：收到有效任务并确认受理后，第一时间给该条触发消息贴接单表情（默认 `OK`；若外部框架原生已自动贴 `Typing`/`OnIt` 如 Hermes 默认 `FEISHU_REACTIONS=true`，则由框架原生作为唯一表情责任方，**严禁再外挂插件叠贴第二枚 `OK` 导致表情混乱**；仅在显式关闭框架原生表情时才由插件接管贴 `OK`）。
    - **可视化累加轨迹**：推荐按阶段累加表情（只增不删，不重复贴同类型表情）：
      - `OK`：已接单
      - `Typing`：执行中
@@ -221,8 +221,8 @@
      - OpenClaw 默认 `renderMode: "auto"`（含代码块/表格时发 `interactive` 卡片）或 `renderMode: "card"`。`feishu-at` 网关已支持解析入站 `interactive` 卡片正文以接收 OpenClaw 的引用回报；**但**飞书交互卡片内的 `<at>` 无法可靠触发下游 Bot 的 `mentions[]` 事件，因此 OpenClaw 主动向同伴发起原生 `@` 派发时，应切用 `renderMode: "raw"` 或通过飞书原生 `text`/`post` API/Skill 发送。
      - **严禁使用流式 CardKit 卡片发送 L1 终态回报**：飞书 `im.message.receive_v1` 仅在流式卡片创建瞬间触发一次（此时正文常为空或“思考中”），后续 CardKit patch 更新不会重推事件；L1 同伴回报应使用非流式完整消息。
    - **Hermes `post(md)` 陷阱**：Hermes 原生 `FeishuAdapter.send()` 会把带 Markdown 语法的消息转成 `msg_type="post"` 的 `{"tag": "md"}` 块而不生成原生 `{"tag": "at"}` 元素；向同伴发送原生 `@` 必须通过飞书 REST API 或专用协作 Skill。
-4. **表情回应（Reaction）语义兼容**：
-   - 接单回执：`feishu-at` 同时将同伴 Bot 贴出的 `OK`、`Typing` 与 `OnIt` 表情视为受理 ACK（兼容 Hermes 默认贴 `Typing` 与 OpenClaw 贴 `Typing`/`OnIt` 的行为），防止长任务被误判未接单超时。
+4. **表情回应（Reaction）语义兼容与单一责任方**：
+   - 接单回执：`feishu-at` 同时将同伴 Bot 贴出的 `OK`、`Typing` 与 `OnIt` 表情视为受理 ACK。对 Hermes 推荐保持 `FEISHU_REACTIONS=true`（保留原生 `Typing` 接单 + `CrossMark` 失败标记），**L1 插件不叠贴 `OK`**；仅当显式设 `FEISHU_REACTIONS=false` 时才由插件贴 `OK`（严禁双贴）。
    - 人类表情误唤醒：Hermes 会把**人类**给 Hermes 消息点的任意表情回应（如 👍 / 👌）当成合成用户输入（`reaction:added:...`）直接触发一轮新回复；协作群内若无意唤醒 Hermes，避免随手给其消息贴表情。
 5. **审批人与多 `@` 能力边界**：
    - 接收端支持圆桌多 `@` 时必须在宿主机层禁止再二次派发给同批同伴；不支持多 `@` 的外部节点应在编排侧使用单 `@` 派发。

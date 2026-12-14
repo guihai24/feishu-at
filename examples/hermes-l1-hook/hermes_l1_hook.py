@@ -214,8 +214,15 @@ def transform_llm_output(
 
 
 def pre_llm_call(platform: str | None = None, session_id: str | None = None, **_: Any) -> None:
-    """Seam 3 (OK reaction): runs only after Seam 1 accepted the inbound message."""
+    """Seam 3 (Single Reaction Owner): post `OK` ONLY when Hermes native reactions are disabled.
+
+    Hermes Feishu adapter natively posts `Typing` (inbound ACK) and `CrossMark` (failure) when
+    `FEISHU_REACTIONS` is unset or `true`. Stacking an extra `OK` on top causes duplicate/mixed
+    reactions across Hermes instances. Only post `OK` here when `FEISHU_REACTIONS=false`.
+    """
     if platform != "feishu" or not session_id:
+        return None
+    if _env("FEISHU_REACTIONS").lower() not in {"false", "0", "no", "off"}:
         return None
     threading.Thread(target=_react_last_inbound, args=(session_id, "OK"), daemon=True).start()
     return None
