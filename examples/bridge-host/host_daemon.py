@@ -61,9 +61,8 @@ def run_host_loop(args: argparse.Namespace) -> int:
         context_file=args.context_file,
         context_timeout=args.context_timeout,
         relay_limit=args.relay_limit,
-        on_fast_turn=handle_accepted_task,
-        on_escalated_turn=handle_accepted_task,
-        auto_done_on_escalated=True,
+        on_turn=handle_accepted_task,
+        auto_done=True,
     )
     return rt.run_forever()
 

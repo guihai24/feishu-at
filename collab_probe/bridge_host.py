@@ -6,12 +6,12 @@ autonomous host nodes share identical deterministic plumbing and receive upgrade
 
   1. Long-Poll `GET /events?since_id=&wait_seconds=25` with persisted `last_seq`
   2. Strict 4-step inbound evaluation (`stale`/auth -> stop/help/status/silence/budget -> claim -> OK)
-  3. Unified deterministic `collect_turn_context()` (`GET /messages?page_size=10` + `parent_id` +
-     optional `recent_work.jsonl`, fail-open under 2s, head-tail truncation, sender role tags)
-     injected into BOTH `on_fast_turn` and `on_escalated_turn` — structurally preventing
-     fast-path context amnesia on short follow-ups and progress queries
-  4. Pluggable `classify_turn(event, verdict, turn_context) -> "fast" | "escalated"` escape hatch
-     so hosts own their business routing while the runtime owns context, claims, and `OK -> DONE`
+  3. Single-channel default (`on_turn`) with deterministic `collect_turn_context()`
+     (`GET /messages?page_size=10` + `parent_id` + optional `recent_work.jsonl`, fail-open under 2s,
+     head-tail truncation, sender role tags) — every accepted turn handled by the host itself
+  4. Optional opt-in `on_fast_turn` + `classify_turn` (disabled by default; if enabled, both paths
+     still receive the exact same `turn_context`, and the host assumes the cost of separate model
+     credentials and dual-path consistency)
   5. Sanitized cross-host group welcome (`runtime_env` + `responsibilities`), human `状态`/`停止`/`帮助`,
      and 60s stale-claim / expired-waiting watchdog.
 """
@@ -240,15 +240,15 @@ def default_placeholder_turn_handler(
 
 
 class BridgeHostRuntime:
-    """Single-source L1 host runtime with unified dual-path context pre-injection.
+    """Single-source L1 host runtime (single-channel by default, with unified context pre-injection).
 
-    Hosts plug in business callbacks (`on_escalated_turn`, optional `on_fast_turn`, optional
-    `classify_turn`) while this runtime enforces:
-      - 4-step inbound order (`stale`/auth -> stop/help/status/silence/budget -> claim -> OK)
-      - Unified `collect_turn_context()` delivered to BOTH fast and escalated handlers
-      - `OK` posted BEFORE context fetch; `DONE` posted after fast handler returns
-      - Sanitized group welcome (`runtime_env` + `responsibilities`), human `状态`/`停止`/`帮助`,
-        and periodic 180s stale / expired waiting watchdog.
+    Default single-channel mode: pass `on_turn` (or legacy alias `on_escalated_turn`) so the host
+    handles every accepted message itself using its own model/quota and receives deterministic
+    `turn_context` (`recent_messages` + `quoted_parent` + `recent_work`).
+
+    Optional dual-path mode (explicitly opt-in, disabled by default): pass BOTH `on_fast_turn`
+    and `classify_turn` ONLY if the host intentionally maintains its own separate fast model;
+    both callbacks still receive the exact same `turn_context`.
     """
 
     def __init__(
@@ -264,9 +264,11 @@ class BridgeHostRuntime:
         context_file: str | Path | None = None,
         context_timeout: float = DEFAULT_CONTEXT_TIMEOUT,
         relay_limit: int = DEFAULT_RELAY_LIMIT,
+        on_turn: TurnHandler | None = None,
         on_escalated_turn: TurnHandler | None = None,
         on_fast_turn: TurnHandler | None = None,
         classify_turn: TurnClassifier | None = None,
+        auto_done: bool = False,
         auto_done_on_escalated: bool = False,
         client: Any | None = None,
         owner_label: str = "bridge-host",
@@ -291,10 +293,14 @@ class BridgeHostRuntime:
 
         self.client = client if client is not None else BridgeClient(state_dir=bridge_state_dir)
         self._owns_client = client is None
-        self.on_escalated_turn = on_escalated_turn or default_placeholder_turn_handler
-        self.on_fast_turn = on_fast_turn or self.on_escalated_turn
+        primary = on_turn or on_escalated_turn or default_placeholder_turn_handler
+        self.on_turn = primary
+        self.on_escalated_turn = primary
+        # Fast path is explicitly opt-in (None by default -> single-channel mode).
+        self.on_fast_turn = on_fast_turn
         self.classify_turn = classify_turn
-        self.auto_done_on_escalated = bool(auto_done_on_escalated)
+        self.auto_done = bool(auto_done or auto_done_on_escalated)
+        self.auto_done_on_escalated = self.auto_done
 
         self.last_seq = load_last_seq(self.seq_file)
         self.relay_used: dict[str, int] = {}
@@ -447,9 +453,10 @@ class BridgeHostRuntime:
             return act
 
         if act == "accept" and mid:
-            # Determine route via optional host classifier AFTER assembling unified turn_context,
-            # while still keeping claim + OK strictly FIRST so early ACK is never delayed.
-            initial_decision = str(verdict.get("claim_decision") or "fast")
+            # Single-channel default: unless `on_fast_turn` was explicitly opted in, route ALL
+            # accepted turns to `on_turn` (with claim decision `escalated` so 180s watchdog covers it).
+            dual_path_enabled = callable(self.on_fast_turn)
+            initial_decision = str(verdict.get("claim_decision") or "escalated") if dual_path_enabled else "escalated"
             c_code, _ = self.client.claim(
                 message_id=mid,
                 decision=initial_decision,
@@ -485,13 +492,18 @@ class BridgeHostRuntime:
                 "text": truncate_head_tail(verdict["text"]),
             })
 
+            if not dual_path_enabled:
+                self.on_turn(self.client, ev, verdict, turn_ctx)
+                if self.auto_done:
+                    self._try_react(mid, "DONE")
+                return "accept"
+
             route = initial_decision
             if callable(self.classify_turn):
                 chosen = str(self.classify_turn(ev, verdict, turn_ctx) or "").strip().lower()
                 if chosen in {"fast", "escalated"}:
                     route = chosen
             if route == "escalated" and initial_decision == "fast":
-                # Atomically upgrade fast claim -> escalated when host classifier escalates
                 try:
                     self.client.claim(
                         message_id=mid,
@@ -505,12 +517,13 @@ class BridgeHostRuntime:
                     logger.debug("claim escalation skipped: %s", exc)
 
             if route == "fast":
+                assert self.on_fast_turn is not None
                 self.on_fast_turn(self.client, ev, verdict, turn_ctx)
                 self._try_react(mid, "DONE")
                 return "accept_fast"
 
-            self.on_escalated_turn(self.client, ev, verdict, turn_ctx)
-            if self.auto_done_on_escalated:
+            self.on_turn(self.client, ev, verdict, turn_ctx)
+            if self.auto_done:
                 self._try_react(mid, "DONE")
             return "accept_escalated"
 

@@ -163,3 +163,39 @@ def test_dual_path_runtime_injects_same_context_into_fast_and_escalated_short_tu
     assert act4 == "stop"
     assert "认领" not in client.sent[-1]["text"]
     assert "停下手头的任务" in client.sent[-1]["text"]
+
+
+def test_single_channel_default_mode_disables_fast_path_and_routes_all_to_on_turn(tmp_path):
+    """By default (`on_fast_turn=None`), BridgeHostRuntime runs in single-channel mode:
+    all accepted messages go to `on_turn` with full `turn_context` and `escalated` claim.
+    """
+    claims: list[dict] = []
+    seen: list[dict] = []
+
+    class MiniClient:
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_self", "bot_open_id": "ou_self"}
+
+        def claim(self, **kw):
+            claims.append(kw)
+            return 201, {"ok": True}
+
+        def react(self, **_):
+            return 200, {"ok": True}
+
+        def list_messages(self, **_):
+            return 200, {"ok": True, "items": []}
+
+    rt = BridgeHostRuntime(
+        name="Muse-1",
+        host_state_dir=tmp_path / "st",
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: seen.append({"text": v["text"], "ctx": ctx}),
+        auto_done=True,
+        client=MiniClient(),
+    )
+    assert rt.on_fast_turn is None
+    act = rt.process_event(_make_dm_event("om_single", "今天几号", seq=1))
+    assert act == "accept"
+    assert len(seen) == 1 and seen[0]["text"] == "今天几号"
+    assert claims[0]["decision"] == "escalated"
