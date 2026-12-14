@@ -184,6 +184,89 @@ def test_status_query_matcher_and_human_status_reply():
     assert humanize_decision_reason("totally_unknown")[0]
 
 
+def test_strip_reply_quote_prefix_single_nested_sequential_and_anti_false_positive():
+    from collab_probe.l1_rules import strip_reply_quote_prefix
+
+    long_quote = "这是一段长达数百字的原回答内容。" * 40
+    quoted_ack = f'[Replying to: "{long_quote}"]\n\n收到，谢谢，无需回复'
+    assert strip_reply_quote_prefix(quoted_ack) == "收到，谢谢，无需回复"
+    assert is_closing_ack(quoted_ack) is True
+
+    # Nested quotes (common when peer Bots quote each other's replies)
+    nested = '[Replying to: "[Replying to: \\"inner\\"]\\n\\nouter reply"]\n\n好的，辛苦了'
+    assert strip_reply_quote_prefix(nested) == "好的，辛苦了"
+    assert is_closing_ack(nested) is True
+
+    # Sequential stacked quote prefixes + human stop command
+    stacked = '[Replying to: "msg1"]\n\n[Replying to: "msg2"]\n\n停止'
+    assert strip_reply_quote_prefix(stacked) == "停止"
+    assert is_human_stop_command(stacked) is True
+
+    # Unbalanced `[` inside truncated quote payload
+    unbalanced = '[Replying to: "see [section 1 truncated..."]\n\n收到'
+    assert strip_reply_quote_prefix(unbalanced) == "收到"
+    assert is_closing_ack(unbalanced) is True
+
+    # Reverse anti-false-positive: quoting a "无需回复" message with a real follow-up task MUST NOT silence
+    quoted_no_reply_real_task = '[Replying to: "大家好，我是同伴（已就绪，无需回复）。"]\n\n收到；请把任务 A1B2 重跑并发我'
+    assert strip_reply_quote_prefix(quoted_no_reply_real_task) == "收到；请把任务 A1B2 重跑并发我"
+    assert is_closing_ack(quoted_no_reply_real_task) is False
+
+    # Inline mention of `[Replying to:` in the middle of a task must NOT be stripped
+    inline_task = '帮我查一下 [Replying to: "foo"] 这个前缀的解析逻辑'
+    assert strip_reply_quote_prefix(inline_task) == inline_task
+
+
+def test_hermes_l1_hook_reference_seams(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    hook_path = Path(__file__).resolve().parents[1] / "examples" / "hermes-l1-hook" / "hermes_l1_hook.py"
+    spec = importlib.util.spec_from_file_location("hermes_l1_hook_ref", hook_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    def _ev(text: str, *, chat_type: str = "group", mid: str = "om_1", sender_oid: str = "ou_peer1"):
+        return SimpleNamespace(
+            internal=False,
+            text=text,
+            message_id=mid,
+            sender_open_id=sender_oid,
+            reply_expected=True,
+            source=SimpleNamespace(platform=SimpleNamespace(value="feishu"), chat_type=chat_type, chat_id="oc_g1"),
+        )
+
+    # 1. Quoted closing ack -> skip
+    assert mod.pre_gateway_dispatch(_ev('[Replying to: "' + "很长的原消息" * 80 + '"]\n\n收到，谢谢，无需回复')) == {
+        "action": "skip",
+        "reason": "l1_closing_ack",
+    }
+    # 2. Bare ack & handshake -> skip
+    assert mod.pre_gateway_dispatch(_ev("收到")) == {"action": "skip", "reason": "l1_closing_ack"}
+    assert mod.pre_gateway_dispatch(_ev("大家好，我是 Muse（已就绪，无需回复）。")) == {
+        "action": "skip",
+        "reason": "l1_closing_ack",
+    }
+    # 3. Actionable directive starting with "收到" -> accept & set reply_expected=False + preserve peer sender
+    ev_task = _ev("收到；请把 A1B2 重跑并发我", mid="om_2", sender_oid="ou_peer1")
+    assert mod.pre_gateway_dispatch(ev_task) is None
+    assert ev_task.reply_expected is False
+    assert mod.ORIGIN["oc_g1"] == {"mid": "om_2", "at": "ou_peer1"}
+
+    # 4. transform_llm_output: send fail -> returns None (never swallows into [SILENT])
+    monkeypatch.setattr(mod, "_chat_of", lambda sid: "oc_g1")
+    monkeypatch.setattr(mod, "_send", lambda *a, **kw: None)
+    assert mod.transform_llm_output(response_text="结果如下", session_id="s1", platform="feishu") is None
+
+    # 5. transform_llm_output: send succeeds -> returns [SILENT]
+    mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner"}
+    monkeypatch.setattr(mod, "_send", lambda *a, **kw: "om_sent_3")
+    assert mod.transform_llm_output(response_text="结果如下", session_id="s2", platform="feishu") == "[SILENT]"
+
+
+
 def test_evaluate_inbound_strict_4_step_order():
     owners = frozenset({SYNTHETIC_OWNER_OPEN_ID})
     peers = frozenset({SYNTHETIC_PEER_OPEN_ID})

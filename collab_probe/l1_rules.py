@@ -38,8 +38,8 @@ _CLOSING_ACK_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _ACTION_REQUEST_RE = re.compile(
-    r"(?:请[你您帮查核改写给看处回转分评]|帮我|帮忙|麻烦|需要你|回复请|回给我|交给你|你来|你再|你先(?!不用|暂停|别)|你帮|能否|可以吗"
-    r"|重新评审|评审一下|评审这份|再评审|审一遍|再审|排查|分析|核查|修改|输出|给出|对比|检查|执行|进入第|下一轮|转去|总结|改下"
+    r"(?:请[你您帮把将查核改写给看处回转分评发重做补跑]|帮我|帮忙|麻烦|需要你|回复请|回给我|发给我|发我|交给你|你来|你再|你先(?!不用|暂停|别)|你帮|能否|可以吗"
+    r"|重新评审|评审一下|评审这份|再评审|审一遍|再审|重跑|再跑|排查|分析|核查|修改|输出|给出|对比|检查|执行|进入第|下一轮|转去|总结|改下"
     r"|please\b|could you\b|can you\b|reply to\b|investigate\b|review\b|check\b|fix\b|analyze\b|summarize\b)",
     re.IGNORECASE,
 )
@@ -63,6 +63,50 @@ _HELP_COMMAND_RE = re.compile(
 )
 
 _MENTION_KEY_RE = re.compile(r"@_user_\d+\s*")
+_REPLY_PREFIX_HEAD_RE = re.compile(r"^\s*\[Replying to:", re.IGNORECASE)
+_REPLY_QUOTE_CLOSE_RE = re.compile(r'"\]\s*(?:\r?\n|$)')
+_CN_REPLY_BLOCK_RE = re.compile(r"^\s*\[用户引用的原消息\]\s*\r?\n.*?\r?\n\s*\r?\n\[当前消息\]\s*\r?\n", re.DOTALL)
+
+
+def strip_reply_quote_prefix(text: str) -> str:
+    """Strip framework-injected leading reply-quote prefixes (including nested quotes).
+
+    External frameworks such as Hermes prepend `[Replying to: "<quoted>"]\\n\\n` before the
+    actual inbound message body. Stripping it first prevents long quoted ancestors from
+    defeating closing-ack / stop-command detection (and prevents a quoted `无需回复` from
+    silencing a real follow-up task).
+    """
+    cur = (text or "").lstrip()
+    for _ in range(10):
+        m_cn = _CN_REPLY_BLOCK_RE.match(cur)
+        if m_cn:
+            cur = cur[m_cn.end():].lstrip()
+            continue
+        if not _REPLY_PREFIX_HEAD_RE.match(cur):
+            break
+        # Primary pass: balanced `[...]` scan (handles nested `[Replying to: "..."]` cleanly).
+        depth = 0
+        end_idx = -1
+        for i, ch in enumerate(cur):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i + 1
+                    break
+        if end_idx != -1:
+            rest = cur[end_idx:]
+            if not rest or rest[0] in "\r\n \t":
+                cur = rest.lstrip()
+                continue
+        # Fallback for truncated quotes with unbalanced `[`: match closing `"]` before newline/EOF.
+        m_close = _REPLY_QUOTE_CLOSE_RE.search(cur)
+        if m_close:
+            cur = cur[m_close.end():].lstrip()
+            continue
+        break
+    return cur.strip()
 
 
 def extract_event_text(event: dict[str, Any]) -> str:
@@ -109,9 +153,10 @@ def extract_event_text(event: dict[str, Any]) -> str:
 def is_closing_ack(text: str) -> bool:
     """Return True if a message is a pure closing/ack/no-reply notice that MUST stay silent.
 
-    Protects actionable directives and quoted phrases (e.g. '不要被“无需回复”误杀').
+    Strips leading framework-injected reply-quote prefixes (including nested quotes) first,
+    and protects actionable directives and quoted phrases (e.g. '不要被“无需回复”误杀').
     """
-    cleaned = (text or "").strip()
+    cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
     if not cleaned:
         return True
     # A group-join handshake/welcome is ALWAYS a silent notice, no matter what peer names or
@@ -138,7 +183,7 @@ def is_closing_ack(text: str) -> bool:
 
 def is_human_stop_command(text: str) -> bool:
     """Return True ONLY for short explicit human stop commands (never matches task sentences)."""
-    cleaned = _MENTION_KEY_RE.sub("", (text or "")).strip()
+    cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
     if not cleaned or len(cleaned) > 32 or "\n" in cleaned or "?" in cleaned or "？" in cleaned:
         return False
     if _ACTION_REQUEST_RE.search(cleaned):
