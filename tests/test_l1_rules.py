@@ -234,17 +234,28 @@ def test_two_branch_closing_ack_and_pause_round_stop_routing():
     assert is_closing_ack("好的，开始吧") is False
     assert is_closing_ack("行，按你说的做") is False
 
-    # Branch B: stop phrase in last clause with span-exclusion for action check
+    # Branch B: stop phrase in final substantive clause with span-exclusion + trailing polite ACK strip
     assert is_closing_ack("收到，docs 搜索这一步要 Owner 直接授权，我转告他，你先不用继续这轮。") is True
     assert is_closing_ack("好的，先暂停本轮吧。") is True
+    assert is_closing_ack("那先到这吧，辛苦了") is True
+    assert is_closing_ack("好的，到此为止") is True
+    assert is_closing_ack("好的，这轮先到这") is True
     # Stop phrase followed by a new directive MUST NOT silence
     assert is_closing_ack("收到，暂停本轮，改跑 B 方案") is False
+    assert is_closing_ack("不用回了，但把 A1B2 的报表发我") is False
 
-    # Human "暂停本轮" -> stop (cancels claims); peer "好的，先暂停本轮吧。" -> silent (no loop)
+    # Human stop commands (including prefix + trailing polite ACK loop + non-empty guard)
     assert is_human_stop_command("暂停本轮") is True
     assert is_human_stop_command("到此为止") is True
     assert is_human_stop_command("这轮先到这") is True
+    assert is_human_stop_command("暂停本轮，谢谢") is True
+    assert is_human_stop_command("先暂停本轮吧，辛苦了") is True
+    assert is_human_stop_command("收到，暂停本轮") is True
+    assert is_human_stop_command("收到，暂停本轮，谢谢，辛苦了") is True
     assert is_human_stop_command("收到，暂停本轮，改跑 B 方案") is False
+    # Non-empty guard: pure ACK-only message stays ack=True, stop=False without raising
+    assert is_closing_ack("谢谢，辛苦了") is True
+    assert is_human_stop_command("谢谢，辛苦了") is False
 
     raw_human_pause = {
         "header": {"event_type": "im.message.receive_v1", "app_id": "cli_test"},
@@ -352,6 +363,15 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner", "ts": mod.time.monotonic()}
     monkeypatch.setattr(mod, "_send", lambda *a, **kw: "om_sent_3")
     assert mod.transform_llm_output(response_text="结果如下", session_id="s2", platform="feishu") == "[SILENT]"
+
+    # 7. _extract_sender_open_id: lark SDK object raw_message + non-ou_ tenant user_id -> peer ou_ (NOT owner)
+    monkeypatch.setenv("FEISHU_OWNER_OPEN_ID", "ou_owner_fallback")
+    lark_obj_raw = SimpleNamespace(
+        event=SimpleNamespace(sender=SimpleNamespace(sender_id=SimpleNamespace(open_id="ou_peer_bot_real")))
+    )
+    ev_lark = _ev("请核查这份日志", mid="om_4", user_id="12345678", raw_message=lark_obj_raw)
+    assert mod.pre_gateway_dispatch(ev_lark) is None
+    assert mod.ORIGIN["oc_g1"]["at"] == "ou_peer_bot_real"
 
 
 

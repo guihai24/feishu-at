@@ -29,8 +29,9 @@ _STANDALONE_NO_REPLY_RE = re.compile(
     r"^(?:本消息|此消息|通知|提示)?(?:无需回复|不用回复|不需要回复|无需开展额外任务|有需要再找你|no reply needed)[。！!.\s]*$",
     re.IGNORECASE,
 )
+_SHARED_WRAPUP_PHRASES = r"(?:先暂停本轮|暂停本轮|这轮先到这|先到这|到此为止|不用回了|先这样)"
 _CLOSING_STOP_PHRASE_RE = re.compile(
-    r"(?:无需回复|不用回复|不需要回复|有需要再找你|先不用继续|不用继续这轮|暂不继续|先暂停本轮|暂停本轮|no reply needed)",
+    rf"(?:无需回复|不用回复|不需要回复|有需要再找你|先不用继续|不用继续这轮|暂不继续|{_SHARED_WRAPUP_PHRASES}|no reply needed)",
     re.IGNORECASE,
 )
 _ACK_CLOSED_SET = frozenset({
@@ -52,13 +53,13 @@ _ACTION_REQUEST_RE = re.compile(
 # Short standalone human stop commands only (strictly anchored to avoid false positives on tasks).
 _STOP_CLAUSE = (
     r"(?:/stop|stop|cancel|abort"
-    r"|停|停吧|停下|停一下|停止|停止吧|先停|先停下|先停一下|暂停|暂停一下|暂停吧|先暂停|暂停本轮|先暂停本轮"
+    r"|停|停吧|停下|停一下|停止|停止吧|先停|先停下|先停一下|暂停|暂停一下|暂停吧|先暂停"
     r"|别数了|不要数了|不用数了|别跑了|别发了|别继续了|不要继续了|不用继续了"
     r"|不用计数了|不要计数了|停止计数|结束计数|取消|取消吧|取消任务"
-    r"|结束|结束吧|结束了|不用了|算了|可以停了|好了停吧|到此为止|先到这|这轮先到这)"
+    rf"|结束|结束吧|结束了|不用了|算了|可以停了|好了停吧|(?:{_SHARED_WRAPUP_PHRASES})吧?)"
 )
 _HUMAN_STOP_RE = re.compile(
-    rf"^(?:好了|好的|行了|先)?[\s，,。！!、~～]*{_STOP_CLAUSE}(?:[\s，,。！!、~～]+{_STOP_CLAUSE})*[\s，,。！!、~～]*$",
+    rf"^(?:好了|好的|行了|先|收到|嗯|对|ok|那)?[\s，,。！!、~～]*{_STOP_CLAUSE}(?:[\s，,。！!、~～]+{_STOP_CLAUSE})*[\s，,。！!、~～]*$",
     re.IGNORECASE,
 )
 
@@ -158,6 +159,18 @@ def extract_event_text(event: dict[str, Any]) -> str:
     return _MENTION_KEY_RE.sub("", text).strip()
 
 
+def _normalize_ack_clause(clause: str) -> str:
+    return re.sub(r"\s+", " ", clause).strip(" .!！。~～").lower()
+
+
+def _strip_trailing_ack_clauses(clauses: list[str]) -> list[str]:
+    """Strip trailing pure-ACK polite clauses (`谢谢`/`辛苦了`) while keeping >= 1 clause remaining."""
+    out = list(clauses)
+    while len(out) > 1 and _normalize_ack_clause(out[-1]) in _ACK_CLOSED_SET:
+        out.pop()
+    return out
+
+
 def is_closing_ack(text: str) -> bool:
     """Return True if a message is a pure closing/ack/no-reply notice that MUST stay silent.
 
@@ -165,10 +178,10 @@ def is_closing_ack(text: str) -> bool:
       - Branch A (strict closed-set): every punctuation-separated clause must belong to
         `_ACK_CLOSED_SET` — prevents short directives like `好的，那就按 B 方案推进` or
         `好的，开始吧` from ever being swallowed.
-      - Branch B (explicit stop phrase in last clause): allows natural-language peer wrap-ups
-        whose final clause contains `_CLOSING_STOP_PHRASE_RE` (e.g. `你先不用继续这轮`),
-        checking `_ACTION_REQUEST_RE` on the text with the stop-phrase span removed so
-        stop phrases never collide with action verbs, and rejecting `暂停本轮，改跑 B 方案`.
+      - Branch B (explicit stop phrase in final substantive clause): strips trailing pure-ACK
+        clauses (e.g. `辛苦了`/`谢谢`) while keeping >= 1 clause, then checks that the final
+        substantive clause contains `_CLOSING_STOP_PHRASE_RE` and that no `_ACTION_REQUEST_RE`
+        matches outside the stop-phrase span.
     """
     cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
     if not cleaned:
@@ -185,16 +198,13 @@ def is_closing_ack(text: str) -> bool:
         return True
     if len(cleaned) <= 140 and "\n" not in cleaned and "?" not in cleaned and "？" not in cleaned:
         # Branch A: strict closed-set over all clauses
-        clauses_a = [
-            re.sub(r"\s+", " ", p).strip(" .!！。~～").lower()
-            for p in _CLAUSE_SPLIT_A_RE.split(cleaned)
-        ]
+        clauses_a = [_normalize_ack_clause(p) for p in _CLAUSE_SPLIT_A_RE.split(cleaned)]
         clauses_a = [p for p in clauses_a if p]
         if clauses_a and all(p in _ACK_CLOSED_SET for p in clauses_a):
             return True
-        # Branch B: explicit closing stop phrase in the final clause (no quotes, no action verb outside stop span)
+        # Branch B: explicit closing stop phrase in final substantive clause (no quotes, no action verb outside stop span)
         if not any(q in cleaned for q in ('"', "“", "「", "`")):
-            clauses_b = [p.strip() for p in _CLAUSE_SPLIT_B_RE.split(cleaned) if p.strip()]
+            clauses_b = _strip_trailing_ack_clauses([p.strip() for p in _CLAUSE_SPLIT_B_RE.split(cleaned) if p.strip()])
             if clauses_b and _CLOSING_STOP_PHRASE_RE.search(clauses_b[-1]):
                 without_stop = _CLOSING_STOP_PHRASE_RE.sub("", cleaned)
                 if not _ACTION_REQUEST_RE.search(without_stop):
@@ -203,13 +213,19 @@ def is_closing_ack(text: str) -> bool:
 
 
 def is_human_stop_command(text: str) -> bool:
-    """Return True ONLY for short explicit human stop commands (never matches task sentences)."""
+    """Return True ONLY for short explicit human stop commands (never matches task sentences).
+
+    Trailing pure-ACK polite clauses (`谢谢`/`辛苦了`) are stripped via `_strip_trailing_ack_clauses`
+    so `暂停本轮，谢谢` and `收到，暂停本轮，谢谢，辛苦了` still cancel active claims.
+    """
     cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
     if not cleaned or len(cleaned) > 32 or "\n" in cleaned or "?" in cleaned or "？" in cleaned:
         return False
     if _ACTION_REQUEST_RE.search(cleaned):
         return False
-    return bool(_HUMAN_STOP_RE.fullmatch(cleaned))
+    clauses = _strip_trailing_ack_clauses([p.strip() for p in _CLAUSE_SPLIT_B_RE.split(cleaned) if p.strip()])
+    candidate = "，".join(clauses) if clauses else cleaned
+    return bool(_HUMAN_STOP_RE.fullmatch(candidate))
 
 
 def is_help_command(text: str) -> bool:

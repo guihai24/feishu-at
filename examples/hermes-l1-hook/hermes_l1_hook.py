@@ -89,18 +89,31 @@ def _take_origin(chat_id: str, *, max_age: float = ORIGIN_TTL_SECONDS) -> dict[s
     return rec
 
 
+def _get_field(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
 def _extract_sender_open_id(event: Any) -> str:
-    """Resolve app-scoped sender `ou_...` from Hermes MessageEvent (`source.user_id` -> `raw_message` -> owner)."""
+    """Resolve app-scoped sender `ou_...` from Hermes MessageEvent.
+
+    Handles both `source.user_id` (only when `ou_...`, skipping tenant employee IDs when
+    `contact:user.employee_id:readonly` is enabled) and `raw_message` in BOTH lark SDK
+    object shape (`P2ImMessageReceiveV1`) and plain `dict` shape, falling back to owner.
+    """
     src = getattr(event, "source", None)
     uid = str(getattr(src, "user_id", "") or "").strip()
     if uid.startswith("ou_"):
         return uid
     raw = getattr(event, "raw_message", None)
-    if isinstance(raw, dict):
-        ev = raw.get("event") if isinstance(raw.get("event"), dict) else raw
-        sender = ev.get("sender") if isinstance(ev, dict) else None
-        sid = sender.get("sender_id") if isinstance(sender, dict) else None
-        oid = str((sid or {}).get("open_id") or "").strip() if isinstance(sid, dict) else ""
+    if raw is not None:
+        ev = _get_field(raw, "event") or raw
+        sender = _get_field(ev, "sender")
+        sid = _get_field(sender, "sender_id")
+        oid = str(_get_field(sid, "open_id") or "").strip()
         if oid.startswith("ou_"):
             return oid
     return _env("FEISHU_OWNER_OPEN_ID")
