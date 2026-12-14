@@ -107,16 +107,25 @@ def test_builtin_commands_new_help_cwd_status_preserve_context_correctly(tmp_pat
             assert cmd in help_body
         assert len(engine.calls) == 1
 
+        def _path_variants(p: Path) -> tuple[str, ...]:
+            res = p.resolve()
+            variants = [str(res)]
+            try:
+                variants.append(f"~/{res.relative_to(Path.home().resolve())}")
+            except ValueError:
+                pass
+            return tuple(variants)
+
         # /cwd switches directory WITHOUT clearing session!
         assert ingress.ingest(dm_event("om_cwd", f"/cwd {project_dir}")) == "root"
         settle(runtime, lambda: len(sender.sent) == 3)
-        assert str(project_dir.resolve()) in sender.sent[2].content
+        assert any(v in sender.sent[2].content for v in _path_variants(project_dir))
 
         # /status reports active session & directory WITHOUT clearing session!
         assert ingress.ingest(dm_event("om_status", "/status")) == "root"
         settle(runtime, lambda: len(sender.sent) == 4)
         assert "进行中" in sender.sent[3].content
-        assert str(project_dir.resolve()) in sender.sent[3].content
+        assert any(v in sender.sent[3].content for v in _path_variants(project_dir))
 
         # Turn 2 STILL resumes thr-1 AND uses the new /cwd directory!
         assert ingress.ingest(dm_event("om_2", "暗号是什么")) == "root"

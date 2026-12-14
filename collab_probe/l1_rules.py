@@ -238,6 +238,67 @@ DEFAULT_ROLE_GATEWAY = "接收群里的 @ 任务，在本机执行并把结果�
 MAX_WELCOME_PEER_NAMES = 8
 
 _ID_LIKE_RE = re.compile(r"^(?:ou|oc|cli|om)_[0-9A-Za-z]+$")
+_SECRET_KV_RE = re.compile(
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|tenant[_-]?access[_-]?token|app[_-]?secret|token|secret|password|passwd|bearer)\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+_SECRET_TOKEN_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pou]_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?:\.[A-Za-z0-9_-]+)?)\b"
+)
+_INTERNAL_ID_INLINE_RE = re.compile(r"\b(?:ou|oc|cli|om)_[0-9A-Za-z]{6,}\b")
+_PRIVATE_URL_RE = re.compile(r"\b(?:https?|wss?|socks5?)://\S+", re.IGNORECASE)
+_IP_ADDR_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b")
+_LOCAL_HOST_RE = re.compile(r"\b[A-Za-z0-9_-]+\.local\b", re.IGNORECASE)
+_ABS_UNIX_PATH_RE = re.compile(r"(?<!\w)/(?:Users|home|root|etc|var|opt|tmp|Volumes|mnt|srv)(?:/[^\s,，。;；)）]+)*")
+_ABS_WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\[^\s,，。;；)）]+")
+
+
+def sanitize_welcome_field(
+    value: str | None,
+    *,
+    fallback: str = "",
+    max_chars: int = 80,
+) -> str:
+    """Deterministically scrub secrets, internal IDs, IPs, URLs, hostnames, and local paths.
+
+    Used on `runtime_env` and `responsibilities` before publishing a group welcome so
+    cross-host capability discovery NEVER leaks credentials or host-private paths.
+    """
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if not text:
+        return fallback
+    for pat in (
+        _SECRET_KV_RE,
+        _SECRET_TOKEN_RE,
+        _INTERNAL_ID_INLINE_RE,
+        _PRIVATE_URL_RE,
+        _IP_ADDR_RE,
+        _LOCAL_HOST_RE,
+        _ABS_UNIX_PATH_RE,
+        _ABS_WIN_PATH_RE,
+    ):
+        text = pat.sub("", text)
+    text = re.sub(r"\s+", " ", text).strip(" ·,，;；:：-—|/\\")
+    if not text:
+        return fallback
+    return text[: max(1, int(max_chars))].strip()
+
+
+def truncate_head_tail(
+    text: str,
+    *,
+    max_chars: int = 480,
+    head_chars: int = 220,
+    tail_chars: int = 220,
+) -> str:
+    """Keep both the opening topic AND the closing question when shortening long context messages."""
+    raw = (text or "").strip()
+    if len(raw) <= max_chars:
+        return raw
+    h = max(1, min(int(head_chars), max_chars // 2))
+    t = max(1, min(int(tail_chars), max_chars - h))
+    omitted = max(0, len(raw) - h - t)
+    return f"{raw[:h].rstrip()}\n...(省略中间 {omitted} 字)...\n{raw[-t:].lstrip()}"
 
 
 def _clean_peer_names(names: Iterable[str] | None, *, exclude: str = "", limit: int = MAX_WELCOME_PEER_NAMES) -> tuple[list[str], int]:
@@ -260,28 +321,35 @@ def build_group_welcome_text(
     discovered_bot_names: Iterable[str] | None = None,
     discovered_bot_count: int | None = None,
     human_count: int | None = None,
+    runtime_env: str | None = None,
+    responsibilities: str | None = None,
     role: str | None = None,
     capabilities: str | None = None,
     trusted_only: bool = True,
     team_command_hint: bool = False,
     max_names: int = MAX_WELCOME_PEER_NAMES,
 ) -> str:
-    """Build a plain-language group welcome (<= 8 lines, no jargon, no internal IDs).
+    """Build a plain-language group welcome (<= 8 lines, no jargon, no secrets/paths/IDs).
 
-    Layout: who I am -> what I am good at -> which peers I already know (by NAME) -> 3 ways to use me.
-    The first line always matches `BOT_HANDSHAKE_RE`, and `is_closing_ack()` treats any text that
-    starts with it as silent, so peer bots never answer a welcome.
+    When `runtime_env` is supplied (e.g. `Hermes · Linux 云服务器`, `Codex · macOS 本地`),
+    emits both `运行环境` and `负责业务` so peer Agents across hosts can divide labor without
+    a shared disk. All free-text fields pass through `sanitize_welcome_field()`.
 
-    `human_count` / `discovered_bot_count` are accepted only for backward compatibility: counts are
-    used when no names are known; names always win.
+    The first line always matches `BOT_HANDSHAKE_RE`, and `is_closing_ack()` treats any text
+    that starts with it as silent, so peer bots never answer a welcome.
     """
-    label = (bot_name or "").strip() or "Agent"
-    job = (role or capabilities or "").strip() or DEFAULT_ROLE_AUTONOMOUS_HOST
-    job = re.sub(r"\s+", " ", job)[:80]
-    lines = [f"大家好，我是 {label}（已就绪，无需回复）。"]
+    label = sanitize_welcome_field(bot_name, fallback="Agent", max_chars=48)
+    raw_job = responsibilities if responsibilities is not None else (role or capabilities)
+    job = sanitize_welcome_field(raw_job, fallback=DEFAULT_ROLE_AUTONOMOUS_HOST, max_chars=80)
+    safe_env = sanitize_welcome_field(runtime_env, fallback="", max_chars=48) if runtime_env else ""
 
+    lines = [f"大家好，我是 {label}（已就绪，无需回复）。"]
     scope = "（仅响应主人与已确认的同伴）" if trusted_only else ""
-    lines.append(f"- 我擅长：{job}{scope}")
+    if safe_env:
+        lines.append(f"- 运行环境：{safe_env}{scope}")
+        lines.append(f"- 负责业务：{job}")
+    else:
+        lines.append(f"- 我擅长：{job}{scope}")
 
     names, extra = _clean_peer_names(discovered_bot_names, exclude=label, limit=max_names)
     join_hint = (

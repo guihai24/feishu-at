@@ -374,6 +374,144 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     assert mod.ORIGIN["oc_g1"]["at"] == "ou_peer_bot_real"
 
 
+def test_welcome_runtime_env_responsibilities_and_hard_sanitization():
+    from collab_probe.l1_rules import sanitize_welcome_field, truncate_head_tail
+
+    dirty = (
+        "Hermes · Linux 云服务器 /root/.hermes/secret.env "
+        "token=abc12345 sk-proj1234567890abcdef 192.168.1.10 mybox.local "
+        "https://internal.example.com:8443/api cli_a1b2c3d4e5f6 ou_1234567890abcdef"
+    )
+    clean = sanitize_welcome_field(dirty)
+    assert "Hermes · Linux 云服务器" in clean
+    for leaked in ("/root/", "token=", "abc12345", "sk-proj", "192.168.1.10", "mybox.local", "https://", "cli_", "ou_"):
+        assert leaked not in clean
+
+    welcome = build_group_welcome_text(
+        "Ops-Hermes",
+        discovered_bot_names=["Muse-1", "Mini-Codex"],
+        runtime_env="Hermes · Linux 云服务器 10.0.0.8",
+        responsibilities="负责官网维护、服务巡检与线上日志排障 /var/log/nginx",
+    )
+    assert BOT_HANDSHAKE_RE.match(welcome) is not None
+    assert is_closing_ack(welcome) is True
+    assert len(welcome.splitlines()) <= 8
+    assert "- 运行环境：Hermes · Linux 云服务器（仅响应主人与已确认的同伴）" in welcome
+    assert "- 负责业务：负责官网维护、服务巡检与线上日志排障" in welcome
+    assert "10.0.0.8" not in welcome and "/var/log" not in welcome
+
+    # Head-tail truncation preserves both opening topic and closing question
+    long_msg = "【方案讨论】给四个产品做环境头像。" + ("中间细节说明。" * 80) + "这个改法行吗？"
+    short = truncate_head_tail(long_msg, max_chars=200, head_chars=80, tail_chars=80)
+    assert "【方案讨论】给四个产品做环境头像。" in short
+    assert "这个改法行吗？" in short
+    assert "省略中间" in short
+
+
+def test_bridge_host_collect_turn_context_live_parent_recent_work_and_fail_open(tmp_path):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    host_path = Path(__file__).resolve().parents[1] / "examples" / "bridge-host" / "host_daemon.py"
+    spec = importlib.util.spec_from_file_location("bridge_host_ref", host_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    rw = tmp_path / "recent_work.jsonl"
+    rw.write_text(
+        json.dumps({"ts": "14:38", "topic": "iMac头像", "status": "done", "summary": "定版完成"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    long_bot_q = "【设计提案】给四个产品做环境头像。" + ("细节" * 200) + "这个改法行吗？"
+
+    class FakeClient:
+        def __init__(self, *, fail: bool = False):
+            self.fail = fail
+            self.timeouts: list[float] = []
+
+        def list_messages(self, *, chat_id: str, page_size: int = 20, timeout: float = 20.0, **_):
+            self.timeouts.append(timeout)
+            if self.fail:
+                raise TimeoutError("simulated 2s timeout")
+            return 200, {
+                "ok": True,
+                "items": [
+                    # ByCreateTimeDesc: newest first
+                    {
+                        "message_id": "om_2",
+                        "msg_type": "text",
+                        "body": {"content": json.dumps({"text": "Codex和deepseek harness"})},
+                        "sender": {"sender_type": "user", "id": "ou_owner"},
+                    },
+                    {
+                        "message_id": "om_1",
+                        "msg_type": "text",
+                        "body": {"content": json.dumps({"text": long_bot_q}, ensure_ascii=False)},
+                        "sender": {"sender_type": "app", "id": "cli_self"},
+                    },
+                    {
+                        "message_id": "om_0",
+                        "msg_type": "text",
+                        "body": {"content": json.dumps({"text": "同伴参考意见"}, ensure_ascii=False)},
+                        "sender": {"sender_type": "app", "id": "cli_peer"},
+                    },
+                ],
+            }
+
+        def get_message(self, message_id: str, *, timeout: float = 15.0):
+            self.timeouts.append(timeout)
+            if self.fail:
+                raise TimeoutError("simulated timeout")
+            return 200, {
+                "ok": True,
+                "message": {
+                    "message_id": message_id,
+                    "msg_type": "text",
+                    "body": {"content": json.dumps({"text": "更早的被引用原消息"}, ensure_ascii=False)},
+                },
+            }
+
+    ev = {
+        "chat_id": "oc_dm_1",
+        "message_id": "om_2",
+        "raw": {"event": {"message": {"parent_id": "om_older_parent"}}},
+    }
+    c_ok = FakeClient(fail=False)
+    ctx = mod.collect_turn_context(
+        c_ok,
+        ev,
+        owners={"ou_owner"},
+        bot_app_id="cli_self",
+        context_file=rw,
+        timeout=2.0,
+    )
+    assert c_ok.timeouts == [2.0, 2.0]
+    assert ctx["context_incomplete"] is False
+    assert ctx["source"] == "bridge_api"
+    assert [m["role"] for m in ctx["recent_messages"]] == ["[同伴]", "[自己]", "[主人]"]
+    assert "这个改法行吗？" in ctx["recent_messages"][1]["text"]
+    assert ctx["quoted_parent"] == {"message_id": "om_older_parent", "text": "更早的被引用原消息"}
+    assert len(ctx["recent_work"]) == 1 and ctx["recent_work"][0]["topic"] == "iMac头像"
+
+    # Fail-open on timeout: marks context_incomplete=True, falls back to buffer, never raises
+    c_fail = FakeClient(fail=True)
+    ctx_fail = mod.collect_turn_context(
+        c_fail,
+        ev,
+        owners={"ou_owner"},
+        fallback_buffer=[{"role": "[主人]", "message_id": "om_buf", "text": "缓冲记录"}],
+        context_file=rw,
+        timeout=2.0,
+    )
+    assert ctx_fail["context_incomplete"] is True
+    assert ctx_fail["source"] == "fallback_buffer"
+    assert ctx_fail["recent_messages"][0]["text"] == "缓冲记录"
+    assert len(ctx_fail["recent_work"]) == 1
+
+
 
 def test_evaluate_inbound_strict_4_step_order():
     owners = frozenset({SYNTHETIC_OWNER_OPEN_ID})

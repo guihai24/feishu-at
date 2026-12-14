@@ -28,6 +28,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from collections import deque
+import platform as _platform
 from collab_probe.bridge_client import BridgeClient
 from collab_probe.l1_rules import (
     DEFAULT_RELAY_LIMIT,
@@ -36,11 +37,174 @@ from collab_probe.l1_rules import (
     build_group_welcome_text,
     build_help_text,
     evaluate_inbound_event,
+    extract_event_text,
     format_human_status_reply,
+    truncate_head_tail,
 )
 
 # Verdicts that never create a claim (so `/audit` cannot show them) but explain "why no reply".
 _REMEMBERED_IGNORE_REASONS = {"untrusted_peer_bot", "untrusted_human", "stale_event"}
+_DEFAULT_CONTEXT_TIMEOUT = 2.0
+
+
+def _default_runtime_env() -> str:
+    sys_name = _platform.system()
+    if sys_name == "Darwin":
+        return "自主宿主 · macOS 本地"
+    if sys_name == "Linux":
+        return "自主宿主 · Linux 环境"
+    return f"自主宿主 · {sys_name or '本机'}"
+
+
+def _extract_rest_message_text(item: dict[str, Any]) -> str:
+    """Extract clean readable text from a Feishu REST `/im/v1/messages` item."""
+    msg_type = str(item.get("msg_type") or item.get("message_type") or "").strip()
+    body = item.get("body") if isinstance(item.get("body"), dict) else {}
+    raw_content = body.get("content") if isinstance(body, dict) else item.get("content")
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return ""
+    fake_ev = {"event": {"message": {"message_type": msg_type, "content": raw_content}}}
+    return extract_event_text(fake_ev)
+
+
+def _sender_role_tag(
+    sender_type: str,
+    sender_id: str,
+    *,
+    owners: set[str],
+    bot_app_id: str | None = None,
+    bot_open_id: str | None = None,
+) -> str:
+    stype = (sender_type or "").strip().lower()
+    sid = (sender_id or "").strip()
+    if stype in {"app", "bot"}:
+        if (bot_app_id and sid == bot_app_id) or (bot_open_id and sid == bot_open_id):
+            return "[自己]"
+        return "[同伴]"
+    if stype == "user":
+        return "[主人]" if sid in owners else "[用户]"
+    return "[消息]"
+
+
+def _read_recent_work(context_file: str | Path | None, *, max_items: int = 10) -> list[dict[str, Any]]:
+    """Read tail lines of optional cross-channel `recent_work.jsonl` (fail-open, <5ms)."""
+    if not context_file:
+        return []
+    path = Path(context_file).expanduser()
+    if not path.is_file():
+        return []
+    items: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines()[-max_items:]:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    items.append(obj)
+            except Exception:
+                continue
+    except Exception as exc:
+        logger.debug("recent_work read skipped: %s", exc)
+    return items
+
+
+def collect_turn_context(
+    client: BridgeClient,
+    event: dict[str, Any],
+    *,
+    owners: set[str],
+    bot_app_id: str | None = None,
+    bot_open_id: str | None = None,
+    fallback_buffer: list[dict[str, Any]] | None = None,
+    context_file: str | Path | None = None,
+    page_size: int = 10,
+    timeout: float = _DEFAULT_CONTEXT_TIMEOUT,
+) -> dict[str, Any]:
+    """Deterministically assemble same-channel + quoted-parent + cross-channel context BEFORE waking a worker.
+
+    Design invariants (v0.2.2):
+      1. Runs AFTER `OK` reaction so history fetching never delays the early ACK signal.
+      2. Prefers Bridge `GET /messages?page_size=10` (sees full group context), falling back to
+         in-memory buffer only if the live fetch fails or times out.
+      3. Tags every message with sender role (`[主人]`/`[自己]`/`[同伴]`/`[用户]`), filters empty
+         noise, and uses `truncate_head_tail()` so closing questions are NEVER sliced off.
+      4. Strictly fail-open under `timeout` seconds: on any error, sets `context_incomplete=True`
+         and still wakes the worker so it can ask cautiously rather than hang or guess.
+    """
+    chat_id = str(event.get("chat_id") or "")
+    raw_msg = ((event.get("raw") or {}).get("event") or {}).get("message") or {}
+    parent_id = str(raw_msg.get("parent_id") or "").strip() if isinstance(raw_msg, dict) else ""
+
+    recent_messages: list[dict[str, Any]] = []
+    seen_mids: set[str] = set()
+    context_incomplete = False
+    source = "empty"
+
+    try:
+        status, data = client.list_messages(chat_id=chat_id, page_size=page_size, timeout=timeout)
+        if status == 200 and data.get("ok"):
+            items = list(data.get("items") or [])
+            # Feishu ByCreateTimeDesc returns newest-first -> reverse to chronological order.
+            for item in reversed(items):
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("message_id") or "").strip()
+                text = _extract_rest_message_text(item)
+                if not text:
+                    continue
+                sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+                role_tag = _sender_role_tag(
+                    str(sender.get("sender_type") or ""),
+                    str(sender.get("id") or ""),
+                    owners=owners,
+                    bot_app_id=bot_app_id,
+                    bot_open_id=bot_open_id,
+                )
+                recent_messages.append({
+                    "role": role_tag,
+                    "message_id": mid,
+                    "text": truncate_head_tail(text),
+                })
+                if mid:
+                    seen_mids.add(mid)
+            source = "bridge_api"
+        else:
+            context_incomplete = True
+    except Exception as exc:
+        logger.warning("context list_messages failed (fail-open): %s", exc)
+        context_incomplete = True
+
+    if context_incomplete and fallback_buffer:
+        for item in fallback_buffer[-page_size:]:
+            recent_messages.append(dict(item))
+            if item.get("message_id"):
+                seen_mids.add(str(item["message_id"]))
+        source = "fallback_buffer"
+
+    quoted_parent: dict[str, Any] | None = None
+    if parent_id and parent_id not in seen_mids:
+        try:
+            ps, pdata = client.get_message(parent_id, timeout=timeout)
+            if ps == 200 and pdata.get("ok"):
+                pmsg = pdata.get("message") if isinstance(pdata.get("message"), dict) else {}
+                ptext = _extract_rest_message_text(pmsg)
+                if ptext:
+                    quoted_parent = {"message_id": parent_id, "text": truncate_head_tail(ptext)}
+            else:
+                context_incomplete = True
+        except Exception as exc:
+            logger.warning("context get_message(parent_id) failed (fail-open): %s", exc)
+            context_incomplete = True
+
+    return {
+        "recent_messages": recent_messages,
+        "quoted_parent": quoted_parent,
+        "recent_work": _read_recent_work(context_file),
+        "context_incomplete": context_incomplete,
+        "source": source,
+    }
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("bridge_host")
@@ -68,8 +232,14 @@ def handle_accepted_task(
     verdict: dict[str, Any],
     *,
     inflight_dir: Path,
+    turn_context: dict[str, Any] | None = None,
 ) -> None:
     """Replace this function with your host's LLM turn / worker wakeup logic.
+
+    `turn_context` is pre-assembled deterministically by `collect_turn_context()` BEFORE waking
+    your worker (`recent_messages`, `quoted_parent`, `recent_work`, `context_incomplete`).
+    Inject it directly into your worker's initial prompt/payload so short follow-ups (e.g.
+    "再加上 X 和 Y") never suffer turn amnesia.
 
     Tips for real autonomous hosts (e.g. Meta Muse):
       - Write `inflight_dir / f"{message_id}.json"` before waking your worker and remove it on exit,
@@ -79,6 +249,7 @@ def handle_accepted_task(
       - When delivering the final answer, pass `origin_message_id=human_origin_mid` on `POST /send`
         (auto-completes the claim and deduplicates via deterministic `uuid5`).
     """
+    _ = turn_context  # Pass into your real worker prompt/payload
     mid = str(event["message_id"])
     chat_id = str(event["chat_id"])
     mention = verdict["extra"].get("reply_mention_user_id")
@@ -116,6 +287,10 @@ def run_host_loop(args: argparse.Namespace) -> int:
     relay_used: dict[str, int] = {}
     relay_notified: dict[str, bool] = {}
     recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
+    fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
+    h_status, h_payload = client.health()
+    bot_app_id = str(h_payload.get("app_id") or "") if h_status == 200 else None
+    bot_open_id = str(h_payload.get("bot_open_id") or "") if h_status == 200 else None
     last_watchdog_at = 0.0
     stopping = False
 
@@ -163,7 +338,8 @@ def run_host_loop(args: argparse.Namespace) -> int:
                     welcome = build_group_welcome_text(
                         args.name,
                         discovered_bot_names=h_names,
-                        role=args.role,
+                        runtime_env=args.runtime_env,
+                        responsibilities=args.role,
                     )
                     client.send(
                         chat_id=chat_id,
@@ -256,9 +432,32 @@ def run_host_loop(args: argparse.Namespace) -> int:
                         extra=verdict["extra"],
                     )
                     if c_code == 201:
+                        # Strictly post OK BEFORE fetching context so early ACK is never delayed.
                         if verdict["should_react_ok"]:
                             client.react(message_id=mid, emoji_type="OK")
-                        handle_accepted_task(client, ev, verdict, inflight_dir=inflight_dir)
+                        buf = fallback_buffers.setdefault(chat_id, deque(maxlen=20))
+                        turn_ctx = collect_turn_context(
+                            client,
+                            ev,
+                            owners=owners,
+                            bot_app_id=bot_app_id,
+                            bot_open_id=bot_open_id,
+                            fallback_buffer=list(buf),
+                            context_file=args.context_file,
+                            timeout=args.context_timeout,
+                        )
+                        buf.append({
+                            "role": _sender_role_tag(
+                                str(ev.get("sender_type") or ""),
+                                str(ev.get("sender_open_id") or ""),
+                                owners=owners,
+                                bot_app_id=bot_app_id,
+                                bot_open_id=bot_open_id,
+                            ),
+                            "message_id": mid,
+                            "text": truncate_head_tail(verdict["text"]),
+                        })
+                        handle_accepted_task(client, ev, verdict, inflight_dir=inflight_dir, turn_context=turn_ctx)
 
                 last_seq = seq
                 _save_last_seq(seq_file, last_seq)
@@ -285,7 +484,10 @@ def run_host_loop(args: argparse.Namespace) -> int:
 def main() -> int:
     p = argparse.ArgumentParser(description="Minimal L1 bridge host skeleton")
     p.add_argument("--name", default="Muse", help="display name for group welcomes & help")
-    p.add_argument("--role", default=DEFAULT_ROLE_AUTONOMOUS_HOST, help="one plain-language sentence: what this bot is good at (shown in the group welcome)")
+    p.add_argument("--runtime-env", default=_default_runtime_env(), help="coarse runtime & host summary shown in group welcome (e.g. 'Muse · 云端沙盒', never include secrets/paths/IPs)")
+    p.add_argument("--role", "--responsibilities", dest="role", default=DEFAULT_ROLE_AUTONOMOUS_HOST, help="one plain-language sentence: concrete business/domain responsibilities (shown in group welcome)")
+    p.add_argument("--context-file", default=None, help="optional path to cross-channel recent_work.jsonl injected into accepted turns")
+    p.add_argument("--context-timeout", type=float, default=_DEFAULT_CONTEXT_TIMEOUT, help="max seconds for fail-open GET /messages context pre-fetch (default 2.0)")
     p.add_argument("--bridge-state-dir", required=True, help="bridge state dir with bridge.addr & bridge.token")
     p.add_argument("--host-state-dir", required=True, help="host state dir for last_seq.json & inflight/")
     p.add_argument("--owner-open-id", action="append", required=True, help="authorized human open_id (ou_..., repeatable)")

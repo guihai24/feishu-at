@@ -354,10 +354,18 @@ class RootIngress:
             from .feishu_format import build_human_reply_post
             from .transport import Outgoing
             from .l1_rules import DEFAULT_ROLE_GATEWAY
+            from .node_profile import ENGINE_PROFILES
+            import platform as _platform
+
+            engine_key = str(getattr(endpoint, "engine", "") or "").strip().lower()
+            eng_label, eng_caps = ENGINE_PROFILES.get(engine_key, ("L2 网关", DEFAULT_ROLE_GATEWAY))
+            sys_name = _platform.system()
+            host_kind = "macOS 本地" if sys_name == "Darwin" else ("Linux 服务器" if sys_name == "Linux" else (sys_name or "本机"))
             welcome_text = build_group_welcome_text(
                 bot_name,
                 discovered_bot_names=peer_names,
-                role=DEFAULT_ROLE_GATEWAY,
+                runtime_env=f"{eng_label} · {host_kind}",
+                responsibilities=eng_caps,
                 team_command_hint=True,
             )
             content = build_human_reply_post(welcome_text, mention_user_id=None)

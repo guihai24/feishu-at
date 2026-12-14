@@ -324,8 +324,8 @@ class BridgeClient:
             timeout=15.0,
         )
 
-    def get_message(self, message_id: str) -> tuple[int, dict[str, Any]]:
-        return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=15.0)
+    def get_message(self, message_id: str, *, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
+        return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=float(timeout))
 
     def list_messages(
         self,
@@ -336,6 +336,7 @@ class BridgeClient:
         start_time: str | None = None,
         end_time: str | None = None,
         page_token: str | None = None,
+        timeout: float = 20.0,
     ) -> tuple[int, dict[str, Any]]:
         params: dict[str, Any] = {
             "chat_id": chat_id,
@@ -348,7 +349,7 @@ class BridgeClient:
             params["end_time"] = end_time
         if page_token:
             params["page_token"] = page_token
-        return self.request_json("GET", "/messages", params=params, timeout=20.0)
+        return self.request_json("GET", "/messages", params=params, timeout=float(timeout))
 
     def list_chats(
         self,

@@ -196,7 +196,8 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   - [ ] **身份作用域**：`allowed_users` 与 `trusted_peer_open_ids` 均采集自**本应用视角 `ou_...`**，跨机对账用 `cli_...` `app_id` 确认，绝不复制其他 Bot 配置里的 `ou_...`；
   - [ ] **入站规范与规则复用**：走 `GET /events` Long-Poll 并落盘 `last_seq`，读顶层规范化 `chat_type` / `message_type` / `mentions[].is_self`（兼容 WS/REST 双形态），直接复用 `collab_probe.l1_rules` 或按 [examples/bridge-host/](../examples/bridge-host/) 落地严格 4 步顺序、防误杀叫停与 4 要素入群欢迎（30 分钟按群去重）；
   - [ ] **派发防分叉与叫停闸**：派发同伴时 `send` 带 `--claim-id <人类原消息ID>` 并立刻 `wait-claim`（跨聊带 `--extra '{"dispatched_chat_id":"<oc_目标群>"}'`），180s 巡查只扫 `state=open&decision=escalated`；
-  - [ ] **面向用户的文案是人话**：进群欢迎语用 `collab_probe.l1_rules.build_group_welcome_text`（列同伴**名字**、一句话专长 `--role`、3 条用法、未发现同伴如何纳入），所有回执/拦截提示不含 `认领`/`骨架`/`claim` 等工程词；主人私聊发「状态」/「刚才怎么没回」走 `format_human_status_reply`（读 `health` + `audit` + 本机记录的最近拦截原因）；
+  - [ ] **面向用户的文案与跨机自我介绍**：进群欢迎语用 `collab_probe.l1_rules.build_group_welcome_text`（列同伴**名字**、粗粒度 `--runtime-env` 如 `Muse · 云端沙盒`、具体业务职责 `--responsibilities`、3 条用法、未发现同伴如何纳入；全部字段强制经 `sanitize_welcome_field()` 硬脱敏，绝不泄漏 token/路径/IP/内部 ID），所有回执/拦截提示不含 `认领`/`骨架`/`claim` 等工程词；主人私聊发「状态」/「刚才怎么没回」走 `format_human_status_reply`；
+  - [ ] **对话上下文连续性与诚实承诺（防升级回合失忆）**：凡“一条升级消息起一个新 worker 回合”的自主宿主，**严禁只靠提示词让模型自己去查历史**，也不要把历史塞进 Bridge `/events`；必须在守护进程 `claim` + 贴 `OK` 之后、唤醒 worker **之前**由代码确定性预注入三块上下文（参考 `examples/bridge-host/host_daemon.py::collect_turn_context`）：① 优先调 `GET /messages?page_size=10`（2s 超时 fail-open、内存缓冲兜底，带 `[主人]`/`[自己]`/`[同伴]` 角色标签且长文做**头尾保留截断**不截掉结尾提问）；② 若有 `parent_id` 不在窗口内补拉 `GET /messages/{parent_id}`；③ 跨渠道读取本地 `recent_work.jsonl` 尾部。超时/失败照常唤醒并标 `context_incomplete=true`；无真实后台任务承接时绝不承诺「搞定后自动发你」；
   - [ ] **上线三联自检**：① `feishu-at bridge selftest-fixtures` 11/11 全过；② `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send` 全 `[PASS]`；③ `feishu-at bridge audit --state-dir <dir>` 确认认领与预算统计可读，并完成人工 1 简单 + 1 复杂双消息回源实测。
 
 > **群聊接入前必查 4 项（Muse / 自研连接器）**：
@@ -393,6 +394,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 | 1 | **一键自动化探针自检（推荐首选）** | **所有 Bot** | `.venv/bin/feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（内置网关用 `--config ... --agent ... --probe-send`；Bridge 宿主另跑 `bridge selftest-fixtures` 与 `bridge audit`） | token、`bot/v3/info`、群列表（或私聊历史）、发消息、`OK` 表情、引用回复全部 `[PASS]`，探针消息自动撤回（撤回重试 3 次，残留会列出 `message_id`）；若报 `99991672` 按链接补权限并重新发布；Bridge 宿主 `selftest-fixtures` 11/11 且 `audit` 可见认领与预算摘要 |
 | 2 | **人工端到端双消息回源验收** | **所有 Bot** | 人类发送 **1 条简单消息**（如私聊/群内 `@Bot 今天几号`）+ **1 条复杂消息**（触发完整推理/工具链路）（因飞书禁止单 App ID 自发自收，需人类实测全链路） | Bot 贴 `OK` 表情并**引用回复**原消息（群内原生 `@人类`），**严禁出现双发重复回复**，并核对快路径与复杂链路分段耗时正常 |
 | 3 | **常驻守护与断连自愈验收** | **所有 Bot** | 确认已由 `launchd` / `systemd` 托管（代理主机已配置 `0600` `EnvironmentFile`），手动 `kill` 接收进程后等待 10–15s | 进程自动重启并重新连上飞书 WebSocket，`health_snapshot` / `feishu-at status` 恢复健康，且 `local_receivers` 仅见 1 个实例无旧连接残留 |
+| 3.5 | **上下文连续性与诚实承诺验收** | **自主宿主（Bridge）** | ① **同渠道短跟进**：长讨论 + Bot 反问后，用户仅回一句极短补充（如「再加上 X 和 Y」）；② **跨渠道进度追问**：在旁聊/终端做完一件事后，去飞书私聊问进度并试探「搞定后发我」 | ① 准确衔接前文意图，不把短补充当全新问题反问；② 读状态板准确答出最新状态，查不到则明说，无真实后台任务承接时绝不空口承诺「搞定后自动发你」 |
 | 4 | **L2 首启暖场与控制面验收** | **仅 L2 内置网关** | 启动后查看主人私聊；执行 `feishu-at status`、聊天内 `/status`、`/team`、`/stop` 与高风险审批卡 | 首次启动自动收到自我介绍 + 上手速查卡 + 一键绑定卡；`feishu-at status` 显示运行中；`/team` 卡片与审批卡生效且无自动超时（外部框架跳过本项） |
 
 ### 4.2 多节点协作验收（2 个及以上 Bot 入群后联调；单机阶段标注“待第二个 Bot 入群后测”）
