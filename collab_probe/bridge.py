@@ -52,7 +52,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.3.1"
+BRIDGE_VERSION = "0.2.3.2"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -2082,6 +2082,16 @@ class BridgeService:
                 owner=str(owner) if owner else None,
             )
             claim_completed = True
+        done_reacted = False
+        if bool(payload.get("react_done")):
+            done_target = origin_mid or reply_to
+            if done_target:
+                try:
+                    rx_status, rx_res = self.handle_react({"message_id": done_target, "emoji_type": "DONE"})
+                    done_reacted = rx_status == 200 and bool(rx_res.get("ok"))
+                except Exception as exc:
+                    logger.warning("feishu_bridge_send_react_done_failed mid=%s err=%s", done_target, exc)
+                    done_reacted = False
         return 200, {
             "ok": True,
             "message_ids": res["message_ids"],
@@ -2089,6 +2099,7 @@ class BridgeService:
             "uuid": res["uuid"],
             "deduped": False,
             "claim_completed": claim_completed,
+            "done_reacted": done_reacted,
         }
 
     def handle_react(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:

@@ -1210,3 +1210,54 @@ def test_bridge_audit_endpoint_includes_relay_budget_claims_and_reactions(tmp_pa
         assert "silent/completed" in rendered
     finally:
         _stop_test_bridge(ctx)
+
+
+def test_bridge_send_react_done_posts_done_and_fails_open_on_reaction_error(tmp_path: Path):
+    fail_react = [False]
+    reactions_seen: list[tuple[str, str]] = []
+
+    def handler(method, url, headers=None, params=None, json_body=None):
+        if "/auth/v3/tenant_access_token/internal" in url:
+            return _FakeResponse(json_data={"code": 0, "tenant_access_token": "tok", "expire": 7200})
+        if "/reactions" in url and method == "POST":
+            if fail_react[0]:
+                return _FakeResponse(status_code=500, json_data={"code": 99999, "msg": "reaction_unavailable"})
+            mid = url.split("/messages/")[1].split("/reactions")[0]
+            emoji = (json_body or {}).get("reaction_type", {}).get("emoji_type", "")
+            reactions_seen.append((mid, emoji))
+            return _FakeResponse(json_data={"code": 0, "data": {"reaction_id": "rx_done_1"}})
+        if "/messages" in url and method == "POST":
+            return _FakeResponse(json_data={"code": 0, "data": {"message_id": "om_sent_done_1"}})
+        return _FakeResponse(status_code=404, json_data={"code": 404, "msg": "unexpected"})
+
+    ctx = _start_test_bridge(tmp_path, handler)
+    try:
+        # 1. Happy path: react_done=True posts DONE automatically after send succeeds
+        ctx["client"].claim(message_id="om_orig_1", decision="escalated", owner="daemon")
+        st1, res1 = ctx["client"].send(
+            chat_id=SYNTHETIC_DM_CHAT_ID,
+            text="2026年12月15日",
+            reply_to_message_id="om_orig_1",
+            origin_message_id="om_orig_1",
+            react_done=True,
+        )
+        assert st1 == 200 and res1["ok"] is True
+        assert res1["claim_completed"] is True
+        assert res1["done_reacted"] is True
+        assert reactions_seen == [("om_orig_1", "DONE")]
+
+        # 2. Fail-open: reaction error MUST NOT fail the send (returns 200 with done_reacted=False)
+        fail_react[0] = True
+        ctx["client"].claim(message_id="om_orig_2", decision="escalated", owner="daemon")
+        st2, res2 = ctx["client"].send(
+            chat_id=SYNTHETIC_DM_CHAT_ID,
+            text="依然成功发出",
+            reply_to_message_id="om_orig_2",
+            origin_message_id="om_orig_2",
+            react_done=True,
+        )
+        assert st2 == 200 and res2["ok"] is True
+        assert res2["claim_completed"] is True
+        assert res2["done_reacted"] is False
+    finally:
+        _stop_test_bridge(ctx)

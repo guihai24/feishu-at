@@ -198,4 +198,5 @@ def test_single_channel_default_mode_disables_fast_path_and_routes_all_to_on_tur
     act = rt.process_event(_make_dm_event("om_single", "今天几号", seq=1))
     assert act == "accept"
     assert len(seen) == 1 and seen[0]["text"] == "今天几号"
+    assert isinstance(seen[0]["ctx"].get("current_time"), str) and len(seen[0]["ctx"]["current_time"]) >= 16
     assert claims[0]["decision"] == "escalated"

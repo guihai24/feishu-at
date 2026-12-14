@@ -290,6 +290,7 @@ class BridgeClient:
         uuid: str | None = None,
         owner: str | None = None,
         strict_owner: bool = False,
+        react_done: bool = False,
     ) -> tuple[int, dict[str, Any]]:
         body: dict[str, Any] = {
             "chat_id": chat_id,
@@ -304,6 +305,7 @@ class BridgeClient:
             "uuid": uuid,
             "owner": owner,
             "strict_owner": strict_owner,
+            "react_done": bool(react_done),
         }
         return self.request_json("POST", "/send", json_body=body, timeout=30.0)
 

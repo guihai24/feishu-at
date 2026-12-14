@@ -180,6 +180,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_send.add_argument("--uuid", help="explicit UUID override")
     p_send.add_argument("--owner")
     p_send.add_argument("--strict-owner", action="store_true")
+    p_send.add_argument("--react-done", action="store_true", help="best-effort idempotent DONE reaction on origin/reply message after send succeeds")
 
     p_react = sub.add_parser("react", help="add idempotent emoji reaction (works in both DM and group)")
     _add_client_args(p_react)
@@ -385,6 +386,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
                 uuid=bargs.uuid,
                 owner=bargs.owner,
                 strict_owner=bargs.strict_owner,
+                react_done=bargs.react_done,
             )
         elif bargs.bridge_cmd == "react":
             status, data = client.react(

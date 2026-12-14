@@ -18,6 +18,7 @@ autonomous host nodes share identical deterministic plumbing and receive upgrade
 from __future__ import annotations
 
 from collections import deque
+from datetime import datetime
 import json
 import logging
 import os
@@ -210,6 +211,7 @@ def collect_turn_context(
             context_incomplete = True
 
     return {
+        "current_time": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z (%A)"),
         "recent_messages": recent_messages,
         "quoted_parent": quoted_parent,
         "recent_work": read_recent_work(context_file),
