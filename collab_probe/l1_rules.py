@@ -33,13 +33,18 @@ _CLOSING_STOP_PHRASE_RE = re.compile(
     r"(?:无需回复|不用回复|不需要回复|有需要再找你|先不用继续|不用继续这轮|暂不继续|先暂停本轮|暂停本轮|no reply needed)",
     re.IGNORECASE,
 )
-_CLOSING_ACK_PREFIX_RE = re.compile(
-    r"^(?:收到|好的|好嘞|好哒|谢谢|多谢|感谢|明白|明白了|了解|知道了|没问题|辛苦了|辛苦|ok|okay|got it|thanks|thank you|noted)[\s，。！!,.~～]*",
-    re.IGNORECASE,
-)
+_ACK_CLOSED_SET = frozenset({
+    "收到", "好的", "好", "好嘞", "好哒", "谢谢", "多谢", "感谢",
+    "明白", "明白了", "了解", "知道了", "没问题", "辛苦了", "辛苦",
+    "无需回复", "不用回复", "不需要回复", "已就绪",
+    "ok", "okay", "got it", "thanks", "thank you", "noted", "no reply needed",
+})
+_CLAUSE_SPLIT_A_RE = re.compile(r"[，,、；;。!！~～\u200b]+")
+_CLAUSE_SPLIT_B_RE = re.compile(r"[，,；;。!！]+")
 _ACTION_REQUEST_RE = re.compile(
     r"(?:请[你您帮把将查核改写给看处回转分评发重做补跑]|帮我|帮忙|麻烦|需要你|回复请|回给我|发给我|发我|交给你|你来|你再|你先(?!不用|暂停|别)|你帮|能否|可以吗"
-    r"|重新评审|评审一下|评审这份|再评审|审一遍|再审|重跑|再跑|排查|分析|核查|修改|输出|给出|对比|检查|执行|进入第|下一轮|转去|总结|改下"
+    r"|重新评审|评审一下|评审这份|再评审|审一遍|再审|重跑|再跑|改跑|改成|改为|换到|换用|改用|转做|重做|补做"
+    r"|排查|分析|核查|修改|输出|给出|对比|检查|执行|进入第|下一轮|转去|总结|改下"
     r"|please\b|could you\b|can you\b|reply to\b|investigate\b|review\b|check\b|fix\b|analyze\b|summarize\b)",
     re.IGNORECASE,
 )
@@ -47,10 +52,10 @@ _ACTION_REQUEST_RE = re.compile(
 # Short standalone human stop commands only (strictly anchored to avoid false positives on tasks).
 _STOP_CLAUSE = (
     r"(?:/stop|stop|cancel|abort"
-    r"|停|停吧|停下|停一下|停止|停止吧|先停|先停下|先停一下|暂停|暂停一下|暂停吧"
+    r"|停|停吧|停下|停一下|停止|停止吧|先停|先停下|先停一下|暂停|暂停一下|暂停吧|先暂停|暂停本轮|先暂停本轮"
     r"|别数了|不要数了|不用数了|别跑了|别发了|别继续了|不要继续了|不用继续了"
     r"|不用计数了|不要计数了|停止计数|结束计数|取消|取消吧|取消任务"
-    r"|结束|结束吧|结束了|不用了|算了|可以停了|好了停吧)"
+    r"|结束|结束吧|结束了|不用了|算了|可以停了|好了停吧|到此为止|先到这|这轮先到这)"
 )
 _HUMAN_STOP_RE = re.compile(
     rf"^(?:好了|好的|行了|先)?[\s，,。！!、~～]*{_STOP_CLAUSE}(?:[\s，,。！!、~～]+{_STOP_CLAUSE})*[\s，,。！!、~～]*$",
@@ -63,7 +68,10 @@ _HELP_COMMAND_RE = re.compile(
 )
 
 _MENTION_KEY_RE = re.compile(r"@_user_\d+\s*")
-_REPLY_PREFIX_HEAD_RE = re.compile(r"^\s*\[Replying to:", re.IGNORECASE)
+_REPLY_PREFIX_HEAD_RE = re.compile(
+    r"^\s*\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?:",
+    re.IGNORECASE,
+)
 _REPLY_QUOTE_CLOSE_RE = re.compile(r'"\]\s*(?:\r?\n|$)')
 _CN_REPLY_BLOCK_RE = re.compile(r"^\s*\[用户引用的原消息\]\s*\r?\n.*?\r?\n\s*\r?\n\[当前消息\]\s*\r?\n", re.DOTALL)
 
@@ -153,8 +161,14 @@ def extract_event_text(event: dict[str, Any]) -> str:
 def is_closing_ack(text: str) -> bool:
     """Return True if a message is a pure closing/ack/no-reply notice that MUST stay silent.
 
-    Strips leading framework-injected reply-quote prefixes (including nested quotes) first,
-    and protects actionable directives and quoted phrases (e.g. '不要被“无需回复”误杀').
+    Two-branch canonical rule (after stripping reply-quote prefixes and `@_user_N` keys):
+      - Branch A (strict closed-set): every punctuation-separated clause must belong to
+        `_ACK_CLOSED_SET` — prevents short directives like `好的，那就按 B 方案推进` or
+        `好的，开始吧` from ever being swallowed.
+      - Branch B (explicit stop phrase in last clause): allows natural-language peer wrap-ups
+        whose final clause contains `_CLOSING_STOP_PHRASE_RE` (e.g. `你先不用继续这轮`),
+        checking `_ACTION_REQUEST_RE` on the text with the stop-phrase span removed so
+        stop phrases never collide with action verbs, and rejecting `暂停本轮，改跑 B 方案`.
     """
     cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
     if not cleaned:
@@ -163,21 +177,28 @@ def is_closing_ack(text: str) -> bool:
     # role text it lists (a peer nickname such as `数据分析助手` must never turn it into a task).
     if BOT_HANDSHAKE_RE.match(cleaned):
         return True
-    if _EXPLICIT_NO_REPLY_MARKER_RE.search(cleaned) and not _ACTION_REQUEST_RE.search(cleaned):
-        return True
+    if _EXPLICIT_NO_REPLY_MARKER_RE.search(cleaned):
+        without_marker = _EXPLICIT_NO_REPLY_MARKER_RE.sub("", cleaned)
+        if not _ACTION_REQUEST_RE.search(without_marker):
+            return True
     if _STANDALONE_NO_REPLY_RE.match(cleaned):
         return True
-    if (
-        len(cleaned) <= 140
-        and "\n" not in cleaned
-        and "?" not in cleaned
-        and "？" not in cleaned
-        and not _ACTION_REQUEST_RE.search(cleaned)
-    ):
-        if _CLOSING_ACK_PREFIX_RE.match(cleaned):
+    if len(cleaned) <= 140 and "\n" not in cleaned and "?" not in cleaned and "？" not in cleaned:
+        # Branch A: strict closed-set over all clauses
+        clauses_a = [
+            re.sub(r"\s+", " ", p).strip(" .!！。~～").lower()
+            for p in _CLAUSE_SPLIT_A_RE.split(cleaned)
+        ]
+        clauses_a = [p for p in clauses_a if p]
+        if clauses_a and all(p in _ACK_CLOSED_SET for p in clauses_a):
             return True
-        if _CLOSING_STOP_PHRASE_RE.search(cleaned) and not any(q in cleaned for q in ('"', "“", "「", "`")):
-            return True
+        # Branch B: explicit closing stop phrase in the final clause (no quotes, no action verb outside stop span)
+        if not any(q in cleaned for q in ('"', "“", "「", "`")):
+            clauses_b = [p.strip() for p in _CLAUSE_SPLIT_B_RE.split(cleaned) if p.strip()]
+            if clauses_b and _CLOSING_STOP_PHRASE_RE.search(clauses_b[-1]):
+                without_stop = _CLOSING_STOP_PHRASE_RE.sub("", cleaned)
+                if not _ACTION_REQUEST_RE.search(without_stop):
+                    return True
     return False
 
 

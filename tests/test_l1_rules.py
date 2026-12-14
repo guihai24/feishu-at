@@ -207,6 +207,15 @@ def test_strip_reply_quote_prefix_single_nested_sequential_and_anti_false_positi
     assert strip_reply_quote_prefix(unbalanced) == "收到"
     assert is_closing_ack(unbalanced) is True
 
+    # Hermes own_message=True and scheduled cron delivery quote header variants
+    own_msg = '[Replying to your previous message: "这是一段长回复..."]\n\n谢谢'
+    assert strip_reply_quote_prefix(own_msg) == "谢谢"
+    assert is_closing_ack(own_msg) is True
+
+    cron_msg = '[Replying to an earlier scheduled cron delivery (daily-digest 08:00): "晨报内容"]\n\n收到，辛苦了'
+    assert strip_reply_quote_prefix(cron_msg) == "收到，辛苦了"
+    assert is_closing_ack(cron_msg) is True
+
     # Reverse anti-false-positive: quoting a "无需回复" message with a real follow-up task MUST NOT silence
     quoted_no_reply_real_task = '[Replying to: "大家好，我是同伴（已就绪，无需回复）。"]\n\n收到；请把任务 A1B2 重跑并发我'
     assert strip_reply_quote_prefix(quoted_no_reply_real_task) == "收到；请把任务 A1B2 重跑并发我"
@@ -215,6 +224,71 @@ def test_strip_reply_quote_prefix_single_nested_sequential_and_anti_false_positi
     # Inline mention of `[Replying to:` in the middle of a task must NOT be stripped
     inline_task = '帮我查一下 [Replying to: "foo"] 这个前缀的解析逻辑'
     assert strip_reply_quote_prefix(inline_task) == inline_task
+
+
+def test_two_branch_closing_ack_and_pause_round_stop_routing():
+    # Branch A: strict closed-set after stripping @_user_N
+    assert is_closing_ack("@_user_1 收到") is True
+    assert is_closing_ack("收到，谢谢。") is True
+    assert is_closing_ack("好的，那就按 B 方案推进") is False
+    assert is_closing_ack("好的，开始吧") is False
+    assert is_closing_ack("行，按你说的做") is False
+
+    # Branch B: stop phrase in last clause with span-exclusion for action check
+    assert is_closing_ack("收到，docs 搜索这一步要 Owner 直接授权，我转告他，你先不用继续这轮。") is True
+    assert is_closing_ack("好的，先暂停本轮吧。") is True
+    # Stop phrase followed by a new directive MUST NOT silence
+    assert is_closing_ack("收到，暂停本轮，改跑 B 方案") is False
+
+    # Human "暂停本轮" -> stop (cancels claims); peer "好的，先暂停本轮吧。" -> silent (no loop)
+    assert is_human_stop_command("暂停本轮") is True
+    assert is_human_stop_command("到此为止") is True
+    assert is_human_stop_command("这轮先到这") is True
+    assert is_human_stop_command("收到，暂停本轮，改跑 B 方案") is False
+
+    raw_human_pause = {
+        "header": {"event_type": "im.message.receive_v1", "app_id": "cli_test"},
+        "event": {
+            "sender": {"sender_type": "user", "sender_id": {"open_id": "ou_owner"}},
+            "message": {
+                "message_id": "om_h_pause",
+                "chat_id": "oc_g1",
+                "chat_type": "group",
+                "message_type": "text",
+                "content": '{"text":"暂停本轮"}',
+            },
+        },
+    }
+    human_pause = {
+        "event_type": "im.message.receive_v1",
+        "raw": raw_human_pause,
+        **extract_normalized_event_fields(raw_human_pause, bot_open_id="ou_self"),
+    }
+    v_human = evaluate_inbound_event(human_pause, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_peer"})
+    assert v_human["action"] == "stop"
+
+    raw_peer_pause = {
+        "header": {"event_type": "im.message.receive_v1", "app_id": "cli_test"},
+        "event": {
+            "sender": {"sender_type": "app", "sender_id": {"open_id": "ou_peer"}},
+            "message": {
+                "message_id": "om_p_pause",
+                "chat_id": "oc_g1",
+                "chat_type": "group",
+                "message_type": "text",
+                "content": '{"text":"@_user_1 好的，先暂停本轮吧。"}',
+                "mentions": [{"key": "@_user_1", "id": {"open_id": "ou_self"}, "name": "Self"}],
+            },
+        },
+    }
+    peer_pause = {
+        "event_type": "im.message.receive_v1",
+        "raw": raw_peer_pause,
+        **extract_normalized_event_fields(raw_peer_pause, bot_open_id="ou_self"),
+    }
+    v_peer = evaluate_inbound_event(peer_pause, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_peer"})
+    assert v_peer["action"] == "silent"
+    assert v_peer["should_react_ok"] is False
 
 
 def test_hermes_l1_hook_reference_seams(monkeypatch):
@@ -228,18 +302,27 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     assert spec and spec.loader
     spec.loader.exec_module(mod)
 
-    def _ev(text: str, *, chat_type: str = "group", mid: str = "om_1", sender_oid: str = "ou_peer1"):
+    def _ev(text: str, *, chat_type: str = "group", mid: str = "om_1", user_id: str = "ou_peer1", raw_message=None):
         return SimpleNamespace(
             internal=False,
             text=text,
             message_id=mid,
-            sender_open_id=sender_oid,
+            raw_message=raw_message,
             reply_expected=True,
-            source=SimpleNamespace(platform=SimpleNamespace(value="feishu"), chat_type=chat_type, chat_id="oc_g1"),
+            source=SimpleNamespace(
+                platform=SimpleNamespace(value="feishu"),
+                chat_type=chat_type,
+                chat_id="oc_g1",
+                user_id=user_id,
+            ),
         )
 
-    # 1. Quoted closing ack -> skip
+    # 1. Quoted closing ack (including own_message=True variant) -> skip
     assert mod.pre_gateway_dispatch(_ev('[Replying to: "' + "很长的原消息" * 80 + '"]\n\n收到，谢谢，无需回复')) == {
+        "action": "skip",
+        "reason": "l1_closing_ack",
+    }
+    assert mod.pre_gateway_dispatch(_ev('[Replying to your previous message: "abc"]\n\n谢谢')) == {
         "action": "skip",
         "reason": "l1_closing_ack",
     }
@@ -249,19 +332,24 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
         "action": "skip",
         "reason": "l1_closing_ack",
     }
-    # 3. Actionable directive starting with "收到" -> accept & set reply_expected=False + preserve peer sender
-    ev_task = _ev("收到；请把 A1B2 重跑并发我", mid="om_2", sender_oid="ou_peer1")
+    # 3. Actionable directive starting with "收到" -> accept & set reply_expected=False + preserve source.user_id
+    ev_task = _ev("收到；请把 A1B2 重跑并发我", mid="om_2", user_id="ou_peer1")
     assert mod.pre_gateway_dispatch(ev_task) is None
     assert ev_task.reply_expected is False
-    assert mod.ORIGIN["oc_g1"] == {"mid": "om_2", "at": "ou_peer1"}
+    assert mod.ORIGIN["oc_g1"]["mid"] == "om_2"
+    assert mod.ORIGIN["oc_g1"]["at"] == "ou_peer1"
 
     # 4. transform_llm_output: send fail -> returns None (never swallows into [SILENT])
     monkeypatch.setattr(mod, "_chat_of", lambda sid: "oc_g1")
     monkeypatch.setattr(mod, "_send", lambda *a, **kw: None)
     assert mod.transform_llm_output(response_text="结果如下", session_id="s1", platform="feishu") is None
 
-    # 5. transform_llm_output: send succeeds -> returns [SILENT]
-    mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner"}
+    # 5. transform_llm_output: stale ORIGIN (>300s) is discarded and does not reply to old message
+    mod.ORIGIN["oc_g1"] = {"mid": "om_stale", "at": "ou_owner", "ts": mod.time.monotonic() - 400.0}
+    assert mod.transform_llm_output(response_text="结果如下", session_id="s_stale", platform="feishu") is None
+
+    # 6. transform_llm_output: fresh ORIGIN + send succeeds -> returns [SILENT]
+    mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner", "ts": mod.time.monotonic()}
     monkeypatch.setattr(mod, "_send", lambda *a, **kw: "om_sent_3")
     assert mod.transform_llm_output(response_text="结果如下", session_id="s2", platform="feishu") == "[SILENT]"
 

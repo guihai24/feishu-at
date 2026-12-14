@@ -262,7 +262,8 @@ def test_receiver_registers_card_action_callback(tmp_path):
             return None
 
         async def _ping_loop(self):
-            return None
+            import asyncio
+            await asyncio.Future()
 
         async def _disconnect(self):
             return None
@@ -277,6 +278,36 @@ def test_receiver_registers_card_action_callback(tmp_path):
     ) as receiver:
         assert receiver.connected.wait(timeout=2)
         assert "p2.card.action.trigger" in captured["handler"]._callback_processor_map
+
+
+def test_receiver_marks_failed_when_ping_loop_exits_cleanly(tmp_path):
+    """Guard v0.2.0.5 invariant: a cleanly exiting `_ping_loop` MUST trip `failed`."""
+
+    class EarlyExitPingWSClient:
+        def __init__(self, app_id, secret, *, event_handler, log_level):
+            self._conn = object()
+            self._auto_reconnect = True
+
+        async def _connect(self):
+            return None
+
+        async def _ping_loop(self):
+            return None  # Exits cleanly immediately -> must be treated as failure
+
+        async def _disconnect(self):
+            return None
+
+    with FeishuReceiver(
+        "cli_test_app",
+        "secret",
+        lambda data: None,
+        factory=EarlyExitPingWSClient,
+        lease_dir=tmp_path,
+    ) as receiver:
+        assert receiver.failed.wait(timeout=3)
+        snap = receiver.health_snapshot()
+        assert snap["failed"] is True
+        assert "_ping_loop" in str(snap.get("last_error") or "")
 
 
 def test_no_timeout_card_waits_until_clicked_or_closed(tmp_path):

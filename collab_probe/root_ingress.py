@@ -18,62 +18,11 @@ def build_bot_handshake_text(bot_name: str) -> str:
     label = (bot_name or "").strip() or "Agent"
     return f"大家好，我是 {label}（已就绪，无需回复）。"
 
-_EXPLICIT_NO_REPLY_MARKER_RE = re.compile(
-    r"(?:（[^）]{0,24}(?:无需回复|不用回复|不需要回复|无需开展额外任务|no reply needed)[^）]{0,12}）"
-    r"|\[[^\]]{0,24}(?:无需回复|不用回复|不需要回复|no reply needed)[^\]]{0,12}\])",
-    re.IGNORECASE,
-)
-_STANDALONE_NO_REPLY_RE = re.compile(
-    r"^(?:本消息|此消息|通知|提示)?(?:无需回复|不用回复|不需要回复|无需开展额外任务|有需要再找你|no reply needed)[。！!.\s]*$",
-    re.IGNORECASE,
-)
-_CLOSING_STOP_PHRASE_RE = re.compile(
-    r"(?:无需回复|不用回复|不需要回复|有需要再找你|先不用继续|不用继续这轮|暂不继续|先暂停本轮|暂停本轮|no reply needed)",
-    re.IGNORECASE,
-)
-_CLOSING_ACK_PREFIX_RE = re.compile(
-    r"^(?:收到|好的|好嘞|好哒|谢谢|多谢|感谢|明白|明白了|了解|知道了|没问题|辛苦了|辛苦|ok|okay|got it|thanks|thank you|noted)[\s，。！!,.~～]*",
-    re.IGNORECASE,
-)
-_ACTION_REQUEST_RE = re.compile(
-    r"(?:请[你您帮把将查核改写给看处回转分评发重做补跑]|帮我|帮忙|麻烦|需要你|回复请|回给我|发给我|发我|交给你|你来|你再|你先(?!不用|暂停|别)|你帮|能否|可以吗"
-    r"|重新评审|评审一下|评审这份|再评审|审一遍|再审|重跑|再跑|排查|分析|核查|修改|输出|给出|对比|检查|执行|进入第|下一轮|转去"
-    r"|please\b|could you\b|can you\b|reply to\b|investigate\b|review\b|check\b|fix\b|analyze\b)",
-    re.IGNORECASE,
-)
-
-
 def _is_closing_ack(text: str) -> bool:
-    """Return True if a peer bot message is a polite closing/ack that must NOT trigger a reply loop.
+    """Delegate to canonical `l1_rules.is_closing_ack` (single source of truth for L1 & L2)."""
+    from .l1_rules import is_closing_ack
 
-    Never drops multi-paragraph or actionable directives merely because a phrase appears in quotes
-    or as a negated scope note (e.g. '缓存先不用处理，请排查鉴权').
-    """
-    cleaned = (text or "").strip()
-    if not cleaned:
-        return True
-    # 0) A group-join welcome is always a silent notice, whatever peer names/role text it lists.
-    if BOT_HANDSHAKE_RE.match(cleaned):
-        return True
-    # 1) Explicit bracketed/parenthesized opt-out markers (e.g. handshake `（已就绪，无需回复）`)
-    #    or standalone pure no-reply notices without action requests.
-    if _EXPLICIT_NO_REPLY_MARKER_RE.search(cleaned) and not _ACTION_REQUEST_RE.search(cleaned):
-        return True
-    if _STANDALONE_NO_REPLY_RE.match(cleaned):
-        return True
-    # 2) Short, single-paragraph, non-interrogative closing/acknowledgement prose without actions.
-    if (
-        len(cleaned) <= 140
-        and "\n" not in cleaned
-        and "?" not in cleaned
-        and "？" not in cleaned
-        and not _ACTION_REQUEST_RE.search(cleaned)
-    ):
-        if _CLOSING_ACK_PREFIX_RE.match(cleaned):
-            return True
-        if _CLOSING_STOP_PHRASE_RE.search(cleaned) and not any(q in cleaned for q in ('"', "“", "「", "`")):
-            return True
-    return False
+    return is_closing_ack(text)
 
 
 def _collect_interactive_card_lines(node: object, out: list[str]) -> None:

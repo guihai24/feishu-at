@@ -30,7 +30,10 @@ try:
 except ImportError:  # Standalone fallback when copied outside the feishu-at checkout
     _HANDSHAKE = re.compile(r"^大家好，我是\s*[^\s（）()]{1,48}（已就绪，无需回复）")
     _ACK = {"收到", "好的", "好", "明白", "了解", "谢谢", "无需回复", "不用回复", "已就绪", "辛苦了"}
-    _REPLY_HEAD = re.compile(r"^\s*\[Replying to:", re.IGNORECASE)
+    _REPLY_HEAD = re.compile(
+        r"^\s*\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?:",
+        re.IGNORECASE,
+    )
     _REPLY_CLOSE = re.compile(r'"\]\s*(?:\r?\n|$)')
 
     def strip_reply_quote_prefix(text: str) -> str:
@@ -71,7 +74,36 @@ except ImportError:  # Standalone fallback when copied outside the feishu-at che
 API = "https://open.feishu.cn/open-apis"
 SILENT = "[SILENT]"          # Recognized by Hermes delivery gate only when reply_expected=False
 SENT: dict[str, float] = {}  # session_id -> delivered timestamp (prevents duplicate reply)
-ORIGIN: dict[str, dict[str, str]] = {}  # chat_id -> {"mid": ..., "at": ...}
+ORIGIN: dict[str, dict[str, Any]] = {}  # chat_id -> {"mid": ..., "at": ..., "ts": monotonic}
+ORIGIN_TTL_SECONDS = 300.0
+
+
+def _take_origin(chat_id: str, *, max_age: float = ORIGIN_TTL_SECONDS) -> dict[str, Any]:
+    """Pop stored origin metadata, discarding stale entries older than `max_age` seconds."""
+    rec = ORIGIN.pop(chat_id, None) or {}
+    if not rec:
+        return {}
+    ts = rec.get("ts")
+    if isinstance(ts, (int, float)) and (time.monotonic() - float(ts)) > float(max_age):
+        return {}
+    return rec
+
+
+def _extract_sender_open_id(event: Any) -> str:
+    """Resolve app-scoped sender `ou_...` from Hermes MessageEvent (`source.user_id` -> `raw_message` -> owner)."""
+    src = getattr(event, "source", None)
+    uid = str(getattr(src, "user_id", "") or "").strip()
+    if uid.startswith("ou_"):
+        return uid
+    raw = getattr(event, "raw_message", None)
+    if isinstance(raw, dict):
+        ev = raw.get("event") if isinstance(raw.get("event"), dict) else raw
+        sender = ev.get("sender") if isinstance(ev, dict) else None
+        sid = sender.get("sender_id") if isinstance(sender, dict) else None
+        oid = str((sid or {}).get("open_id") or "").strip() if isinstance(sid, dict) else ""
+        if oid.startswith("ou_"):
+            return oid
+    return _env("FEISHU_OWNER_OPEN_ID")
 
 
 def _env(name: str) -> str:
@@ -136,9 +168,12 @@ def pre_gateway_dispatch(event: Any = None, **_: Any) -> dict[str, str] | None:
     if is_closing_ack(body):
         return {"action": "skip", "reason": "l1_closing_ack"}
     if getattr(src, "chat_type", None) == "group":
-        # Prefer actual sender open_id (peer Bot dispatches must @ the peer back); fallback to owner.
-        sender_at = str(getattr(event, "sender_open_id", "") or "").strip() or _env("FEISHU_OWNER_OPEN_ID")
-        ORIGIN[str(src.chat_id)] = {"mid": str(getattr(event, "message_id", "") or ""), "at": sender_at}
+        # Prefer actual sender `source.user_id` (app-scoped `ou_` for both humans & peer Bots).
+        ORIGIN[str(src.chat_id)] = {
+            "mid": str(getattr(event, "message_id", "") or ""),
+            "at": _extract_sender_open_id(event),
+            "ts": time.monotonic(),
+        }
         event.reply_expected = False  # Required so `[SILENT]` is accepted by Hermes silence_allowed()
     return None
 
@@ -155,7 +190,7 @@ def transform_llm_output(
     if SENT.pop(session_id or "", None):
         return SILENT
     chat_id = _chat_of(session_id)
-    origin = ORIGIN.pop(chat_id, {}) or {}
+    origin = _take_origin(chat_id)
     if not origin.get("mid"):
         return None
     mid = _send(chat_id, response_text.strip(), origin.get("at", ""), origin["mid"], f"turn:{origin['mid']}")
