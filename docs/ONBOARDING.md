@@ -192,11 +192,13 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 
 - **自主宿主（Bridge）一页勾选清单（新节点上岗前逐项打勾）**：
   - [ ] **凭据与安全**：已通过 `setup-feishu --env-out` 或本地终端写入 `0600` `feishu.env`（代理主机另备 `0600` `proxy.env`），**全程未将 `APP_SECRET` 发入聊天窗口**；
-  - [ ] **常驻与单连接**：Bridge 与宿主守护均由 `systemd` 托管（带 `TZ`、`StartLimit*`、代理机加 `--require-proxy-env`），CLI 路径全部写绝对路径，且同一 `App ID` 全网仅 1 条 WS；
-  - [ ] **身份作用域**：`allowed_users` 与 `trusted_peer_open_ids` 均采集自**本应用视角 `ou_...`**，跨机对账用 `cli_...` `app_id` 确认，绝不复制其他 Bot 配置里的 `ou_...`；
+  - [ ] **常驻守护与单连接（双轨适配）**：
+    - **常规持久化主机（Mac / 持久化 Linux）**：Bridge 与宿主守护均由 `launchd` / `systemd` 托管（带 `TZ`、`StartLimit*`、代理机加 `--require-proxy-env`），CLI 路径全部写绝对路径，且同一 `App ID` 全网仅 1 条 WS；
+    - **云端临时沙盒（如 VM 替换会清空 `/etc/systemd/system` 的宿主）**：将 unit 文件备份到持久化目录，并用参数化巡检模板 [examples/bridge-host/service-watch.sh.example](../examples/bridge-host/service-watch.sh.example)（单实例 `flock` + unit 丢失自动回装 + `bridge health` 探活）定期兜底。**恢复边界**：保证 VM 回收/崩溃后自动恢复，不保证回收期间零中断，期间消息可延迟但不得丢失。
+  - [ ] **身份作用域与群内热绑定**：`allowed_users` 与 `trusted_peer_open_ids` 均采集自**本应用视角 `ou_...`**，跨机对账用 `cli_...` `app_id` 确认，绝不复制其他 Bot 配置里的 `ou_...`。使用 `BridgeHostRuntime` 时支持**仅主人**在群里发 `@我 绑定 @某Bot` / `@我 解绑 @某Bot` 热更新 `0600` `trusted_peers.json` 并向主人私聊发回执（非主人指令一律忽略）。
   - [ ] **入站规范与规则复用**：走 `GET /events` Long-Poll 并落盘 `last_seq`，读顶层规范化 `chat_type` / `message_type` / `mentions[].is_self`（兼容 WS/REST 双形态），直接复用 `collab_probe.l1_rules` 或按 [examples/bridge-host/](../examples/bridge-host/) 落地严格 4 步顺序、防误杀叫停与 4 要素入群欢迎（30 分钟按群去重）；
-  - [ ] **派发防分叉与叫停闸**：派发同伴时 `send` 带 `--claim-id <人类原消息ID>` 并立刻 `wait-claim`（跨聊带 `--extra '{"dispatched_chat_id":"<oc_目标群>"}'`），180s 巡查只扫 `state=open&decision=escalated`；
-  - [ ] **面向用户的文案与跨机自我介绍**：进群欢迎语用 `collab_probe.l1_rules.build_group_welcome_text`（列同伴**名字**、粗粒度 `--runtime-env` 如 `Muse · 云端沙盒`、具体业务职责 `--responsibilities`、3 条用法、未发现同伴如何纳入；全部字段强制经 `sanitize_welcome_field()` 硬脱敏，绝不泄漏 token/路径/IP/内部 ID），所有回执/拦截提示不含 `认领`/`骨架`/`claim` 等工程词；主人私聊发「状态」/「刚才怎么没回」走 `format_human_status_reply`；
+  - [ ] **派发防分叉、90 秒等待提示与叫停闸**：派发同伴时 `send` 带 `--claim-id <人类原消息ID>` 并立刻 `wait-claim`（跨聊带 `--extra '{"dispatched_chat_id":"<oc_目标群>"}'`），180s 巡查只扫 `state=open&decision=escalated`；`BridgeHostRuntime` 巡检同时对等待超过 `90s`（可配 `--waiting-notice-seconds`）的 `waiting` 任务发送一次去重轻提示，**严格回源到原会话 `extra["chat_id"]`**（私聊任务只提示私聊，绝不泄漏到群）。
+  - [ ] **面向用户的文案、精确自我介绍与私聊启停通知**：进群欢迎语与 `@我 你是谁` / `自我介绍`（严格精确短句，不误伤「帮我介绍某项目」）统一走 `collab_probe.l1_rules.build_group_welcome_text`（列同伴**名字**、粗粒度 `--runtime-env` 如 `Muse · 云端沙盒`、具体业务职责 `--responsibilities`、3 条用法、未发现同伴如何纳入；全部字段强制经 `sanitize_welcome_field()` 硬脱敏，绝不泄漏 token/路径/IP/内部 ID），所有回执/拦截提示不含 `认领`/`骨架`/`claim` 等工程词；主人私聊发「状态」/「刚才怎么没回」走 `format_human_status_reply`；按需开启 `--lifecycle-notices --owner-dm-chat-id <oc_私聊>` 后，仅向主人私聊发送停机/崩溃恢复通知（`<60s` 无中断短重启自动抑制，绝不发群）。
   - [ ] **对话上下文连续性与诚实承诺（默认单通道 + 确定性上下文预注入）**：推荐直接复用可导入运行时 **`collab_probe.bridge_host.BridgeHostRuntime`**（默认单通道 `on_turn`——发给谁的飞书由谁本人处理、用自己的额度，不再各节点手抄循环）。**严禁只靠提示词让模型自己查历史**，也不要把历史塞进 Bridge `/events`；必须在 `claim` + 贴 `OK` 之后、唤醒处理回合**之前**由代码确定性预注入三块上下文：① 优先现拉 `GET /messages?page_size=10`（2s 超时 fail-open、内存缓冲兜底，带 `[主人]`/`[自己]`/`[同伴]` 角色标签且长文做**头尾保留截断**）；② 缺 `parent_id` 补拉 `GET /messages/{parent_id}`；③ 跨渠道读本地 `recent_work.jsonl` 尾部（超时/失败标 `context_incomplete=true` 照常唤醒；无真实后台任务承接时绝不承诺「搞定后自动发你」）。*注：若宿主自愿显式启用可选快速通道（`on_fast_turn` + `classify_turn`，默认关闭），须自备独立模型来源并承担跨通道上下文割裂风险，且两条通道必须共用同一份 `turn_context`。*
   - [ ] **上线三联自检**：① `feishu-at bridge selftest-fixtures` 11/11 全过；② `feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send` 全 `[PASS]`；③ `feishu-at bridge audit --state-dir <dir>` 确认认领与预算统计可读，并完成人工 1 简单 + 1 复杂双消息回源实测。
 
@@ -205,6 +207,13 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 > - 分类器必须校验 `sender_type` + 本地可信 Peer `ou_...` 白名单 + 纯确认静默 + 人类锚定 10 跳中继预算，防止陌生 Bot 触发或同伴互回死循环；
 > - 快路径若仅存私聊上下文，群消息默认升级完整链路处理（通过 `POST /claim` 的 `extra` 传递 `{chat_id, chat_type, reply_mention_user_id}`）；
 > - 进群前用 `feishu-at bridge selftest-fixtures --dump` 导出 11 条合成事件喂给宿主分类器做离线回归。
+
+##### A2. Muse 权限预授权与无客户端防卡死实操
+
+> **平台安全边界（必读）**：Meta Muse 的原生工具授权门由系统隔离的 Sentinel 进程掌握，目前**不向外部进程开放**「待授权事件拦截 / 飞书回传批准 / 挂起恢复」接口。`feishu-at` 无法绕过 Sentinel 把 Muse 原生授权弹窗转发到飞书卡片。请按以下四条实操把日常卡死概率降到最低：
+> 1. **提前预授权只读与高频无害连接器**：在 Muse 客户端中，对常用只读/查询类连接器或工具提前设为 **`Always allow`**（或 **`Ask for some actions`**，仅拦截敏感写操作），避免查日历、读文档、查笔记等日常操作反复弹窗；
+> 2. **敏感写操作前置自检与部分交付**：涉及发邮件、支付、外发消息、公开分享等 Sentinel 强制单次确认的操作时，先执行完所有无授权阻塞的步骤并**把已完成部分先行交付到飞书**，再明确告知主人「仅剩哪一步需要回到 Muse 客户端确认」，严禁整单干等或编造已完成；
+> 3. **高权限/需手机端随时审批的任务分流**：需要本机终端、代码仓库、服务器运维或「必须能在飞书手机端直接点同意」的任务，通过协作群 `@` 派发给同群的 **L2 内置网关节点（Codex / Antigravity / Claude Code，原生支持飞书持久化审批卡）** 或 **Hermes 节点**执行，Muse 专注负责跨平台记忆、信息整理与调度。
 
 ##### B. 老节点（旧 `muse.toml` 或自建 `listener.py`）→ `feishu-at bridge` 排空切换清单
 
@@ -271,7 +280,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
      - **仅群聊出站防双发收敛**：私聊（`p2p`）100% 走 Hermes 原生通道，**绝不改 `reply_expected`**；仅在群聊需要原生 `@` 时于 `pre_gateway_dispatch` 置 `event.reply_expected = False`，由 `transform_llm_output` 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**，发送失败一律返回 `None` 保留原文；
      - **严禁在 Skill / 系统提示词里教模型输出 `[SILENT]`**：`[SILENT]` 只能由 hook 代码在确认发送成功后返回；若模型误吐 `[SILENT]` 且本轮未发过消息，`transform_llm_output` 必须拦截并显式提示，防止吞掉人类回复；
      - **表情与展示完全尊重原生**：Hermes 原生已有 `Typing`（接单）、`CrossMark`（失败）、`tool_progress` 与 `show_reasoning` 等消息平台展示设置，**不要外挂叠贴 `OK`，也无需为接入 L1 改动原生展示设置**。运行 `feishu-at doctor` 可一键只读核验 `FEISHU_ALLOW_BOTS`、`bot_replies_expect_reply` 与 `approvals.timeout`。
-  5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
+  5. **群内审批人配置（严禁留 `["*"]`）**：若 `approvals.approvers` 为通配符 `["*"]`，群里任意成员均可点击审批按钮放行高风险命令（`feishu-at doctor` 会对此输出 `[WARN]`）；请显式收窄为主人本人的 `open_id`（`ou_...`），避免同伴 Bot 触发的审批既拦掉主人、又放行陌生人；
   6. **外部框架执行审批时效（接入 L1 前必检）**：Hermes 默认/旧配置下的 `approvals.timeout`（常见为 `60` 或 `300` 秒）到期后会直接 fail-closed 返回 `BLOCKED`，导致同伴 Bot 异步派发的任务在人类未第一时间点击时静默失败：
      - 建议将所属 profile 的 `config.yaml`（默认 `~/.hermes/config.yaml`，多 profile 时为 `$HERMES_HOME/profiles/<name>/config.yaml`）设为 `approvals.timeout: 3600`（`>= 600` 可通过 `feishu-at doctor` 的 `external_approval_policy` 检查）；
      - **严禁设为 `0` 或负数**：在 Hermes 源码中 `timeout <= 0` **不是无上限**，而是 0 秒窗口立即超时必挂 `BLOCKED`；
@@ -393,7 +402,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 |---|---|---|---|---|
 | 1 | **一键自动化探针自检（推荐首选）** | **所有 Bot** | `.venv/bin/feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（内置网关用 `--config ... --agent ... --probe-send`；Bridge 宿主另跑 `bridge selftest-fixtures` 与 `bridge audit`） | token、`bot/v3/info`、群列表（或私聊历史）、发消息、`OK` 表情、引用回复全部 `[PASS]`，探针消息自动撤回（撤回重试 3 次，残留会列出 `message_id`）；若报 `99991672` 按链接补权限并重新发布；Bridge 宿主 `selftest-fixtures` 11/11 且 `audit` 可见认领与预算摘要 |
 | 2 | **人工端到端双消息回源验收** | **所有 Bot** | 人类发送 **1 条简单消息**（如私聊/群内 `@Bot 今天几号`）+ **1 条复杂消息**（触发完整推理/工具链路）（因飞书禁止单 App ID 自发自收，需人类实测全链路） | Bot 给出接单表情（`OK` 或框架原生 `Typing`/`OnIt`，不重复混贴）并**引用回复**原消息（群内原生 `@人类`），**严禁出现双发重复回复**，并核对回复耗时正常 |
-| 3 | **常驻守护与断连自愈验收** | **所有 Bot** | 确认已由 `launchd` / `systemd` 托管（代理主机已配置 `0600` `EnvironmentFile`），手动 `kill` 接收进程后等待 10–15s | 进程自动重启并重新连上飞书 WebSocket，`health_snapshot` / `feishu-at status` 恢复健康，且 `local_receivers` 仅见 1 个实例无旧连接残留 |
+| 3 | **常驻守护与断连自愈验收** | **所有 Bot** | 常规主机确认已由 `launchd` / `systemd` 托管（代理主机已配置 `0600` `EnvironmentFile`），手动 `kill` 接收进程后等待 10–15s；云端临时沙盒另核对 [service-watch.sh.example](../examples/bridge-host/service-watch.sh.example) 备份目录与巡检生效 | 进程自动重启并重新连上飞书 WebSocket，`health_snapshot` / `feishu-at status` 恢复健康，且 `local_receivers` 仅见 1 个实例无旧连接残留（云沙盒明确保证回收后自动恢复、消息可延迟不丢，不保证回收期间零中断） |
 | 3.5 | **上下文连续性与诚实承诺验收** | **自主宿主（Bridge）** | ① **同渠道短跟进**：长讨论 + Bot 反问后，用户仅回一句极短补充（如「再加上 X 和 Y」）；② **跨渠道进度追问**：在旁聊/终端做完一件事后，去飞书私聊问进度并试探「搞定后发我」 | ① 准确衔接前文意图，不把短补充当全新问题反问；② 读状态板准确答出最新状态，查不到则明说，无真实后台任务承接时绝不空口承诺「搞定后自动发你」 |
 | 4 | **L2 首启暖场与控制面验收** | **仅 L2 内置网关** | 启动后查看主人私聊；执行 `feishu-at status`、聊天内 `/status`、`/team`、`/stop` 与高风险审批卡 | 首次启动自动收到自我介绍 + 上手速查卡 + 一键绑定卡；`feishu-at status` 显示运行中；`/team` 卡片与审批卡生效且无自动超时（外部框架跳过本项） |
 

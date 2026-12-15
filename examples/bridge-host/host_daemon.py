@@ -63,6 +63,9 @@ def run_host_loop(args: argparse.Namespace) -> int:
         relay_limit=args.relay_limit,
         on_turn=handle_accepted_task,
         auto_done=True,
+        owner_dm_chat_id=args.owner_dm_chat_id,
+        enable_lifecycle_notices=args.lifecycle_notices,
+        waiting_notice_seconds=args.waiting_notice_seconds,
     )
     return rt.run_forever()
 
@@ -88,6 +91,9 @@ def main() -> int:
     p.add_argument("--peer-open-id", action="append", default=[], help="trusted peer bot open_id (ou_..., repeatable)")
     p.add_argument("--context-file", default=None, help="optional path to cross-channel recent_work.jsonl")
     p.add_argument("--context-timeout", type=float, default=DEFAULT_CONTEXT_TIMEOUT, help="fail-open context fetch timeout in seconds (default 2.0)")
+    p.add_argument("--owner-dm-chat-id", default=None, help="optional owner DM chat_id (oc_...) for lifecycle & peer-bind receipts (also auto-learned)")
+    p.add_argument("--lifecycle-notices", action="store_true", help="send owner-DM-only graceful offline & crash-recovery online notices")
+    p.add_argument("--waiting-notice-seconds", type=float, default=90.0, help="send a single origin-return progress notice when waiting on a peer exceeds N seconds")
     p.add_argument("--relay-limit", type=int, default=DEFAULT_RELAY_LIMIT)
     return run_host_loop(p.parse_args())
 

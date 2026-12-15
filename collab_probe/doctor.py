@@ -1874,6 +1874,31 @@ def check_external_approval_policy(
             },
         }
 
+    # Zero-PII check: ONLY test whether `approvals.approvers` contains wildcard `*` (never store/print any open_id).
+    raw_approvers = approvals.get("approvers") if isinstance(approvals, dict) else None
+    has_wildcard_approver = (
+        (isinstance(raw_approvers, str) and raw_approvers.strip() == "*")
+        or (isinstance(raw_approvers, list) and any(isinstance(x, str) and x.strip() == "*" for x in raw_approvers))
+    )
+    if has_wildcard_approver:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"Hermes 审批人配置 approvals.approvers 包含通配符 `*`（{cfg_yaml}），"
+                "群内任意准入成员均可点击同意；建议收窄为主人本人的 open_id（ou_...）"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": timeout_disp,
+                "wildcard_approvers": True,
+                "fix_snippet": "approvals:\n  approvers:\n    - ou_<本应用视角下的主人open_id>",
+            },
+        }
+
     return {
         "name": "external_approval_policy",
         "status": "pass",
@@ -1887,6 +1912,7 @@ def check_external_approval_policy(
             "config_path": str(cfg_yaml),
             "mode": mode_str,
             "timeout": timeout_disp,
+            "wildcard_approvers": False,
         },
     }
 

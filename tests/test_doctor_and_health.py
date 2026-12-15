@@ -1105,3 +1105,29 @@ def test_doctor_external_hermes_config_consistency_and_skip_when_missing(tmp_pat
     (hermes_dir / "cache" / "scratch").mkdir(parents=True, exist_ok=True)
     scratch_env = _write_env(hermes_dir / "cache" / "scratch" / "muse.env", app_id="cli_muse_scratch", secret="sec")
     assert check_external_hermes_config(env_file=scratch_env, target_app_id="cli_muse_scratch", home_dir=home, environ={}) is None
+
+
+def test_doctor_external_approval_policy_warns_on_wildcard_approvers_zero_pii(tmp_path):
+    import json
+    from collab_probe.doctor import check_external_approval_policy
+
+    home = tmp_path / "home"
+    hermes_dir = home / ".hermes"
+    hermes_dir.mkdir(parents=True)
+    env_file = _write_env(hermes_dir / ".env", app_id="cli_hermes_wc", secret="sec")
+    (hermes_dir / "config.yaml").write_text(
+        "approvals:\n  mode: manual\n  timeout: 3600\n  approvers:\n    - '*'\n    - ou_secret_approver_never_leak\n",
+        encoding="utf-8",
+    )
+    res = check_external_approval_policy(
+        env_file=env_file,
+        target_app_id="cli_hermes_wc",
+        home_dir=home,
+        environ={},
+    )
+    assert res is not None
+    assert res["status"] == "warn"
+    assert res["details"]["wildcard_approvers"] is True
+    dumped = json.dumps(res, ensure_ascii=False)
+    assert "ou_secret_approver_never_leak" not in dumped
+    assert '["*"]' in dumped or "*" in dumped

@@ -38,6 +38,7 @@ from .l1_rules import (
     evaluate_inbound_event,
     extract_event_text,
     format_human_status_reply,
+    parse_bind_peer_command,
     truncate_head_tail,
 )
 
@@ -45,6 +46,8 @@ logger = logging.getLogger("collab_probe.bridge_host")
 
 _REMEMBERED_IGNORE_REASONS = frozenset({"untrusted_peer_bot", "untrusted_human", "stale_event"})
 DEFAULT_CONTEXT_TIMEOUT = 2.0
+DEFAULT_WAITING_NOTICE_SECONDS = 90.0
+DEFAULT_LIFECYCLE_MIN_DOWNTIME_SECONDS = 60.0
 
 TurnClassifier = Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], str]
 TurnHandler = Callable[[BridgeClient, dict[str, Any], dict[str, Any], dict[str, Any]], None]
@@ -73,6 +76,34 @@ def save_last_seq(path: Path, seq: int) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps({"last_seq": int(seq)}), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            json.dump(payload, out, ensure_ascii=False, indent=2)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
+def _read_json_dict(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def extract_rest_message_text(item: dict[str, Any]) -> str:
@@ -272,6 +303,11 @@ class BridgeHostRuntime:
         classify_turn: TurnClassifier | None = None,
         auto_done: bool = False,
         auto_done_on_escalated: bool = False,
+        owner_dm_chat_id: str | None = None,
+        enable_lifecycle_notices: bool = False,
+        lifecycle_min_downtime_seconds: float = DEFAULT_LIFECYCLE_MIN_DOWNTIME_SECONDS,
+        enable_waiting_notice: bool = True,
+        waiting_notice_seconds: float = DEFAULT_WAITING_NOTICE_SECONDS,
         client: Any | None = None,
         owner_label: str = "bridge-host",
     ) -> None:
@@ -292,6 +328,30 @@ class BridgeHostRuntime:
         self.inflight_dir = self.host_state / "inflight"
         self.inflight_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.seq_file = self.host_state / "last_seq.json"
+        self.peers_file = self.host_state / "trusted_peers.json"
+        self.heartbeat_file = self.host_state / "heartbeat.json"
+
+        # Merge persisted 0600 hot-bound peers into memory allowlist.
+        saved_peers = _read_json_dict(self.peers_file).get("peers")
+        self._peer_names: dict[str, str] = {}
+        if isinstance(saved_peers, dict):
+            for oid, label in saved_peers.items():
+                if isinstance(oid, str) and oid.startswith("ou_"):
+                    self.peers.add(oid)
+                    if isinstance(label, str) and label.strip():
+                        self._peer_names[oid] = label.strip()
+
+        hb = _read_json_dict(self.heartbeat_file)
+        self.owner_dm_chat_id: str | None = (
+            str(owner_dm_chat_id).strip()
+            if owner_dm_chat_id and str(owner_dm_chat_id).strip()
+            else (str(hb.get("owner_dm_chat_id") or "").strip() or None)
+        )
+        self.enable_lifecycle_notices = bool(enable_lifecycle_notices)
+        self.lifecycle_min_downtime_seconds = max(0.0, float(lifecycle_min_downtime_seconds))
+        self.enable_waiting_notice = bool(enable_waiting_notice)
+        self.waiting_notice_seconds = max(10.0, float(waiting_notice_seconds))
+        self._waiting_notified: set[str] = set()
 
         self.client = client if client is not None else BridgeClient(state_dir=bridge_state_dir)
         self._owns_client = client is None
@@ -312,6 +372,92 @@ class BridgeHostRuntime:
         self.bot_app_id: str | None = None
         self.bot_open_id: str | None = None
         self._refresh_identity()
+
+    def _save_trusted_peers(self) -> None:
+        data = {oid: self._peer_names.get(oid, "") for oid in sorted(self.peers)}
+        _write_private_json(self.peers_file, {"peers": data, "updated_at": time.time()})
+
+    def _write_heartbeat(self, *, clean_shutdown: bool = False, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        _write_private_json(
+            self.heartbeat_file,
+            {
+                "last_seen_at": ts,
+                "clean_shutdown": bool(clean_shutdown),
+                "owner_dm_chat_id": self.owner_dm_chat_id,
+            },
+        )
+
+    def _count_interrupted_claims(self) -> tuple[int, int]:
+        open_n, wait_n = 0, 0
+        try:
+            sc, sd = self.client.list_claims(state="open")
+            if sc == 200 and isinstance(sd, dict):
+                open_n = len(sd.get("claims") or [])
+            wc, wd = self.client.list_claims(state="waiting")
+            if wc == 200 and isinstance(wd, dict):
+                wait_n = len(wd.get("claims") or [])
+        except Exception:
+            pass
+        return open_n, wait_n
+
+    def notify_startup(self, *, now: float | None = None) -> bool:
+        """Send an owner-DM-only online/recovery notice if crashed or down > threshold (or tasks interrupted)."""
+        ts = time.time() if now is None else float(now)
+        prev = _read_json_dict(self.heartbeat_file)
+        self._write_heartbeat(clean_shutdown=False, now=ts)
+        if not self.enable_lifecycle_notices or not self.owner_dm_chat_id:
+            return False
+        prev_ts = prev.get("last_seen_at")
+        if not isinstance(prev_ts, (int, float)):
+            return False
+        downtime = max(0.0, ts - float(prev_ts))
+        was_clean = bool(prev.get("clean_shutdown"))
+        open_n, wait_n = self._count_interrupted_claims()
+        interrupted = open_n + wait_n
+        # Suppress spam on brief restarts unless active tasks were interrupted.
+        if interrupted == 0 and downtime < self.lifecycle_min_downtime_seconds:
+            return False
+        down_str = f"{int(downtime // 60)} 分 {int(downtime % 60)} 秒" if downtime >= 60 else f"{int(downtime)} 秒"
+        kind = "重启恢复上线" if was_clean else "异常中断后已恢复上线"
+        if interrupted > 0:
+            task_note = f"期间有 {interrupted} 项未完成任务可能被打断（处理中 {open_n}、等待同伴 {wait_n}），如需继续直接发消息即可。"
+        else:
+            task_note = "没有被打断的任务，随时可以继续找我。"
+        text = f"我已{kind}（离线约 {down_str}）。{task_note}"
+        try:
+            self.client.send(
+                chat_id=self.owner_dm_chat_id,
+                text=text,
+                idempotency_key=f"host-online:{int(ts // 30)}",
+                owner=self.owner_label,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("startup notice skipped: %s", exc)
+            return False
+
+    def notify_shutdown(self, *, now: float | None = None) -> bool:
+        """Send an owner-DM-only graceful shutdown notice (never posts to groups)."""
+        ts = time.time() if now is None else float(now)
+        self._write_heartbeat(clean_shutdown=True, now=ts)
+        if not self.enable_lifecycle_notices or not self.owner_dm_chat_id:
+            return False
+        open_n, wait_n = self._count_interrupted_claims()
+        interrupted = open_n + wait_n
+        extra = f"（当前有 {interrupted} 项进行中/等待中任务将被暂停）" if interrupted > 0 else ""
+        text = f"我正在下线维护{extra}，恢复上线后直接发消息即可继续。"
+        try:
+            self.client.send(
+                chat_id=self.owner_dm_chat_id,
+                text=text,
+                idempotency_key=f"host-offline:{int(ts // 30)}",
+                owner=self.owner_label,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("shutdown notice skipped: %s", exc)
+            return False
 
     def _refresh_identity(self) -> None:
         try:
@@ -360,7 +506,60 @@ class BridgeHostRuntime:
             )
             return "welcome"
 
-        # 2. Maintain per-group human-anchored relay budget (only Bot messages with native `@`)
+        # 2. Auto-learn owner DM chat_id + handle owner-only in-group `绑定 @某Bot` / `解绑 @某Bot`
+        if ev_type == "im.message.receive_v1" and chat_id:
+            stype = str(ev.get("sender_type") or "").lower()
+            soid = str(ev.get("sender_open_id") or "")
+            if stype == "user" and soid in self.owners:
+                if ev.get("chat_type") == "p2p" and self.owner_dm_chat_id != chat_id:
+                    self.owner_dm_chat_id = chat_id
+                    self._write_heartbeat(clean_shutdown=False)
+                bind_op = parse_bind_peer_command(extract_event_text(ev))
+                if bind_op in {"bind", "unbind"}:
+                    targets = [
+                        (str(m.get("open_id") or "").strip(), str(m.get("name") or "").strip())
+                        for m in (ev.get("mentions") or [])
+                        if isinstance(m, dict)
+                        and m.get("is_self") is not True
+                        and str(m.get("open_id") or "").startswith("ou_")
+                        and str(m.get("open_id") or "") not in self.owners
+                    ]
+                    if targets:
+                        changed_labels: list[str] = []
+                        for oid, nm in targets:
+                            disp = nm or "同伴机器人"
+                            if bind_op == "bind":
+                                self.peers.add(oid)
+                                if nm:
+                                    self._peer_names[oid] = nm
+                            else:
+                                self.peers.discard(oid)
+                                self._peer_names.pop(oid, None)
+                            changed_labels.append(disp)
+                        self._save_trusted_peers()
+                        verb = "已绑定可信同伴" if bind_op == "bind" else "已解绑同伴"
+                        receipt = f"{verb}：{'、'.join(changed_labels)}（已写入本机 0600 名单并即时生效）。"
+                        mid = str(ev.get("message_id") or "")
+                        # Send confirmation receipt to owner DM (or reply in-place if owner DM unknown).
+                        if self.owner_dm_chat_id:
+                            self.client.send(
+                                chat_id=self.owner_dm_chat_id,
+                                text=receipt,
+                                idempotency_key=f"peer-{bind_op}:{mid or ev.get('seq', 0)}",
+                                owner=self.owner_label,
+                            )
+                        else:
+                            self.client.send(
+                                chat_id=chat_id,
+                                text=receipt,
+                                reply_to_message_id=mid or None,
+                                mention_user_id=soid if ev.get("chat_type") == "group" else None,
+                                idempotency_key=f"peer-{bind_op}:{mid or ev.get('seq', 0)}",
+                                owner=self.owner_label,
+                            )
+                        return f"peer_{bind_op}"
+
+        # 3. Maintain per-group human-anchored relay budget (only Bot messages with native `@`)
         if ev_type == "im.message.receive_v1" and ev.get("chat_type") == "group" and chat_id:
             stype = str(ev.get("sender_type") or "").lower()
             if stype == "user" and str(ev.get("sender_open_id") or "") in self.owners:
@@ -431,6 +630,36 @@ class BridgeHostRuntime:
                 owner=self.owner_label,
             )
             return "help"
+
+        if act == "intro" and mid and chat_id:
+            self.client.claim(
+                message_id=mid, decision="fast", owner=self.owner_label, reason="intro_query", extra=verdict["extra"]
+            )
+            peer_names = list(self._peer_names.values())
+            if ev.get("chat_type") == "group":
+                try:
+                    pc, pd = self.client.list_chat_peers(chat_id=chat_id, page_size=50, max_pages=1)
+                    if pc == 200 and pd.get("ok"):
+                        for b in pd.get("discovered_bots") or []:
+                            if isinstance(b, dict) and b.get("display_name"):
+                                peer_names.append(str(b["display_name"]))
+                except Exception:
+                    pass
+            intro_text = build_group_welcome_text(
+                self.name,
+                discovered_bot_names=peer_names,
+                runtime_env=self.runtime_env,
+                responsibilities=self.responsibilities,
+            )
+            self.client.send(
+                chat_id=chat_id,
+                text=intro_text,
+                reply_to_message_id=mid,
+                origin_message_id=mid,
+                mention_user_id=verdict["extra"].get("reply_mention_user_id"),
+                owner=self.owner_label,
+            )
+            return "intro"
 
         if act in {"silent", "blocked"} and mid:
             # Strictly NO OK / Typing reaction on silent or blocked!
@@ -531,13 +760,42 @@ class BridgeHostRuntime:
 
         return act
 
-    def run_watchdog_once(self) -> None:
+    def run_watchdog_once(self, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else float(now)
+        self._write_heartbeat(clean_shutdown=False, now=ts)
         sc, sd = self.client.list_claims(state="open", decision="escalated", stale_seconds=180)
         if sc == 200:
             for cl in sd.get("claims") or []:
                 cmid = cl["message_id"]
                 if not (self.inflight_dir / f"{cmid}.json").exists():
                     logger.warning("stale escalated claim detected (no inflight worker): %s", cmid)
+        if self.enable_waiting_notice:
+            ac, ad = self.client.list_claims(state="waiting")
+            if ac == 200:
+                for cl in ad.get("claims") or []:
+                    cmid = str(cl.get("message_id") or "")
+                    if not cmid or cmid in self._waiting_notified:
+                        continue
+                    since = cl.get("updated_at") or cl.get("created_at")
+                    if not isinstance(since, (int, float)) or (ts - float(since)) < self.waiting_notice_seconds:
+                        continue
+                    extra = cl.get("extra") if isinstance(cl.get("extra"), dict) else {}
+                    origin_chat = str(extra.get("chat_id") or "").strip()
+                    if not origin_chat:
+                        continue
+                    # Strict origin-return: notify ONLY in the originating chat (DM never leaks to group!).
+                    self._waiting_notified.add(cmid)
+                    wait_sec = int(ts - float(since))
+                    try:
+                        self.client.send(
+                            chat_id=origin_chat,
+                            text=f"还在等同伴回复（已等待约 {wait_sec} 秒），请不用重复发；如需取消直接回「停止」即可。（无需回复）",
+                            reply_to_message_id=cmid,
+                            idempotency_key=f"waiting-notice:{cmid}",
+                            owner=self.owner_label,
+                        )
+                    except Exception as exc:
+                        logger.debug("waiting progress notice skipped for %s: %s", cmid, exc)
         wc, wd = self.client.list_claims(state="waiting", expired=True)
         if wc == 200:
             for cl in wd.get("claims") or []:
@@ -554,6 +812,7 @@ class BridgeHostRuntime:
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGTERM, _stop)
         logger.info("bridge-host started name=%s last_seq=%s", self.name, self.last_seq)
+        self.notify_startup()
 
         try:
             while not stopping:
@@ -580,6 +839,7 @@ class BridgeHostRuntime:
                     last_watchdog_at = now
                     self.run_watchdog_once()
         finally:
+            self.notify_shutdown()
             if self._owns_client and hasattr(self.client, "close"):
                 self.client.close()
         return 0

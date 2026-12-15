@@ -624,3 +624,46 @@ def test_compute_chat_relay_budget_counts_only_mentioned_bot_messages():
     b2 = compute_chat_relay_budget(events, relay_limit=10)
     assert b2["anchor_message_id"] == "om_h2"
     assert b2["used_with_at"] == 0
+
+
+def test_intro_query_and_bind_peer_command_exact_boundaries():
+    from collab_probe.l1_rules import is_intro_query, parse_bind_peer_command
+
+    # Positive exact intro queries
+    for q in ("你是谁", "你是谁？", "自我介绍", "介绍一下你自己", "介绍一下你", "@_user_1 你是谁"):
+        assert is_intro_query(q) is True, q
+
+    # Negative: loose "介绍" or real tasks MUST NOT trigger intro
+    for non_q in ("帮我介绍一下 React", "介绍下这个项目", "介绍一下这个方案的优缺点", "请给我介绍北京天气"):
+        assert is_intro_query(non_q) is False, non_q
+
+    # Bind / unbind peer commands
+    assert parse_bind_peer_command("@_user_1 绑定 @_user_2") == "bind"
+    assert parse_bind_peer_command("绑定同伴") == "bind"
+    assert parse_bind_peer_command("@_user_1 解绑 @_user_2") == "unbind"
+    assert parse_bind_peer_command("取消绑定") == "unbind"
+    assert parse_bind_peer_command("帮我绑定一下域名") is None
+    assert parse_bind_peer_command("这个功能怎么绑定？") is None
+
+    # evaluate_inbound_event routes `你是谁` to action="intro" when DM or group+@self, ignores group without @self
+    import json
+    owners = frozenset({SYNTHETIC_OWNER_OPEN_ID})
+    dm_intro = {
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_dm_1",
+        "chat_type": "p2p",
+        "message_id": "om_intro_dm",
+        "sender_type": "user",
+        "sender_open_id": SYNTHETIC_OWNER_OPEN_ID,
+        "message_type": "text",
+        "mentions": [],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "你是谁？"}, ensure_ascii=False)}}},
+    }
+    v_dm = evaluate_inbound_event(dm_intro, owner_open_ids=owners)
+    assert v_dm["action"] == "intro" and v_dm["should_react_ok"] is False
+
+    grp_no_at = {**dm_intro, "chat_id": "oc_g1", "chat_type": "group", "message_id": "om_intro_g0"}
+    assert evaluate_inbound_event(grp_no_at, owner_open_ids=owners)["action"] == "ignore"
+
+    grp_at = {**grp_no_at, "message_id": "om_intro_g1", "mentions": [{"open_id": "ou_self", "is_self": True}]}
+    assert evaluate_inbound_event(grp_at, owner_open_ids=owners)["action"] == "intro"

@@ -200,3 +200,158 @@ def test_single_channel_default_mode_disables_fast_path_and_routes_all_to_on_tur
     assert len(seen) == 1 and seen[0]["text"] == "今天几号"
     assert isinstance(seen[0]["ctx"].get("current_time"), str) and len(seen[0]["ctx"]["current_time"]) >= 16
     assert claims[0]["decision"] == "escalated"
+
+
+def test_v0234_owner_hot_bind_intro_lifecycle_and_90s_waiting_notice(tmp_path):
+    """Covers v0.2.3.4 BridgeHostRuntime additions:
+    1. Owner-only in-group `绑定 @某Bot` / `解绑 @某Bot` -> 0600 trusted_peers.json + owner DM receipt + reload persistence.
+    2. Exact `你是谁` intro query -> sanitized runtime_env + responsibilities.
+    3. Owner-DM-only lifecycle notices (brief clean restart suppressed; crash/interrupted reported; never sent to group).
+    4. 90s waiting progress notice -> deduplicated, strictly sent to origin `extra["chat_id"]` (DM task NEVER leaks to group).
+    """
+    import os
+    import stat
+
+    class RichFakeClient:
+        def __init__(self):
+            self.sent: list[dict] = []
+            self.claims: list[dict] = []
+            self.waiting_claims: list[dict] = []
+            self.open_claims: list[dict] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_self", "bot_open_id": "ou_self"}
+
+        def claim(self, **kw):
+            self.claims.append(kw)
+            return 201, {"ok": True}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
+
+        def list_chat_peers(self, *, chat_id: str, **_):
+            return 200, {"ok": True, "humans": [], "discovered_bots": [{"open_id": "ou_peer_new", "display_name": "Mini-Hermes"}]}
+
+        def list_claims(self, *, state=None, expired=False, **_):
+            if state == "waiting" and not expired:
+                return 200, {"claims": list(self.waiting_claims)}
+            if state == "open":
+                return 200, {"claims": list(self.open_claims)}
+            return 200, {"claims": []}
+
+    st_dir = tmp_path / "host_st"
+    client = RichFakeClient()
+    rt = BridgeHostRuntime(
+        name="Muse-1",
+        host_state_dir=st_dir,
+        owner_open_ids={"ou_owner"},
+        owner_dm_chat_id="oc_owner_dm",
+        enable_lifecycle_notices=True,
+        waiting_notice_seconds=90,
+        runtime_env="Muse · 云端沙盒 /root/.env",
+        responsibilities="日常信息整理与多 Agent 协同",
+        on_turn=lambda c, ev, v, ctx: None,
+        client=client,
+    )
+
+    # 1a. Non-owner attempting `绑定 @Mini-Hermes` -> ignored!
+    ev_non_owner = {
+        "seq": 1,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_bind_bad",
+        "sender_type": "user",
+        "sender_open_id": "ou_stranger",
+        "message_type": "text",
+        "mentions": [
+            {"key": "@_user_1", "open_id": "ou_self", "name": "Muse-1", "is_self": True},
+            {"key": "@_user_2", "open_id": "ou_peer_new", "name": "Mini-Hermes", "is_self": False},
+        ],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 绑定 @_user_2"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_non_owner) == "ignore"
+    assert "ou_peer_new" not in rt.peers
+
+    # 1b. Owner `绑定 @Mini-Hermes` -> updates in-memory peers, writes 0600 file, sends owner DM receipt
+    ev_bind = {**ev_non_owner, "seq": 2, "message_id": "om_bind_ok", "sender_open_id": "ou_owner"}
+    assert rt.process_event(ev_bind) == "peer_bind"
+    assert "ou_peer_new" in rt.peers
+    peers_file = st_dir / "trusted_peers.json"
+    assert peers_file.exists()
+    assert stat.S_IMODE(os.stat(peers_file).st_mode) == 0o600
+    assert any(s["chat_id"] == "oc_owner_dm" and "已绑定可信同伴" in s["text"] for s in client.sent)
+
+    # Reloaded runtime persists bound peer
+    rt2 = BridgeHostRuntime(name="Muse-1", host_state_dir=st_dir, owner_open_ids={"ou_owner"}, client=client)
+    assert "ou_peer_new" in rt2.peers
+
+    # 1c. Owner `解绑 @Mini-Hermes` -> revokes immediately
+    ev_unbind = {
+        **ev_bind,
+        "seq": 3,
+        "message_id": "om_unbind_ok",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 解绑 @_user_2"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_unbind) == "peer_unbind"
+    assert "ou_peer_new" not in rt.peers
+
+    # 2. Exact `你是谁` intro query -> sanitized runtime_env + responsibilities
+    ev_intro = {
+        "seq": 4,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_intro_1",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "Muse-1", "is_self": True}],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 你是谁？"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_intro) == "intro"
+    intro_msg = client.sent[-1]["text"]
+    assert "运行环境：Muse · 云端沙盒" in intro_msg
+    assert "/root/.env" not in intro_msg
+    assert "日常信息整理与多 Agent 协同" in intro_msg
+
+    # 3. Lifecycle notices: clean brief restart (<60s, 0 interrupted) suppressed; crash/downtime reported to owner DM ONLY
+    client.sent.clear()
+    assert rt.notify_shutdown(now=1000.0) is True
+    assert len(client.sent) == 1 and client.sent[0]["chat_id"] == "oc_owner_dm"
+    client.sent.clear()
+    assert rt.notify_startup(now=1020.0) is False  # 20s clean restart, 0 interrupted -> suppressed
+    assert client.sent == []
+
+    # Simulate unclean crash / >60s downtime with 1 open claim -> notifies owner DM only
+    client.open_claims = [{"message_id": "om_open_1", "decision": "escalated"}]
+    assert rt.notify_startup(now=1200.0) is True
+    assert len(client.sent) == 1
+    assert client.sent[0]["chat_id"] == "oc_owner_dm"
+    assert "1 项未完成任务" in client.sent[0]["text"]
+
+    # 4. 90s waiting progress notice: DM-originated task dispatched to group notifies DM ONLY, and only once!
+    client.sent.clear()
+    client.open_claims = []
+    client.waiting_claims = [
+        {
+            "message_id": "om_dm_origin_1",
+            "created_at": 2000.0,
+            "updated_at": 2000.0,
+            "waiting_for": "peer:Mini-Hermes",
+            "extra": {"chat_id": "oc_owner_dm", "chat_type": "p2p", "dispatched_chat_id": "oc_group_1"},
+        }
+    ]
+    # Before 90s -> no notice
+    rt.run_watchdog_once(now=2050.0)
+    assert client.sent == []
+    # At 95s -> sends once to oc_owner_dm (NEVER to oc_group_1!)
+    rt.run_watchdog_once(now=2095.0)
+    assert len(client.sent) == 1
+    assert client.sent[0]["chat_id"] == "oc_owner_dm"
+    assert client.sent[0]["reply_to_message_id"] == "om_dm_origin_1"
+    assert client.sent[0]["idempotency_key"] == "waiting-notice:om_dm_origin_1"
+    # Second tick -> deduplicated, does not resend
+    rt.run_watchdog_once(now=2150.0)
+    assert len(client.sent) == 1

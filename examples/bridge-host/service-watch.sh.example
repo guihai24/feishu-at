@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Optional daemon watchdog & systemd unit recovery template for ephemeral cloud sandboxes
+# (e.g. VMs where /etc/systemd/system is wiped on container/VM replacement, while a
+# persistent workspace directory survives).
+#
+# Standard persistent Linux/macOS hosts only need systemd (`Restart=always`) or launchd
+# (`KeepAlive=true`). Use this script ONLY on ephemeral-root cloud sandboxes, triggered
+# periodically (e.g. every 1-2 minutes via host cron or platform scheduler).
+#
+# Recovery boundary:
+# - Guarantees automatic recovery after VM recycle / process crash.
+# - Does NOT guarantee zero-downtime during VM recycle; in-flight messages may be delayed
+#   until Bridge reconnects, but will not be lost once Feishu/Bridge resumes.
+#
+# All paths and unit names are parameterized via environment variables. Never hardcode
+# personal paths, usernames, or credentials into this script.
+
+set -euo pipefail
+
+FAC_BRIDGE_UNIT="${FAC_BRIDGE_UNIT:-feishu-at-bridge.service}"
+FAC_HOST_UNIT="${FAC_HOST_UNIT:-feishu-at-host.service}"
+FAC_UNIT_BACKUP_DIR="${FAC_UNIT_BACKUP_DIR:-$HOME/.local/share/feishu-at/systemd-units}"
+FAC_SYSTEMD_DIR="${FAC_SYSTEMD_DIR:-/etc/systemd/system}"
+FAC_BRIDGE_STATE_DIR="${FAC_BRIDGE_STATE_DIR:-$HOME/.local/state/fac/bridge}"
+FAC_FEISHU_AT_BIN="${FAC_FEISHU_AT_BIN:-$HOME/.local/bin/feishu-at}"
+FAC_LOCK_FILE="${FAC_LOCK_FILE:-/tmp/feishu-at-service-watch.lock}"
+FAC_SYSTEMCTL_SCOPE="${FAC_SYSTEMCTL_SCOPE:-system}" # "system" or "user"
+
+# Single-instance guard so overlapping cron ticks never race.
+exec 9>"$FAC_LOCK_FILE"
+if ! flock -n 9; then
+  exit 0
+fi
+
+sc() {
+  if [ "$FAC_SYSTEMCTL_SCOPE" = "user" ]; then
+    systemctl --user "$@"
+  else
+    systemctl "$@"
+  fi
+}
+
+units_restored=0
+restore_unit_if_missing() {
+  local unit="$1"
+  local target="$FAC_SYSTEMD_DIR/$unit"
+  local backup="$FAC_UNIT_BACKUP_DIR/$unit"
+  if [ ! -f "$target" ]; then
+    if [ -f "$backup" ]; then
+      mkdir -p "$FAC_SYSTEMD_DIR"
+      cp "$backup" "$target"
+      chmod 0644 "$target"
+      units_restored=1
+      echo "[service-watch] restored missing unit: $target from $backup" >&2
+    else
+      echo "[service-watch] WARN: unit $target missing and backup $backup not found" >&2
+    fi
+  fi
+}
+
+restore_unit_if_missing "$FAC_BRIDGE_UNIT"
+restore_unit_if_missing "$FAC_HOST_UNIT"
+
+if [ "$units_restored" -eq 1 ]; then
+  sc daemon-reload
+fi
+
+ensure_active() {
+  local unit="$1"
+  if ! sc is-active --quiet "$unit"; then
+    sc enable --now "$unit" || sc restart "$unit"
+    echo "[service-watch] started inactive unit: $unit" >&2
+  fi
+}
+
+ensure_active "$FAC_BRIDGE_UNIT"
+ensure_active "$FAC_HOST_UNIT"
+
+# Probe Bridge health endpoint; restart Bridge unit if unresponsive or failed.
+if [ -x "$FAC_FEISHU_AT_BIN" ]; then
+  if ! "$FAC_FEISHU_AT_BIN" bridge health --state-dir "$FAC_BRIDGE_STATE_DIR" >/dev/null 2>&1; then
+    echo "[service-watch] bridge health probe failed; restarting $FAC_BRIDGE_UNIT" >&2
+    sc restart "$FAC_BRIDGE_UNIT"
+  fi
+fi

@@ -68,6 +68,16 @@ _HELP_COMMAND_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Exact short-utterance intro queries only (NEVER matches loose "介绍" in normal tasks).
+_INTRO_QUERY_RE = re.compile(
+    r"^(?:你是谁|你叫什么|自我介绍|介绍一下你自己|介绍一下你|你负责什么|你擅长什么|你的职责是什么|who are you)[？?！!。.\s]*$",
+    re.IGNORECASE,
+)
+
+# Exact short-utterance peer bind/unbind commands (after stripping `@_user_N` mention keys).
+_BIND_PEER_RE = re.compile(r"^(?:/bind|绑定|绑定同伴|添加同伴|信任同伴)[！!。.\s]*$", re.IGNORECASE)
+_UNBIND_PEER_RE = re.compile(r"^(?:/unbind|解绑|解绑同伴|移除同伴|取消绑定|取消信任)[！!。.\s]*$", re.IGNORECASE)
+
 _MENTION_KEY_RE = re.compile(r"@_user_\d+\s*")
 _REPLY_PREFIX_HEAD_RE = re.compile(
     r"^\s*\[Replying to(?: your previous message| an earlier scheduled cron delivery \([^)\n]*\))?:",
@@ -231,6 +241,24 @@ def is_human_stop_command(text: str) -> bool:
 def is_help_command(text: str) -> bool:
     cleaned = _MENTION_KEY_RE.sub("", (text or "")).strip()
     return bool(cleaned and _HELP_COMMAND_RE.fullmatch(cleaned))
+
+
+def is_intro_query(text: str) -> bool:
+    """True ONLY for exact short-utterance self-intro queries (never matches loose '介绍')."""
+    cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
+    return bool(cleaned and len(cleaned) <= 20 and _INTRO_QUERY_RE.fullmatch(cleaned))
+
+
+def parse_bind_peer_command(text: str) -> str | None:
+    """Return 'bind' or 'unbind' ONLY for exact short owner peer-binding commands (with @ peer)."""
+    cleaned = _MENTION_KEY_RE.sub("", strip_reply_quote_prefix(text or "")).strip()
+    if not cleaned or len(cleaned) > 16 or "\n" in cleaned:
+        return None
+    if _BIND_PEER_RE.fullmatch(cleaned):
+        return "bind"
+    if _UNBIND_PEER_RE.fullmatch(cleaned):
+        return "unbind"
+    return None
 
 
 DEFAULT_ROLE_AUTONOMOUS_HOST = "日常信息整理、长期记忆与跨群协同"
@@ -649,6 +677,16 @@ def evaluate_inbound_event(
             "action": "status",
             "should_react_ok": False,
             "reason": "human_status_query",
+            "text": text,
+            "claim_decision": "fast",
+            "extra": extra,
+        }
+
+    if is_intro_query(text):
+        return {
+            "action": "intro",
+            "should_react_ok": False,
+            "reason": "intro_query",
             "text": text,
             "claim_decision": "fast",
             "extra": extra,
