@@ -327,6 +327,7 @@ def build_group_welcome_text(
     capabilities: str | None = None,
     trusted_only: bool = True,
     team_command_hint: bool = False,
+    ack_emoji_label: str = "OK 表情",
     max_names: int = MAX_WELCOME_PEER_NAMES,
 ) -> str:
     """Build a plain-language group welcome (<= 8 lines, no jargon, no secrets/paths/IDs).
@@ -364,8 +365,9 @@ def build_group_welcome_text(
     else:
         lines.append(f"- 暂时还没认识本群的其他机器人（{join_hint}）")
 
+    ack_lbl = sanitize_welcome_field(ack_emoji_label, fallback="OK 表情", max_chars=24)
     lines.append("- 怎么用我：")
-    lines.append("  1. 在群里 @我 下任务，或直接私聊我（我给你的消息贴上 OK 表情，就代表已接单）")
+    lines.append(f"  1. 在群里 @我 下任务，或直接私聊我（我给你的消息贴上 {ack_lbl}，就代表已接单）")
     stop_hint = "随时发 /stop，" if team_command_hint else "随时发「停止」或「不用了」，"
     lines.append(f"  2. {stop_hint}我会立刻停下手头的任务")
     if team_command_hint:

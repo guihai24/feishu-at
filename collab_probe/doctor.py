@@ -1505,8 +1505,10 @@ def _is_hermes_target(
         if cfg_mode != "native":
             return False, None
         eff_aid = target_app_id or raw_aid
-        if cfg_cred and ".hermes" in cfg_cred.lower():
-            return True, Path(cfg_cred).expanduser()
+        if cfg_cred:
+            cef = Path(cfg_cred).expanduser().resolve()
+            if _is_hermes_env_path(cef, hermes_home):
+                return True, cef
         matched_env = _matches_any_hermes_env(eff_aid)
         if matched_env is not None:
             return True, matched_env
@@ -1516,7 +1518,7 @@ def _is_hermes_target(
 
     if env_file:
         ef = Path(env_file).expanduser().resolve()
-        if ".hermes" in str(ef).lower() or ef.parent == hermes_home or hermes_home in ef.parents:
+        if _is_hermes_env_path(ef, hermes_home):
             return True, ef
 
     matched_env = _matches_any_hermes_env(target_app_id)
@@ -1530,6 +1532,22 @@ def _is_hermes_target(
             if "hermes" in detected:
                 return True, None
     return False, None
+
+
+def _is_hermes_env_path(path: Path, hermes_home: Path) -> bool:
+    """True ONLY for real Hermes profile `.env` files (`$HERMES_HOME/.env` or
+    `$HERMES_HOME/profiles/<name>/.env`), never matching arbitrary temp dirs under
+    `~/.hermes/cache/scratch`."""
+    try:
+        resolved = path.expanduser().resolve()
+        hh = hermes_home.expanduser().resolve()
+    except OSError:
+        return False
+    if resolved == hh / ".env":
+        return True
+    if resolved.name == ".env" and resolved.parent.parent == hh / "profiles":
+        return True
+    return False
 
 
 def _read_non_secret_env_keys(path: Path, allowed_keys: frozenset[str]) -> dict[str, str]:
@@ -1595,7 +1613,7 @@ def check_external_hermes_config(
         env_candidates.append(Path(env_file).expanduser())
     env_candidates.append(cfg_yaml.parent / ".env")
 
-    non_secret_keys = frozenset({"FEISHU_ALLOW_BOTS", "FEISHU_REACTIONS"})
+    non_secret_keys = frozenset({"FEISHU_ALLOW_BOTS", "FEISHU_REACTIONS", "FEISHU_BOT_OPEN_ID"})
     env_vals: dict[str, str] = {}
     found_env_file = False
     for cand in env_candidates:
@@ -1654,18 +1672,21 @@ def check_external_hermes_config(
         if raw_rx in {"false", "0", "no", "off"}
         else "hermes_native (保留原生 Typing+CrossMark，无需外挂 OK)"
     )
+    has_bot_oid_fallback = bool(env_vals.get("FEISHU_BOT_OPEN_ID", "").strip())
+    oid_note = "已配 FEISHU_BOT_OPEN_ID 兜底" if has_bot_oid_fallback else "可选：在 .env 补 FEISHU_BOT_OPEN_ID 作启动探测兜底"
 
     if issues:
         return {
             "name": "external_hermes_config",
             "status": "warn",
             "required": False,
-            "summary": f"Hermes 跨 Bot 互通配置有 {len(issues)} 项待补齐：{'；'.join(issues)}（表情：{reaction_owner}）",
+            "summary": f"Hermes 跨 Bot 互通配置有 {len(issues)} 项待补齐：{'；'.join(issues)}（表情：{reaction_owner}；{oid_note}）",
             "details": {
                 "framework": "hermes",
                 "config_path": str(cfg_yaml),
                 "issues": issues,
                 "reaction_owner": reaction_owner,
+                "has_bot_open_id_fallback": has_bot_oid_fallback,
                 "fix_snippet": "\n".join(snippets),
             },
         }
@@ -1673,11 +1694,12 @@ def check_external_hermes_config(
         "name": "external_hermes_config",
         "status": "pass",
         "required": False,
-        "summary": f"Hermes 跨 Bot 互通配置就绪（FEISHU_ALLOW_BOTS={allow_bots}、bot_replies_expect_reply=true；表情：{reaction_owner}）",
+        "summary": f"Hermes 跨 Bot 互通配置就绪（FEISHU_ALLOW_BOTS={allow_bots}、bot_replies_expect_reply=true；表情：{reaction_owner}；{oid_note}）",
         "details": {
             "framework": "hermes",
             "config_path": str(cfg_yaml),
             "reaction_owner": reaction_owner,
+            "has_bot_open_id_fallback": has_bot_oid_fallback,
         },
     }
 

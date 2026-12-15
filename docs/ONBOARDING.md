@@ -270,7 +270,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
      - **纯确认静默走 `pre_gateway_dispatch` → `{"action": "skip", "reason": ...}`**（判定前先剥离框架注入的 `[Replying to ...]` 含嵌套引用前缀）：在事件进入回合前直接丢弃，零模型调用、零文本、不贴表情。**不要用 `pre_llm_call` 返回 `block` / `[SILENT]`**——Hermes `silence_allowed()` 在人类回合（`reply_expected=True`）会把 `[SILENT]` 替换成可见报错文案；
      - **仅群聊出站防双发收敛**：私聊（`p2p`）100% 走 Hermes 原生通道，**绝不改 `reply_expected`**；仅在群聊需要原生 `@` 时于 `pre_gateway_dispatch` 置 `event.reply_expected = False`，由 `transform_llm_output` 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**，发送失败一律返回 `None` 保留原文；
      - **严禁在 Skill / 系统提示词里教模型输出 `[SILENT]`**：`[SILENT]` 只能由 hook 代码在确认发送成功后返回；若模型误吐 `[SILENT]` 且本轮未发过消息，`transform_llm_output` 必须拦截并显式提示，防止吞掉人类回复；
-     - **表情与工具进度完全尊重原生**：Hermes 原生已有 `Typing`（接单）与 `CrossMark`（失败）及工具进度展示，**不要外挂叠贴 `OK`，也不要强行关掉原生 `tool_progress`**。运行 `feishu-at doctor` 可一键只读核验 `FEISHU_ALLOW_BOTS`、`bot_replies_expect_reply` 与 `approvals.timeout`。
+     - **表情与展示完全尊重原生**：Hermes 原生已有 `Typing`（接单）、`CrossMark`（失败）、`tool_progress` 与 `show_reasoning` 等消息平台展示设置，**不要外挂叠贴 `OK`，也无需为接入 L1 改动原生展示设置**。运行 `feishu-at doctor` 可一键只读核验 `FEISHU_ALLOW_BOTS`、`bot_replies_expect_reply` 与 `approvals.timeout`。
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
   6. **外部框架执行审批时效（接入 L1 前必检）**：Hermes 默认/旧配置下的 `approvals.timeout`（常见为 `60` 或 `300` 秒）到期后会直接 fail-closed 返回 `BLOCKED`，导致同伴 Bot 异步派发的任务在人类未第一时间点击时静默失败：
      - 建议将所属 profile 的 `config.yaml`（默认 `~/.hermes/config.yaml`，多 profile 时为 `$HERMES_HOME/profiles/<name>/config.yaml`）设为 `approvals.timeout: 3600`（`>= 600` 可通过 `feishu-at doctor` 的 `external_approval_policy` 检查）；

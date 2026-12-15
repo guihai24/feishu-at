@@ -1099,6 +1099,9 @@ def test_doctor_external_hermes_config_consistency_and_skip_when_missing(tmp_pat
     assert c_pass is not None and c_pass["status"] == "pass"
     assert "hermes_native" in c_pass["details"]["reaction_owner"]
 
-    # 4. Non-Hermes app -> None
+    # 4. Non-Hermes app -> None (even when env_file sits inside ~/.hermes/cache/scratch TMPDIR!)
     muse_env = _write_env(tmp_path / "muse.env", app_id="cli_muse_only", secret="sec")
     assert check_external_hermes_config(env_file=muse_env, target_app_id="cli_muse_only", home_dir=home, environ={}) is None
+    (hermes_dir / "cache" / "scratch").mkdir(parents=True, exist_ok=True)
+    scratch_env = _write_env(hermes_dir / "cache" / "scratch" / "muse.env", app_id="cli_muse_scratch", secret="sec")
+    assert check_external_hermes_config(env_file=scratch_env, target_app_id="cli_muse_scratch", home_dir=home, environ={}) is None

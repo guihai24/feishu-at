@@ -1,14 +1,15 @@
 # `examples/hermes-l1-hook` — Hermes 1.0.3+ 最小 L1 接管参考实现
 
 > **适用版本**：Hermes Agent `1.0.3+`（原生飞书 WebSocket 通道）。
-> **核心原则（不干预原生体验）**：完全保留 Hermes 原生的 `Typing`/`CrossMark` 表情、原生工具进度展示（`tool_progress`）与原生私聊（`p2p`）回复；本片段仅介入**跨 Bot 群聊互通必需的 2 个最小 seam**。
+> **核心原则（不干预原生体验）**：完全保留 Hermes 原生的 `Typing`/`CrossMark` 表情、原生 `tool_progress` / `show_reasoning` 展示与原生私聊（`p2p`）回复；本片段仅介入跨 Bot 群聊互通必需的最小 seam（`pre_gateway_dispatch` 静默与 origin 捕获、`pre_llm_call` 6 小时 `session_id` 绑定且不贴表情、`transform_llm_output` 群聊单一出口）。
 
-## 解决哪三个真实坑
+## 核心设计要点
 
 1. **纯确认静默不能走 `pre_llm_call` 返回 `[SILENT]`**：Hermes `gateway/response_filters.py::silence_allowed()` 在人类回合（`reply_expected=True`）会把 `[SILENT]` 替换成可见报错文案。正解是在 **`pre_gateway_dispatch`** 返回 `{"action": "skip", "reason": "l1_closing_ack"}`，在事件进入回合前直接丢弃（零模型调用、零文本、不贴表情）。
 2. **群聊原生 `@` + 引用回复防双发（绝不碰私聊、绝不教模型吐 `[SILENT]`）**：
    - 仅在 **群聊（`chat_type == "group"`）** 的 `pre_gateway_dispatch` 记录回源信息并置 `event.reply_expected = False`，私聊（`p2p`）100% 走 Hermes 原生不动；
-   - 由 **`transform_llm_output`** 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**；发送失败一律返回 `None` 保留原文；
+   - 由 **`pre_llm_call`** 仅将待处理 `chat_id` 的 origin 绑定到 `session_id`（**6 小时 TTL**，解决长回合 >5 分钟丢失与同群并发覆盖问题；**绝不贴任何表情**）；
+   - 由 **`transform_llm_output`** 优先按 `session_id` 取出 origin 发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**；发送失败一律返回 `None` 保留原文；
    - **安全红线**：严禁在 LLM Skill 或系统提示词里教模型自己输出 `[SILENT]`；若模型误吐 `[SILENT]` 且本轮并未发过消息，`transform_llm_output` 会拒绝静默并返回可见提示。
 3. **长引用前缀击穿收口判定**：Hermes 会把被引用消息拼在正文前（含 `your previous message` 与 `cron delivery` 变体及嵌套引用）。判定前先调用 `strip_reply_quote_prefix()` 再判 `is_closing_ack()`。
 

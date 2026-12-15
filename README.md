@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3-0F172A?style=flat-square" alt="v0.2.3.3" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3.1-0F172A?style=flat-square" alt="v0.2.3.3.1" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -220,7 +220,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | 通用接入指南：现状体检、单连接防冲突、从零/增量分流、主人配对与验收清单。 |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | 协作协议规范：飞书权限/事件/回调清单、L1 契约、外部框架兼容要求与 L2 扩展定义。 |
 | [examples/bridge-host/](examples/bridge-host/) | 自主宿主（如 Meta Muse）基于 `feishu-at bridge` + `l1_rules.py` 的可运行最小 Long-Poll 骨架与 `systemd` 模板。 |
-| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默、`transform_llm_output` 单一出口与 `OK` 回执）。 |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默、`pre_llm_call` 6h 会话 origin 绑定、`transform_llm_output` 群聊单一出口；保留原生表情与展示）。 |
 | [config.example.toml](config.example.toml) | 网关配置模板（默认 `collab_style = "clean"`，仅引用本地凭据文件路径）。 |
 | [AGENTS.md](AGENTS.md) | 面向 Coding Agent 的仓库结构、测试命令与开发不变量。 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发环境、PR 自查清单与脱敏规范。 |

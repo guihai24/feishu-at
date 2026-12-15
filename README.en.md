@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3-0F172A?style=flat-square" alt="v0.2.3.3" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3.1-0F172A?style=flat-square" alt="v0.2.3.3.1" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -220,7 +220,7 @@ The system is cleanly split into two layers so external frameworks only need L1 
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | Universal onboarding guide (CN): environment check, single-connection guard, Branch 2A/2B, owner pairing, and Step 4 acceptance checklist. |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | Full L1/L2 protocol specification (CN): Feishu scopes/events/callbacks, external-framework compatibility contract, and API payloads. |
 | [examples/bridge-host/](examples/bridge-host/) | Runnable minimal Long-Poll host skeleton + `systemd` template for autonomous hosts (e.g. Meta Muse) using `feishu-at bridge` and `l1_rules.py`. |
-| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip, `transform_llm_output` single exit, and `OK` ACK). |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip, `pre_llm_call` 6h session-origin binding, `transform_llm_output` group exit; keeps native reactions & UI). |
 | [config.example.toml](config.example.toml) | Annotated gateway configuration template (defaults to `collab_style = "clean"`, credential file paths only). |
 | [AGENTS.md](AGENTS.md) | Repository map, test commands, and non-negotiable invariants for coding agents. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, PR checklist, and privacy hygiene rules. |

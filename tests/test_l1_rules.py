@@ -355,12 +355,12 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     monkeypatch.setattr(mod, "_send", lambda *a, **kw: None)
     assert mod.transform_llm_output(response_text="结果如下", session_id="s1", platform="feishu") is None
 
-    # 5. transform_llm_output: stale ORIGIN (>300s) is discarded and does not reply to old message
-    mod.ORIGIN["oc_g1"] = {"mid": "om_stale", "at": "ou_owner", "ts": mod.time.monotonic() - 400.0}
+    # 5. transform_llm_output: stale ORIGIN (>6h) is discarded and does not reply to old message
+    mod.ORIGIN["oc_g1"] = {"mid": "om_stale", "at": "ou_owner", "ts": mod.time.monotonic() - 22000.0}
     assert mod.transform_llm_output(response_text="结果如下", session_id="s_stale", platform="feishu") is None
 
-    # 6. transform_llm_output: fresh ORIGIN + send succeeds -> returns [SILENT]
-    mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner", "ts": mod.time.monotonic()}
+    # 6. transform_llm_output: fresh ORIGIN (>5 min but <6h) + send succeeds -> returns [SILENT]
+    mod.ORIGIN["oc_g1"] = {"mid": "om_3", "at": "ou_owner", "ts": mod.time.monotonic() - 1800.0}
     monkeypatch.setattr(mod, "_send", lambda *a, **kw: "om_sent_3")
     assert mod.transform_llm_output(response_text="结果如下", session_id="s2", platform="feishu") == "[SILENT]"
 
@@ -373,9 +373,17 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     assert mod.pre_gateway_dispatch(ev_lark) is None
     assert mod.ORIGIN["oc_g1"]["at"] == "ou_peer_bot_real"
 
-    # 8. Respect native UX: no pre_llm_call reaction hook, DM keeps reply_expected=True, and
-    #    LLM-hallucinated `[SILENT]` without confirmed send is NEVER swallowed!
-    assert not hasattr(mod, "pre_llm_call")
+    # 8. pre_llm_call binds origin to session_id (no reactions, concurrent turns isolated),
+    #    DM keeps reply_expected=True, and LLM-hallucinated `[SILENT]` without send is NEVER swallowed!
+    assert mod.ORIGIN_TTL_SECONDS == 21600.0
+    mod.pre_llm_call(platform="feishu", session_id="sess_A")
+    assert mod.ORIGIN_BY_SESSION["sess_A"]["mid"] == "om_4"
+    ev_b = _ev("另一条并发任务", mid="om_5", user_id="ou_peer2")
+    mod.pre_gateway_dispatch(ev_b)
+    mod.pre_llm_call(platform="feishu", session_id="sess_B")
+    assert mod.ORIGIN_BY_SESSION["sess_A"]["mid"] == "om_4"
+    assert mod.ORIGIN_BY_SESSION["sess_B"]["mid"] == "om_5"
+
     ev_dm = _ev("你好，在吗", chat_type="p2p", mid="om_dm_1", user_id="ou_owner")
     assert mod.pre_gateway_dispatch(ev_dm) is None
     assert ev_dm.reply_expected is True
@@ -408,6 +416,10 @@ def test_welcome_runtime_env_responsibilities_and_hard_sanitization():
     assert "- 运行环境：Hermes · Linux 云服务器（仅响应主人与已确认的同伴）" in welcome
     assert "- 负责业务：负责官网维护、服务巡检与线上日志排障" in welcome
     assert "10.0.0.8" not in welcome and "/var/log" not in welcome
+
+    # Native-reaction frameworks can customize ack_emoji_label without promising OK
+    w_native = build_group_welcome_text("Ops-Hermes", ack_emoji_label="接单表情")
+    assert "贴上 接单表情" in w_native and "OK 表情" not in w_native
 
     # Head-tail truncation preserves both opening topic and closing question
     long_msg = "【方案讨论】给四个产品做环境头像。" + ("中间细节说明。" * 80) + "这个改法行吗？"
