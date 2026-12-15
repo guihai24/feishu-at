@@ -373,6 +373,15 @@ def test_hermes_l1_hook_reference_seams(monkeypatch):
     assert mod.pre_gateway_dispatch(ev_lark) is None
     assert mod.ORIGIN["oc_g1"]["at"] == "ou_peer_bot_real"
 
+    # 8. Respect native UX: no pre_llm_call reaction hook, DM keeps reply_expected=True, and
+    #    LLM-hallucinated `[SILENT]` without confirmed send is NEVER swallowed!
+    assert not hasattr(mod, "pre_llm_call")
+    ev_dm = _ev("你好，在吗", chat_type="p2p", mid="om_dm_1", user_id="ou_owner")
+    assert mod.pre_gateway_dispatch(ev_dm) is None
+    assert ev_dm.reply_expected is True
+    hal_res = mod.transform_llm_output(response_text="[SILENT]", session_id="s_unsent", platform="feishu")
+    assert hal_res is not None and hal_res != "[SILENT]" and "静默标记" in hal_res
+
 
 def test_welcome_runtime_env_responsibilities_and_hard_sanitization():
     from collab_probe.l1_rules import sanitize_welcome_field, truncate_head_tail

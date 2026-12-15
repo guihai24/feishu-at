@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.2-0F172A?style=flat-square" alt="v0.2.3.2" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3-0F172A?style=flat-square" alt="v0.2.3.3" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -110,7 +110,7 @@ Requirements:
    - From scratch (Branch 2A): Codex / Antigravity / Claude Code install this L2 gateway directly; autonomous hosts without a native Feishu channel (e.g. Meta Muse) use `feishu-at bridge` + `examples/bridge-host/` (do not hand-roll a listener or use the frozen legacy `muse_cli`).
    - Already connected (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` to avoid silence-gate and duplicate-reply pitfalls).
 3. Complete Step 2.5 Owner Pairing using your own App ID (never copy another bot's open_id).
-4. Persist the mandatory L1 rules (strict origin-return, single-target native @, OK reaction ACK, fail-closed attribution, closing-ack silence, and explicit stop handling) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible.
+4. Persist the mandatory L1 rules (strict origin-return, single-target native @, reaction ACK — keep native Typing/OnIt on frameworks that already have it without stacking OK, fail-closed attribution, closing-ack silence, and explicit stop handling) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible. For native-channel frameworks, preserve native DM, reactions, and tool progress UX.
 5. Run `feishu-at doctor --probe-send` for live self-test (plus `feishu-at bridge selftest-fixtures` on Bridge hosts), output a concise verification report, and walk me through the Step 4 acceptance checklist.
 ```
 
@@ -242,8 +242,8 @@ Feishu/Lark <code>open_id</code> values (<code>ou_...</code>) are strictly app-s
 <br />
 
 1. **OpenClaw**: Enable `im:message.group_at_msg.include_bot:readonly` (or `im:message.group_msg`) in Feishu Open Platform and set `channels.feishu.allowBots: true` in `openclaw.json`; use `renderMode: "raw"` or native `text`/`post` APIs rather than streaming CardKit cards when `@`-mentioning peers.
-2. **Hermes config (`config.yaml` + `.env`)**: Set `gateway.bot_loop_guard` (`bot_replies_expect_reply: true`, `max_hops: 20`, `max_events: 40`), `approvals.timeout: 3600` (avoids 60s silent timeout; never set `0`), `display.platforms.feishu.tool_progress: false` (stops per-tool card spam in group chats), and set `FEISHU_BOT_OPEN_ID` explicitly in `.env`.
-3. **Hermes silence & outbound native `@` (`1.0.3+`)**: Standard Markdown replies emit `post(md)` without native `at` tags, and returning `[SILENT]` from `pre_llm_call` turns into a visible error on human turns. Follow [examples/hermes-l1-hook/](examples/hermes-l1-hook/) (`pre_gateway_dispatch` -> `skip` for silence, plus `event.reply_expected = False` + `transform_llm_output` for single outbound delivery).
+2. **Hermes interop config (`config.yaml` + `.env`)**: Set `gateway.bot_loop_guard` (`bot_replies_expect_reply: true`, `max_hops: 20`, `max_events: 40`), `approvals.timeout: 3600` (avoids 60s silent timeout; never set `0`), and set `FEISHU_ALLOW_BOTS=mentions` + `FEISHU_BOT_OPEN_ID` in `.env`. Keep Hermes native reactions and `tool_progress` untouched.
+3. **Hermes group silence & outbound native `@` (`1.0.3+`)**: Standard Markdown replies emit `post(md)` without native `at` tags, and returning `[SILENT]` from `pre_llm_call` turns into a visible error on human turns. Follow [examples/hermes-l1-hook/](examples/hermes-l1-hook/) (group-only `pre_gateway_dispatch` -> `skip` + `transform_llm_output`, 100% native DM, never instruct the LLM to output `[SILENT]`).
 4. **Inbound compatibility**: `feishu-at` automatically recognizes `OK` / `Typing` / `OnIt` ACKs and interactive card replies from external bots.
 
 See the [Inbound Compatibility Contract](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) and [Onboarding Step 4](docs/ONBOARDING.md).

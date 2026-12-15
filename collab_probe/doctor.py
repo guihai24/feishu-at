@@ -1561,10 +1561,12 @@ def check_external_hermes_config(
     home_dir: Path | None = None,
     environ: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Read-only, zero-PII check of Hermes L1 collaboration settings.
+    """Read-only, zero-PII check of Hermes L1 minimum interoperability settings.
 
-    Inspects ONLY non-secret collaboration toggles (`FEISHU_ALLOW_BOTS`, `FEISHU_REACTIONS`,
-    `gateway.bot_loop_guard.bot_replies_expect_reply`, `display.platforms.feishu.tool_progress`).
+    Inspects ONLY the non-secret toggles strictly required for cross-bot interop
+    (`FEISHU_ALLOW_BOTS`, `gateway.bot_loop_guard.bot_replies_expect_reply`) and reports
+    informational `FEISHU_REACTIONS` status. Deliberately does NOT warn on or override
+    Hermes native UX settings such as `tool_progress`.
     Returns SKIP (never FAIL) when local Hermes config files are absent.
     """
     home = (home_dir or Path.home()).expanduser().resolve()
@@ -1646,18 +1648,11 @@ def check_external_hermes_config(
         issues.append("gateway.bot_loop_guard.bot_replies_expect_reply 未设为 true（第 2 轮引用追问会被吞）")
         snippets.append("gateway:\n  bot_loop_guard:\n    bot_replies_expect_reply: true\n    max_hops: 20\n    max_events: 40")
 
-    disp = yaml_data.get("display") if isinstance(yaml_data.get("display"), dict) else {}
-    plats = disp.get("platforms") if isinstance(disp.get("platforms"), dict) else {}
-    f_disp = plats.get("feishu") if isinstance(plats.get("feishu"), dict) else {}
-    if f_disp.get("tool_progress") is not False:
-        issues.append("display.platforms.feishu.tool_progress 未设为 false（工具调用会往群里刷卡片）")
-        snippets.append("display:\n  platforms:\n    feishu:\n      tool_progress: false")
-
     raw_rx = env_vals.get("FEISHU_REACTIONS", "").strip().lower()
     reaction_owner = (
-        "plugin_ok (FEISHU_REACTIONS=false)"
+        "custom (FEISHU_REACTIONS=false)"
         if raw_rx in {"false", "0", "no", "off"}
-        else "hermes_native (Typing+CrossMark; 插件勿叠贴 OK)"
+        else "hermes_native (保留原生 Typing+CrossMark，无需外挂 OK)"
     )
 
     if issues:
@@ -1665,7 +1660,7 @@ def check_external_hermes_config(
             "name": "external_hermes_config",
             "status": "warn",
             "required": False,
-            "summary": f"Hermes L1 配置有 {len(issues)} 项待补齐：{'；'.join(issues)}（表情责任方：{reaction_owner}）",
+            "summary": f"Hermes 跨 Bot 互通配置有 {len(issues)} 项待补齐：{'；'.join(issues)}（表情：{reaction_owner}）",
             "details": {
                 "framework": "hermes",
                 "config_path": str(cfg_yaml),
@@ -1678,7 +1673,7 @@ def check_external_hermes_config(
         "name": "external_hermes_config",
         "status": "pass",
         "required": False,
-        "summary": f"Hermes L1 核心配置一致（FEISHU_ALLOW_BOTS={allow_bots}、bot_replies_expect_reply=true、tool_progress=false；表情责任方：{reaction_owner}）",
+        "summary": f"Hermes 跨 Bot 互通配置就绪（FEISHU_ALLOW_BOTS={allow_bots}、bot_replies_expect_reply=true；表情：{reaction_owner}）",
         "details": {
             "framework": "hermes",
             "config_path": str(cfg_yaml),

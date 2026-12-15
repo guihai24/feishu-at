@@ -1,21 +1,22 @@
 # `examples/hermes-l1-hook` — Hermes 1.0.3+ 最小 L1 接管参考实现
 
-> **适用版本**：Hermes Agent `1.0.3+`（原生飞书 WebSocket 通道）。本目录仅作脱敏参考片段，不与 `feishu-at` 核心运行时耦合。
+> **适用版本**：Hermes Agent `1.0.3+`（原生飞书 WebSocket 通道）。
+> **核心原则（不干预原生体验）**：完全保留 Hermes 原生的 `Typing`/`CrossMark` 表情、原生工具进度展示（`tool_progress`）与原生私聊（`p2p`）回复；本片段仅介入**跨 Bot 群聊互通必需的 2 个最小 seam**。
 
 ## 解决哪三个真实坑
 
 1. **纯确认静默不能走 `pre_llm_call` 返回 `[SILENT]`**：Hermes `gateway/response_filters.py::silence_allowed()` 在人类回合（`reply_expected=True`）会把 `[SILENT]` 替换成可见报错文案。正解是在 **`pre_gateway_dispatch`** 返回 `{"action": "skip", "reason": "l1_closing_ack"}`，在事件进入回合前直接丢弃（零模型调用、零文本、不贴表情）。
-2. **原生 `@` + 引用回复导致双发**：Hermes 原生回复走 `post(md)` 不含原生 `{"tag": "at"}`，旁路发 REST 会产生两条消息。正解是在 `pre_gateway_dispatch` 记录回源信息并置 **`event.reply_expected = False`**，再由 **`transform_llm_output`** 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**；发送失败一律返回 `None` 保留原文，绝不吞掉真故障。
-3. **长引用前缀击穿收口判定**：Hermes 会把被引用消息拼在正文前（`[Replying to: "<原文>"]\n\n收到，谢谢，无需回复`，同伴回执还可能嵌套引用）。判定前必须先调用 `strip_reply_quote_prefix()`（支持嵌套引用）再判 `is_closing_ack()`。
+2. **群聊原生 `@` + 引用回复防双发（绝不碰私聊、绝不教模型吐 `[SILENT]`）**：
+   - 仅在 **群聊（`chat_type == "group"`）** 的 `pre_gateway_dispatch` 记录回源信息并置 `event.reply_expected = False`，私聊（`p2p`）100% 走 Hermes 原生不动；
+   - 由 **`transform_llm_output`** 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**；发送失败一律返回 `None` 保留原文；
+   - **安全红线**：严禁在 LLM Skill 或系统提示词里教模型自己输出 `[SILENT]`；若模型误吐 `[SILENT]` 且本轮并未发过消息，`transform_llm_output` 会拒绝静默并返回可见提示。
+3. **长引用前缀击穿收口判定**：Hermes 会把被引用消息拼在正文前（含 `your previous message` 与 `cron delivery` 变体及嵌套引用）。判定前先调用 `strip_reply_quote_prefix()` 再判 `is_closing_ack()`。
 
-## 配套推荐配置（`~/.hermes/config.yaml`）
+## 最小必要配置（`~/.hermes/config.yaml`）
+
+仅配置跨 Bot 互通必需项，**无需修改 Hermes 原生 `tool_progress` 或 `FEISHU_REACTIONS`**：
 
 ```yaml
-display:
-  platforms:
-    feishu:
-      tool_progress: false   # 关闭群内每个工具调用刷出的 Working/terminal 卡片噪音
-
 gateway:
   bot_loop_guard:
     bot_replies_expect_reply: true

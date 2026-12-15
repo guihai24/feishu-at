@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.2-0F172A?style=flat-square" alt="v0.2.3.2" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.3-0F172A?style=flat-square" alt="v0.2.3.3" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -110,7 +110,7 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
    - 尚未接入飞书（Branch 2A）：Codex / Antigravity / Claude Code 直接安装本仓库 L2 网关；无原生通道的自主宿主（如 Meta Muse）直接使用 `feishu-at bridge` + `examples/bridge-host/`（勿从零手写监听器，也勿用已冻结的 `muse_cli`）；
    - 已接入飞书（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑）。
 3. 用你自己的 App ID 完成 Step 2.5 主人配对（不复制其他 Bot 的 open_id）。
-4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、OK 表情回执、严格归属、纯确认消息静默与显式叫停）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移。
+4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、接单表情回执——原生已有 Typing/OnIt 的框架直接沿用不叠贴 OK、严格归属、纯确认消息静默与显式叫停）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移；对原生通道框架仅补互通必需项，不干预其原生私聊、表情与工具进度展示。
 5. 运行 `feishu-at doctor --probe-send` 完成在线探针自检（Bridge 宿主加跑 `feishu-at bridge selftest-fixtures`），输出简明检查报告并带我跑完 Step 4 验收清单。
 ```
 
@@ -242,8 +242,8 @@ uv pip install --python .venv/bin/python --no-deps -e .
 <br />
 
 1. **OpenClaw**：需在飞书开放平台开启 `im:message.group_at_msg.include_bot:readonly`（或 `im:message.group_msg`），并在 `openclaw.json` 中设置 `channels.feishu.allowBots: true`；主动 `@` 同伴时勿依赖流式 CardKit，应走 `renderMode: "raw"` 或原生 `text` / `post` API。
-2. **Hermes 关键配置（`config.yaml` + `.env`）**：设置 `gateway.bot_loop_guard`（`bot_replies_expect_reply: true`、`max_hops: 20`、`max_events: 40`）、`approvals.timeout: 3600`（避免默认 60s 静默超时，严禁设为 `0`）、`display.platforms.feishu.tool_progress: false`（关闭群内工具调用刷卡片噪音），并在 `.env` 显式写入 `FEISHU_BOT_OPEN_ID` 兜底启动探测。
-3. **Hermes 静默与出站原生 `@`（`1.0.3+`）**：默认 Markdown 回复会发成不带原生 `at` 元素的 `post(md)`，且 `pre_llm_call` 返回 `[SILENT]` 在人类回合会被替换成报错；请直接参考 [examples/hermes-l1-hook/](examples/hermes-l1-hook/)，静默走 `pre_gateway_dispatch` → `skip`、出站配合 `event.reply_expected = False` + `transform_llm_output` 收敛防双发。
+2. **Hermes 互通配置（`config.yaml` + `.env`）**：设置 `gateway.bot_loop_guard`（`bot_replies_expect_reply: true`、`max_hops: 20`、`max_events: 40`）、`approvals.timeout: 3600`（避免默认 60s 静默超时，严禁设为 `0`），并在 `.env` 显式写入 `FEISHU_ALLOW_BOTS=mentions` 与 `FEISHU_BOT_OPEN_ID` 兜底；原生表情与 `tool_progress` 保持框架默认即可，无需干预。
+3. **Hermes 群聊静默与出站原生 `@`（`1.0.3+`）**：默认 Markdown 回复会发成不带原生 `at` 元素的 `post(md)`，且 `pre_llm_call` 返回 `[SILENT]` 在人类回合会被替换成报错；请参考 [examples/hermes-l1-hook/](examples/hermes-l1-hook/)（仅群聊接入 `pre_gateway_dispatch` → `skip` 与 `transform_llm_output` 单一出口，私聊保持 100% 原生，严禁在提示词/Skill 中教模型输出 `[SILENT]`）。
 4. **入站兼容**：`feishu-at` 已自动兼容外部 Bot 的 `OK` / `Typing` / `OnIt` 接单表情及入站交互卡片回报解析。
 
 详见 [L1 外部框架入站兼容性契约](docs/COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 与 [接入指南 Step 4](docs/ONBOARDING.md)。

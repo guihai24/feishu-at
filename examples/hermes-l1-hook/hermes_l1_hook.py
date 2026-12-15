@@ -1,15 +1,18 @@
 """Minimal sanitized L1 hook reference for Hermes Agent 1.0.3+ (Feishu native channel).
 
-Verified against Hermes 1.0.3 on Linux (aarch64) with three decoupled seams:
-  1. `pre_gateway_dispatch`: strip nested `[Replying to: ...]` quote prefix -> drop pure
+Principle: respect Hermes's native UX (keep native `Typing`/`CrossMark` reactions, native
+`tool_progress` cards, and 100% native private DM handling). Only hook the 2 minimal seams
+required for group cross-bot L1 interoperability:
+  1. `pre_gateway_dispatch`: strip nested `[Replying to ...]` quote prefix -> drop pure
      closing-acks with `{"action": "skip"}` BEFORE turn creation (zero LLM call, zero text,
-     zero reaction); for accepted group turns, record origin metadata and set
-     `event.reply_expected = False` so `transform_llm_output` can suppress duplicates.
-  2. `transform_llm_output`: single outbound exit — if a tool already delivered this turn,
+     zero reaction); for accepted GROUP turns ONLY (never touch DM `p2p`!), record origin
+     metadata and set `event.reply_expected = False` so seam #2 can suppress duplicates.
+  2. `transform_llm_output`: single group outbound exit — if a tool already delivered this turn,
      return `"[SILENT]"`; otherwise send native `@` + quoted `post` via Feishu REST with
      deterministic `uuid5` and return `"[SILENT]"` ONLY when `code == 0` (on any send failure,
-     return `None` so Hermes still delivers the raw text — never swallow real errors).
-  3. `pre_llm_call`: post `OK` reaction only after seam #1 has accepted the event.
+     return `None` so Hermes still delivers the raw text).
+     CRITICAL GUARD: NEVER instruct the LLM in its prompt/Skill to output `"[SILENT]"`. If the
+     LLM itself hallucinates `"[SILENT]"` when no tool actually delivered, refuse to swallow it!
 
 Credentials stay in the framework adapter layer (`FEISHU_TENANT_TOKEN` injected/cached there);
 this reference snippet contains zero real IDs, tokens, or host paths.
@@ -19,7 +22,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
 import time
 from typing import Any
 from urllib import request as urlrequest
@@ -164,11 +166,6 @@ def _chat_of(session_id: str | None) -> str:
     raise NotImplementedError("wire to your Hermes session store")
 
 
-def _react_last_inbound(session_id: str, emoji: str) -> None:
-    """Framework adapter hook: POST /im/v1/messages/{mid}/reactions (log errors, never block)."""
-    raise NotImplementedError("wire to your Hermes Feishu adapter reaction helper")
-
-
 def pre_gateway_dispatch(event: Any = None, **_: Any) -> dict[str, str] | None:
     """Seam 1 (Silence + Origin capture): drop pure closing-acks before turn creation."""
     if event is None or getattr(event, "internal", False):
@@ -197,32 +194,27 @@ def transform_llm_output(
     platform: str | None = None,
     **_: Any,
 ) -> str | None:
-    """Seam 2 (Single outbound exit): suppress duplicate only after confirmed REST delivery."""
-    if platform != "feishu" or not (response_text or "").strip():
+    """Seam 2 (Single group outbound exit): suppress duplicate only after confirmed REST delivery.
+
+    Refuses to silently swallow a turn if the LLM itself hallucinated `[SILENT]` without any
+    confirmed outbound send.
+    """
+    if platform != "feishu":
+        return None
+    cleaned = (response_text or "").strip()
+    if not cleaned:
         return None
     if SENT.pop(session_id or "", None):
         return SILENT
+    # Guard against LLM hallucinating `[SILENT]` (e.g. from a polluted Skill/prompt) with zero sent messages!
+    if cleaned == SILENT:
+        return "（抱歉，本轮模型误输出了内部静默标记导致正文未发出，请再发一次我马上回复。）"
     chat_id = _chat_of(session_id)
     origin = _take_origin(chat_id)
     if not origin.get("mid"):
         return None
-    mid = _send(chat_id, response_text.strip(), origin.get("at", ""), origin["mid"], f"turn:{origin['mid']}")
+    mid = _send(chat_id, cleaned, origin.get("at", ""), origin["mid"], f"turn:{origin['mid']}")
     if not mid:  # Fail-open: never swallow real send errors into silence
         return None
     SENT[session_id or ""] = time.time()
     return SILENT
-
-
-def pre_llm_call(platform: str | None = None, session_id: str | None = None, **_: Any) -> None:
-    """Seam 3 (Single Reaction Owner): post `OK` ONLY when Hermes native reactions are disabled.
-
-    Hermes Feishu adapter natively posts `Typing` (inbound ACK) and `CrossMark` (failure) when
-    `FEISHU_REACTIONS` is unset or `true`. Stacking an extra `OK` on top causes duplicate/mixed
-    reactions across Hermes instances. Only post `OK` here when `FEISHU_REACTIONS=false`.
-    """
-    if platform != "feishu" or not session_id:
-        return None
-    if _env("FEISHU_REACTIONS").lower() not in {"false", "0", "no", "off"}:
-        return None
-    threading.Thread(target=_react_last_inbound, args=(session_id, "OK"), daemon=True).start()
-    return None

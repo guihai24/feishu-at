@@ -50,7 +50,7 @@
 1. **框架是否会在收到 `@` 后自动把 LLM 回复发出？**
 2. **是否有出站拦截点（outbound hook）或“静默本次默认回复”的开关？**
 - 若框架会**强制自动回复**（且格式不含原生 `@`），又额外通过 Skill/脚本旁路发一条原生 `@` 消息，就会出现**同一句话发两遍**且夹带工具卡片/提示噪音（典型如 Hermes 未拦截默认回复时一边发无 `@` 回复一边跑发送脚本）。
-- 体检结论必须如实告知人类：有拦截点（例如 Hermes 的 `pre_llm_call` 返回 `{"action": "block"}` 可直接中止默认回复以落地纯确认静默）则在适配层接管；无拦截点则避免旁路双发。
+- 体检结论必须如实告知人类：有拦截点（例如 Hermes 1.0.3+ 在 `pre_gateway_dispatch` 返回 `{"action": "skip"}` 可在进模型前直接丢弃纯确认消息）则在适配层接管；无拦截点则避免旁路双发。**重要原则**：对自带原生飞书通道的框架，保留其原生私聊、原生表情（如 `Typing`）与原生进度展示，只介入跨 Bot 互通必需的最小边界。
 - **凭据安全边界**：`APP_SECRET` 应尽量留在框架/网关适配层，仅向 Agent 暴露 `send_with_at / reply / react` 最小能力，避免将明文 `.env` 扩散给所有可读文件的 Agent/Skill。
 
 ---
@@ -253,7 +253,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   1. 开放平台权限开启 `im:message.group_at_msg.include_bot:readonly`（或 `im:message.group_msg`）与 `im:message:readonly` 并发布版本；
   2. `channels.feishu.allowBots` 设为 `true`（默认 `false` 会静默拦截所有同伴 Bot），配置 `groupPolicy: "allowlist"` + `groupAllowFrom: ["oc_..."]` + `requireMention: true`；
   3. `channels.defaults.botLoopProtection` 保持开启（默认 60s 内每 Bot 对 20 次事件、冷却 60s）；
-  4. 避免用**流式 CardKit 卡片**发送 L1 终态回报（飞书只在建卡瞬间推送一次事件，后续 patch 不重推）；主动 `@` 同伴 Bot 时勿依赖 `renderMode: "card"`，应改用 `renderMode: "raw"` 或飞书原生 `text`/`post` API/Skill。
+  4. 人类普通对话保留 OpenClaw 原生卡片体验即可；**仅在群里向同伴 Bot 发起原生 `@` 派发或 L1 终态回报时**，避开流式 CardKit（飞书只在建卡瞬间推一次事件，后续 patch 不重推）与卡片内 `<at>`，改用 `renderMode: "raw"` 或飞书原生 `text`/`post` API。
 - **Hermes 必查项**（`.env` + `config.yaml`）：
   1. `FEISHU_ALLOW_BOTS=mentions`（默认 `none` 会直接拒收所有同伴 Bot！）；建议在 `.env` 中显式配置 `FEISHU_BOT_OPEN_ID=<本Bot的ou_...>` 作兜底（适配器虽会自动调 `/bot/v3/info` 探测，但加兜底可防止启动瞬间网络抖动导致永久 `self_ids_unknown` 吞消息）；
   2. 群白名单与提及策略：`FEISHU_GROUP_POLICY=allowlist`、`FEISHU_REQUIRE_MENTION=true`（注意均带 `FEISHU_` 前缀）；若提示 `No home channel is set`，在目标群/私聊执行一次 `/sethome` 或明确告知用户忽略，避免群内噪音；
@@ -266,10 +266,11 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
          max_events: 40
      ```
      （保留默认 `window_seconds` / `cooldown_seconds` 兜底真死循环；若重发超时任务给 Hermes，勿发一字不差的重复文本以免触发 `duplicate` 去重。）
-  4. **出站原生 `@`、防双发与静默拦截（Hermes 1.0.3+ 实测三条 seam，参考 [examples/hermes-l1-hook/](../examples/hermes-l1-hook/)）**：
-     - **纯确认静默必须走 `pre_gateway_dispatch` → `{"action": "skip", "reason": ...}`**（判定前先剥离框架注入的 `[Replying to: ...]` 含嵌套引用前缀）：在事件进入鉴权/回合前直接丢弃，零模型调用、零文本、不贴表情。**不要用 `pre_llm_call` 返回 `block` / `[SILENT]`**——Hermes `gateway/response_filters.py::silence_allowed()` 在人类回合（`reply_expected=True`）不承认静默标记，会把 `[SILENT]` 替换成可见报错文案；
-     - **出站防双发收敛点**：Hermes 原生 Markdown 回复走 `post(md)` 不含原生 `{"tag": "at"}`，需在 `pre_gateway_dispatch` 记录回源信息并置 **`event.reply_expected = False`**，再由 **`transform_llm_output`** 统一收敛（工具已发过直接返回 `[SILENT]` 压掉框架副本；未发过则走飞书 REST 发 `post` 原生 `@` + 引用 + `uuid5`，**仅在 `code == 0` 时返回 `[SILENT]`，发送失败一律返回 `None` 保留原文**，绝不把真故障吞成静默）；
-     - **接单表情遵循「单一表情责任方」**：Hermes 默认 `FEISHU_REACTIONS=true` 已自带 `Typing`（接单）与 `CrossMark`（失败），**插件不应再叠贴 `OK`**（避免同一条消息混贴多枚表情；仅在显式关闭 `FEISHU_REACTIONS=false` 时才由 `pre_llm_call` 贴 `OK`）。运行 `feishu-at doctor` 的 `external_hermes_config` 检查可一键核验以上配置。
+  4. **群聊静默与原生 `@` 防双发（Hermes 1.0.3+ 最小 2 个 seam，参考 [examples/hermes-l1-hook/](../examples/hermes-l1-hook/)；原生私聊、原生表情与原生 `tool_progress` 一律保留不动）**：
+     - **纯确认静默走 `pre_gateway_dispatch` → `{"action": "skip", "reason": ...}`**（判定前先剥离框架注入的 `[Replying to ...]` 含嵌套引用前缀）：在事件进入回合前直接丢弃，零模型调用、零文本、不贴表情。**不要用 `pre_llm_call` 返回 `block` / `[SILENT]`**——Hermes `silence_allowed()` 在人类回合（`reply_expected=True`）会把 `[SILENT]` 替换成可见报错文案；
+     - **仅群聊出站防双发收敛**：私聊（`p2p`）100% 走 Hermes 原生通道，**绝不改 `reply_expected`**；仅在群聊需要原生 `@` 时于 `pre_gateway_dispatch` 置 `event.reply_expected = False`，由 `transform_llm_output` 统一发 `post`（原生 `@` + 引用 + `uuid5`），**仅在 `code == 0` 时返回 `[SILENT]`**，发送失败一律返回 `None` 保留原文；
+     - **严禁在 Skill / 系统提示词里教模型输出 `[SILENT]`**：`[SILENT]` 只能由 hook 代码在确认发送成功后返回；若模型误吐 `[SILENT]` 且本轮未发过消息，`transform_llm_output` 必须拦截并显式提示，防止吞掉人类回复；
+     - **表情与工具进度完全尊重原生**：Hermes 原生已有 `Typing`（接单）与 `CrossMark`（失败）及工具进度展示，**不要外挂叠贴 `OK`，也不要强行关掉原生 `tool_progress`**。运行 `feishu-at doctor` 可一键只读核验 `FEISHU_ALLOW_BOTS`、`bot_replies_expect_reply` 与 `approvals.timeout`。
   5. **群内审批人配置**：若收窄了 `approvals.approvers`，必须显式写入主人 `open_id`（或 `admins`），避免同伴 Bot 触发的审批把主人自己拦掉；
   6. **外部框架执行审批时效（接入 L1 前必检）**：Hermes 默认/旧配置下的 `approvals.timeout`（常见为 `60` 或 `300` 秒）到期后会直接 fail-closed 返回 `BLOCKED`，导致同伴 Bot 异步派发的任务在人类未第一时间点击时静默失败：
      - 建议将所属 profile 的 `config.yaml`（默认 `~/.hermes/config.yaml`，多 profile 时为 `$HERMES_HOME/profiles/<name>/config.yaml`）设为 `approvals.timeout: 3600`（`>= 600` 可通过 `feishu-at doctor` 的 `external_approval_policy` 检查）；
@@ -277,8 +278,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
      - **真实边界说明**：与 `feishu-at` L2 网关的 SQLite 异步持久化审批卡不同，Hermes 审批会阻塞当前工具调用并占用该会话，且进程重启会丢失该次等待；`3600` 适用于「人类几十分钟内可响应」的异步协作，无人值守场景请走框架自身的 `unattended` 拒绝语义而非调大超时；
      - **鸡生蛋避坑**：若 agent 自己执行 `hermes config set approvals.timeout 3600` 时被它自己的 60 秒审批门禁拦住，请**人类在终端手动执行**该命令（改完即生效）；若设置 `approvals.mode: off`，`doctor` 会输出 `SKIP` 并提示高风险命令无人把关的风险；
      - **安全红线**：凡触发审批超时或被拒（`BLOCKED`），接收方必须立即停下并向派发方如实回报「阻塞于人工审批」，**严禁通过改写命令形态或换工具绕过审批门禁**；
-  7. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情；
-  8. **关闭群内工具调用刷屏卡片**：在 `config.yaml` 中设置 `display.platforms.feishu.tool_progress: false`，否则每次工具调用都会往群里推送「⏳ Working / 💻 terminal」过程卡片，严重干扰多 Bot 协作群阅读。
+  7. **人类表情回应**：Hermes 会把人类给其消息点的任意表情（如 👍）转成新对话轮次唤醒，提醒人类避免随手给 Hermes 消息贴表情。
 - **其他外部框架（Muse / 自研网关等）**：按 [docs/COLLABORATION-PROTOCOL.md](COLLABORATION-PROTOCOL.md#18-外部框架入站兼容性契约inbound-compatibility-contract) 逐条核对 10 项兼容契约。
 - **外部框架常驻守护安装、改配置生效与防旧连接残留（所有外部框架必做）**：
   - **安装常驻守护（避免机器重启后静默失联）**：外部框架应优先使用自身守护命令安装系统服务，切勿同时用 `feishu-at up` 与框架自带守护双开：
@@ -349,7 +349,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
   - 私聊 `DM → Group → DM`：私聊收到的任务去协作群单 `@` 派发，收到群内回报后回到原私聊窗口**引用回复原私聊消息**（群里不泄露对人类的最终汇报）。
   - 原消息被撤回导致 `reply` 同步报错时最多降级为普通发送一次；网络未知错误不自动重发。
 - [ ] **自然语言单目标原生 `@`**：绝不把内部 JSON 协议壳发到群里；一条派发只 `@` 一个 Bot；去掉正文冗余重复 `@`。
-- [ ] **接单 `OK` 表情回执**：受理任务后第一时间给触发消息贴 `OK` 表情（推荐累加 `OK → Typing → OneSecond → DONE`）；表情失败不阻断任务。
+- [ ] **接单表情回执（单一责任方）**：受理任务后第一时间给出唯一接单表情（L2 网关与 Bridge 宿主默认贴 `OK`，推荐 `OK → DONE`；自带原生表情的外部框架如 Hermes `Typing` / OpenClaw `OnIt` 直接沿用原生，**绝不叠贴第二枚 `OK`**）；表情失败不阻断任务。
 - [ ] **Fail-Closed 严格归属**：依赖引用回复链（`parent_id`）和/或短任务号（如 `任务A1B2`）匹配回报；归属不明时严禁盲猜“最近一条任务”。
 - [ ] **防死循环与静默收口**：绝不把任务派回给直接派发者；收到纯确认/致谢/免回复消息（`收到`、`好的`、`谢谢`、`无需回复`、入群握手等）必须绝对静默；遵守人类锚定群接力预算（默认每轮人类发言最多 10 次，禁止定时自动清零）。
 
@@ -392,7 +392,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 | # | 验收场景 | 适用范围 | 触发方式 | 预期结果 |
 |---|---|---|---|---|
 | 1 | **一键自动化探针自检（推荐首选）** | **所有 Bot** | `.venv/bin/feishu-at doctor --env-file <凭据> --chat-id <oc_...> --probe-send`（内置网关用 `--config ... --agent ... --probe-send`；Bridge 宿主另跑 `bridge selftest-fixtures` 与 `bridge audit`） | token、`bot/v3/info`、群列表（或私聊历史）、发消息、`OK` 表情、引用回复全部 `[PASS]`，探针消息自动撤回（撤回重试 3 次，残留会列出 `message_id`）；若报 `99991672` 按链接补权限并重新发布；Bridge 宿主 `selftest-fixtures` 11/11 且 `audit` 可见认领与预算摘要 |
-| 2 | **人工端到端双消息回源验收** | **所有 Bot** | 人类发送 **1 条简单消息**（如私聊/群内 `@Bot 今天几号`）+ **1 条复杂消息**（触发完整推理/工具链路）（因飞书禁止单 App ID 自发自收，需人类实测全链路） | Bot 贴 `OK` 表情并**引用回复**原消息（群内原生 `@人类`），**严禁出现双发重复回复**，并核对快路径与复杂链路分段耗时正常 |
+| 2 | **人工端到端双消息回源验收** | **所有 Bot** | 人类发送 **1 条简单消息**（如私聊/群内 `@Bot 今天几号`）+ **1 条复杂消息**（触发完整推理/工具链路）（因飞书禁止单 App ID 自发自收，需人类实测全链路） | Bot 给出接单表情（`OK` 或框架原生 `Typing`/`OnIt`，不重复混贴）并**引用回复**原消息（群内原生 `@人类`），**严禁出现双发重复回复**，并核对回复耗时正常 |
 | 3 | **常驻守护与断连自愈验收** | **所有 Bot** | 确认已由 `launchd` / `systemd` 托管（代理主机已配置 `0600` `EnvironmentFile`），手动 `kill` 接收进程后等待 10–15s | 进程自动重启并重新连上飞书 WebSocket，`health_snapshot` / `feishu-at status` 恢复健康，且 `local_receivers` 仅见 1 个实例无旧连接残留 |
 | 3.5 | **上下文连续性与诚实承诺验收** | **自主宿主（Bridge）** | ① **同渠道短跟进**：长讨论 + Bot 反问后，用户仅回一句极短补充（如「再加上 X 和 Y」）；② **跨渠道进度追问**：在旁聊/终端做完一件事后，去飞书私聊问进度并试探「搞定后发我」 | ① 准确衔接前文意图，不把短补充当全新问题反问；② 读状态板准确答出最新状态，查不到则明说，无真实后台任务承接时绝不空口承诺「搞定后自动发你」 |
 | 4 | **L2 首启暖场与控制面验收** | **仅 L2 内置网关** | 启动后查看主人私聊；执行 `feishu-at status`、聊天内 `/status`、`/team`、`/stop` 与高风险审批卡 | 首次启动自动收到自我介绍 + 上手速查卡 + 一键绑定卡；`feishu-at status` 显示运行中；`/team` 卡片与审批卡生效且无自动超时（外部框架跳过本项） |

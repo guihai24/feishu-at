@@ -1059,7 +1059,7 @@ def test_doctor_external_hermes_config_consistency_and_skip_when_missing(tmp_pat
     )
     assert c_skip is not None and c_skip["status"] == "skip"
 
-    # 2. Missing allow_bots, bot_replies_expect_reply, tool_progress -> WARN with snippets & zero secret leak
+    # 2. Missing allow_bots & bot_replies_expect_reply -> WARN (2 issues; tool_progress: true MUST NOT warn!)
     missing_env.write_text(
         "FEISHU_APP_ID=cli_hermes_cfg\nFEISHU_APP_SECRET=super_secret_should_never_leak\n",
         encoding="utf-8",
@@ -1075,19 +1075,19 @@ def test_doctor_external_hermes_config_consistency_and_skip_when_missing(tmp_pat
         environ={},
     )
     assert c_warn is not None and c_warn["status"] == "warn"
-    assert len(c_warn["details"]["issues"]) == 3
+    assert len(c_warn["details"]["issues"]) == 2
     assert "FEISHU_ALLOW_BOTS=mentions" in c_warn["details"]["fix_snippet"]
-    assert "tool_progress: false" in c_warn["details"]["fix_snippet"]
+    assert "tool_progress" not in c_warn["details"]["fix_snippet"]
     assert "hermes_native" in c_warn["details"]["reaction_owner"]
     assert "super_secret_should_never_leak" not in json.dumps(c_warn, ensure_ascii=False)
 
-    # 3. All 3 aligned + FEISHU_REACTIONS=false -> PASS with plugin_ok reaction owner
+    # 3. Interop essentials aligned (even with tool_progress: true and native reactions) -> PASS
     missing_env.write_text(
-        "FEISHU_APP_ID=cli_hermes_cfg\nFEISHU_APP_SECRET=sec\nFEISHU_ALLOW_BOTS=mentions\nFEISHU_REACTIONS=false\n",
+        "FEISHU_APP_ID=cli_hermes_cfg\nFEISHU_APP_SECRET=sec\nFEISHU_ALLOW_BOTS=mentions\n",
         encoding="utf-8",
     )
     (hermes_dir / "config.yaml").write_text(
-        "gateway:\n  bot_loop_guard:\n    bot_replies_expect_reply: true\ndisplay:\n  platforms:\n    feishu:\n      tool_progress: false\n",
+        "gateway:\n  bot_loop_guard:\n    bot_replies_expect_reply: true\ndisplay:\n  platforms:\n    feishu:\n      tool_progress: true\n",
         encoding="utf-8",
     )
     c_pass = check_external_hermes_config(
@@ -1097,7 +1097,7 @@ def test_doctor_external_hermes_config_consistency_and_skip_when_missing(tmp_pat
         environ={},
     )
     assert c_pass is not None and c_pass["status"] == "pass"
-    assert "plugin_ok" in c_pass["details"]["reaction_owner"]
+    assert "hermes_native" in c_pass["details"]["reaction_owner"]
 
     # 4. Non-Hermes app -> None
     muse_env = _write_env(tmp_path / "muse.env", app_id="cli_muse_only", secret="sec")
