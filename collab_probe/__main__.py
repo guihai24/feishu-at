@@ -100,6 +100,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_serve.add_argument("--stale-seconds", type=float, default=default_stale_seconds, help="event age threshold for stale=true flag (default 1800)")
     p_serve.add_argument("--max-disconnect-seconds", type=float, default=300.0, help="exit for supervisor restart if WS stays disconnected longer than N seconds (default 300; 0 disables)")
     p_serve.add_argument("--webhook-url", help="optional best-effort push webhook URL (SQLite /events remains primary)")
+    p_serve.add_argument("--media-root", action="append", dest="media_roots", help="allowed local root directory for bridge send --file (repeatable)")
 
     p_health = sub.add_parser("health", help="fetch bridge health snapshot")
     _add_client_args(p_health)
@@ -166,11 +167,15 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_complete.add_argument("--reason")
     p_complete.add_argument("--sent-message-id", action="append", dest="sent_message_ids")
 
-    p_send = sub.add_parser("send", help="send message through bridge single outbound exit")
+    p_send = sub.add_parser("send", help="send text or media message through bridge single outbound exit")
     _add_client_args(p_send)
     p_send.add_argument("--chat-id", required=True)
-    p_send.add_argument("--text", required=True)
-    p_send.add_argument("--msg-type", default="post", choices=["post", "text"])
+    p_send.add_argument("--text", help="message text (required for post/text; optional caption for media)")
+    p_send.add_argument("--file", dest="file_path", help="local file path to upload & send via bridge")
+    p_send.add_argument("--cover", dest="cover_path", help="optional cover image path for video (--msg-type media)")
+    p_send.add_argument("--duration-ms", type=int, help="optional media/audio duration in milliseconds")
+    p_send.add_argument("--msg-type", choices=["post", "text", "image", "media", "file", "audio"])
+    p_send.add_argument("--receive-id-type", default="chat_id", choices=["chat_id", "open_id"])
     p_send.add_argument("--reply-to", dest="reply_to_message_id")
     p_send.add_argument("--reply-in-thread", action="store_true")
     p_send.add_argument("--mention", dest="mention_user_id", help="single target open_id (ou_...)")
@@ -255,6 +260,7 @@ def _run_bridge_cli(argv: list[str]) -> int:
             stale_seconds=bargs.stale_seconds,
             max_disconnect_seconds=bargs.max_disconnect_seconds,
             webhook_url=bargs.webhook_url,
+            allowed_media_roots=bargs.media_roots,
         )
 
     if bargs.bridge_cmd == "selftest-fixtures":
@@ -373,10 +379,17 @@ def _run_bridge_cli(argv: list[str]) -> int:
                 reason=bargs.reason,
             )
         elif bargs.bridge_cmd == "send":
+            if not bargs.text and not bargs.file_path:
+                bp.error("send requires --text or --file")
+                return 2
             status, data = client.send(
                 chat_id=bargs.chat_id,
                 text=bargs.text,
                 msg_type=bargs.msg_type,
+                file_path=bargs.file_path,
+                cover_path=bargs.cover_path,
+                duration_ms=bargs.duration_ms,
+                receive_id_type=bargs.receive_id_type,
                 reply_to_message_id=bargs.reply_to_message_id,
                 reply_in_thread=bargs.reply_in_thread,
                 mention_user_id=bargs.mention_user_id,

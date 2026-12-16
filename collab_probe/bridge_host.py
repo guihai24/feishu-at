@@ -38,8 +38,11 @@ from .l1_rules import (
     evaluate_inbound_event,
     extract_event_text,
     format_human_status_reply,
+    format_unbound_peer_notice,
     parse_bind_peer_command,
+    parse_direct_peer_trust_command,
     truncate_head_tail,
+    UnboundPeerCooldown,
 )
 
 logger = logging.getLogger("collab_probe.bridge_host")
@@ -367,6 +370,7 @@ class BridgeHostRuntime:
         self.last_seq = load_last_seq(self.seq_file)
         self.relay_used: dict[str, int] = {}
         self.relay_notified: dict[str, bool] = {}
+        self.unbound_peer_cooldown = UnboundPeerCooldown()
         self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
         self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
         self.bot_app_id: str | None = None
@@ -514,6 +518,29 @@ class BridgeHostRuntime:
                 if ev.get("chat_type") == "p2p" and self.owner_dm_chat_id != chat_id:
                     self.owner_dm_chat_id = chat_id
                     self._write_heartbeat(clean_shutdown=False)
+                direct_trust = parse_direct_peer_trust_command(extract_event_text(ev))
+                if direct_trust is not None:
+                    d_op, d_oid = direct_trust
+                    if d_op == "bind":
+                        self.peers.add(d_oid)
+                        self.unbound_peer_cooldown.clear(peer_open_id=d_oid)
+                    else:
+                        self.peers.discard(d_oid)
+                        self._peer_names.pop(d_oid, None)
+                    self._save_trusted_peers()
+                    verb = "已信任并绑定同伴" if d_op == "bind" else "已解绑同伴"
+                    disp = self._peer_names.get(d_oid) or d_oid
+                    receipt = f"{verb}：{disp}（{d_oid}，已写入本机 0600 名单并即时生效）。"
+                    mid = str(ev.get("message_id") or "")
+                    self.client.send(
+                        chat_id=chat_id,
+                        text=receipt,
+                        reply_to_message_id=mid or None,
+                        mention_user_id=soid if ev.get("chat_type") == "group" else None,
+                        idempotency_key=f"peer-direct-{d_op}:{mid or ev.get('seq', 0)}",
+                        owner=self.owner_label,
+                    )
+                    return f"peer_{d_op}"
                 bind_op = parse_bind_peer_command(extract_event_text(ev))
                 if bind_op in {"bind", "unbind"}:
                     targets = [
@@ -582,6 +609,31 @@ class BridgeHostRuntime:
         if act == "ignore":
             if verdict["reason"] in _REMEMBERED_IGNORE_REASONS:
                 self.recent_decisions.append({"reason": verdict["reason"], "at": time.time()})
+            if verdict["reason"] == "untrusted_peer_bot":
+                peer_oid = str(ev.get("sender_open_id") or "").strip()
+                if peer_oid and chat_id and self.unbound_peer_cooldown.should_notify(chat_id, peer_oid):
+                    peer_name = str(ev.get("sender_name") or "").strip() or None
+                    notice = format_unbound_peer_notice(
+                        peer_open_id=peer_oid,
+                        chat_id=chat_id,
+                        peer_name=peer_name,
+                        message_excerpt=str(verdict.get("text") or ""),
+                        self_name=self.owner_label,
+                        supports_card=False,
+                    )
+                    dm_target = self.owner_dm_chat_id or (sorted(self.owners)[0] if self.owners else "")
+                    dm_id_type = "chat_id" if self.owner_dm_chat_id else "open_id"
+                    if dm_target:
+                        try:
+                            self.client.send(
+                                chat_id=dm_target,
+                                text=notice,
+                                receive_id_type=dm_id_type,
+                                idempotency_key=f"unbound-peer:{chat_id}:{peer_oid}:{mid or ev.get('seq', 0)}",
+                                owner=self.owner_label,
+                            )
+                        except Exception as exc:
+                            logger.warning("unbound_peer_owner_dm_failed peer=%s err=%s", peer_oid, exc)
             return "ignore"
 
         if act == "status" and mid and chat_id:

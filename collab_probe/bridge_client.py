@@ -279,8 +279,12 @@ class BridgeClient:
         self,
         *,
         chat_id: str,
-        text: str,
-        msg_type: str = "post",
+        text: str | None = None,
+        msg_type: str | None = None,
+        file_path: str | None = None,
+        cover_path: str | None = None,
+        duration_ms: int | None = None,
+        receive_id_type: str = "chat_id",
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
         mention_user_id: str | None = None,
@@ -295,7 +299,8 @@ class BridgeClient:
         body: dict[str, Any] = {
             "chat_id": chat_id,
             "text": text,
-            "msg_type": msg_type,
+            "msg_type": msg_type or ("image" if file_path else "post"),
+            "receive_id_type": receive_id_type,
             "reply_to_message_id": reply_to_message_id,
             "reply_in_thread": reply_in_thread,
             "mention_user_id": mention_user_id,
@@ -307,7 +312,13 @@ class BridgeClient:
             "strict_owner": strict_owner,
             "react_done": bool(react_done),
         }
-        return self.request_json("POST", "/send", json_body=body, timeout=30.0)
+        if file_path is not None:
+            body["file_path"] = file_path
+        if cover_path is not None:
+            body["cover_path"] = cover_path
+        if duration_ms is not None:
+            body["duration_ms"] = int(duration_ms)
+        return self.request_json("POST", "/send", json_body=body, timeout=90.0 if file_path else 30.0)
 
     def react(
         self,

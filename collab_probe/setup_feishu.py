@@ -21,6 +21,7 @@ DEFAULT_SCOPES = [
     "im:message.group_msg",
     "im:message:readonly",
     "im:message.reactions:write_only",
+    "im:resource",
     "im:chat:readonly",
     "im:chat.members:read",
 ]

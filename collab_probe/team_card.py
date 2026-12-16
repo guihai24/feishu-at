@@ -483,6 +483,25 @@ class TeamCardHandler:
                     toast,
                     self._rebuild_manager(chat_id=chat_id, chat_type=chat_type, expected_user=expected_user),
                 )
+            if action == "ignore_unbound":
+                disp = str(value.get("display_name") or value.get("open_id") or "未命名机器人").strip()
+                collapsed = {
+                    "config": {"wide_screen_mode": True},
+                    "header": {
+                        "template": "grey",
+                        "title": {"tag": "plain_text", "content": "已暂不绑定该同伴"},
+                    },
+                    "elements": [
+                        {
+                            "tag": "div",
+                            "text": {
+                                "tag": "lark_md",
+                                "content": f"已忽略 **{disp}** 的本次协作请求。如需稍后绑定，可随时发送 `/team`。",
+                            },
+                        }
+                    ],
+                }
+                return _response("info", f"已暂不绑定：{disp}", collapsed)
             if action == "bind_discovered":
                 oid = str(value.get("open_id") or "").strip()
                 disp = str(value.get("display_name") or "").strip()

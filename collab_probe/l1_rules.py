@@ -721,3 +721,12 @@ def evaluate_inbound_event(
         "claim_decision": "escalated" if chat_type == "group" else "fast",
         "extra": extra,
     }
+
+
+from .unbound_peer import (  # noqa: E402
+    DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS,
+    UnboundPeerCooldown,
+    build_unbound_peer_bind_card,
+    format_unbound_peer_notice,
+    parse_direct_peer_trust_command,
+)

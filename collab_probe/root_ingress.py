@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 from .commands import parse_command
 from .protocol import Envelope
 from .lifecycle_messages import classify_peer_message, has_peer_message_declaration, is_interim_peer_progress
+from .unbound_peer import UnboundPeerCooldown, build_unbound_peer_bind_card
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,7 @@ class RootIngress:
         self.clock = clock
         self._peer_turn_times: dict[tuple[str, str], list[float]] = {}
         self._group_relay_local: dict[str, dict] = {}
+        self._unbound_peer_cooldown = UnboundPeerCooldown(clock=clock)
         self.last_drop_reason: str | None = None
 
     def _is_stale_event(self, message: dict) -> tuple[bool, float | None]:
@@ -420,6 +422,35 @@ class RootIngress:
             None,
         )
         if peer_alias is None:
+            mentions = message.get("mentions") or []
+            mentions_self = any((m.get("id") or {}).get("open_id") == self_oid for m in mentions)
+            if mentions_self and self._unbound_peer_cooldown.should_notify(chat_id, sender_oid):
+                clean_excerpt = _extract_natural_text(message, mentions) or ""
+                owner_oid = next(iter(sorted(self.allowed_users)), "")
+                card = build_unbound_peer_bind_card(
+                    self_agent=endpoint.agent,
+                    chat_id=chat_id,
+                    peer_open_id=sender_oid,
+                    peer_name=None,
+                    message_excerpt=clean_excerpt,
+                    owner_open_id=owner_oid,
+                )
+                notifier = getattr(self.runtime, "unbound_peer_notifier", None)
+                if callable(notifier):
+                    try:
+                        notifier(owner_oid, card, chat_id, sender_oid, clean_excerpt)
+                    except Exception:
+                        pass
+                elif owner_oid and callable(getattr(self.runtime, "team_card_sender", None)):
+                    try:
+                        self.runtime.team_card_sender(owner_oid, card, receive_id_type="open_id")
+                    except TypeError:
+                        try:
+                            self.runtime.team_card_sender(chat_id, card)
+                        except Exception:
+                            pass
+                    except Exception:
+                        pass
             return self._drop("ignored:unbound_peer")
 
         mentions = message.get("mentions") or []

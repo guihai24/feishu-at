@@ -43,6 +43,13 @@ import requests
 
 from .bridge_client import BridgeClient, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT
 from .bridge_fixtures import build_synthetic_bridge_fixtures
+from .bridge_media import (
+    MediaValidationError,
+    VALID_MEDIA_MSG_TYPES,
+    build_image_post_content,
+    build_native_media_content,
+    validate_media_file,
+)
 from .feishu_format import (
     MAX_FEISHU_POST_CHARS,
     build_human_reply_post,
@@ -52,7 +59,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.3.4"
+BRIDGE_VERSION = "0.2.4"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -509,6 +516,25 @@ class BridgeStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_bridge_reactions_created
                     ON bridge_reactions(created_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_sends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    uuid TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    msg_type TEXT NOT NULL,
+                    origin_message_id TEXT,
+                    claim_id TEXT,
+                    message_ids_json TEXT NOT NULL,
+                    file_name TEXT,
+                    file_size INTEGER,
+                    file_sha256 TEXT,
+                    image_key TEXT,
+                    file_key TEXT,
+                    owner TEXT,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_sends_created
+                    ON bridge_sends(created_at);
                 """
             )
             # Zero-downtime idempotent migration for pre-v0.2.0.4 bridge.db files.
@@ -1332,6 +1358,47 @@ class BridgeStore:
                 "stale_escalated_claims": int(stale_escalated),
             }
 
+    def record_send_audit(
+        self,
+        *,
+        uuid: str,
+        chat_id: str,
+        msg_type: str,
+        message_ids: list[str],
+        origin_message_id: str | None = None,
+        claim_id: str | None = None,
+        media: dict[str, Any] | None = None,
+        owner: str | None = None,
+    ) -> None:
+        now = self._clock()
+        m = media or {}
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bridge_sends(
+                    uuid, chat_id, msg_type, origin_message_id, claim_id,
+                    message_ids_json, file_name, file_size, file_sha256,
+                    image_key, file_key, owner, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid),
+                    str(chat_id),
+                    str(msg_type),
+                    origin_message_id,
+                    claim_id,
+                    json.dumps(list(message_ids), ensure_ascii=False),
+                    m.get("file_name"),
+                    m.get("file_size"),
+                    m.get("file_sha256"),
+                    m.get("image_key"),
+                    m.get("file_key"),
+                    owner,
+                    now,
+                ),
+            )
+
     def audit_summary(
         self,
         *,
@@ -1361,6 +1428,10 @@ class BridgeStore:
             rx_rows = self._conn.execute(
                 "SELECT message_id, emoji_type, created_at FROM bridge_reactions WHERE created_at >= ? ORDER BY created_at ASC",
                 (cutoff,),
+            ).fetchall()
+            send_rows = self._conn.execute(
+                "SELECT * FROM bridge_sends WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+                (cutoff, capped_limit),
             ).fetchall()
 
         events = [self._row_to_event(r, bot_open_id=bot_open_id) for r in ev_rows]
@@ -1416,16 +1487,37 @@ class BridgeStore:
             if len(recent_items) >= capped_limit:
                 break
 
+        recent_sends = [
+            {
+                "uuid": r["uuid"],
+                "chat_id": r["chat_id"],
+                "msg_type": r["msg_type"],
+                "origin_message_id": r["origin_message_id"],
+                "claim_id": r["claim_id"],
+                "message_ids": json.loads(r["message_ids_json"] or "[]"),
+                "file_name": r["file_name"],
+                "file_size": r["file_size"],
+                "file_sha256": r["file_sha256"],
+                "image_key": r["image_key"],
+                "file_key": r["file_key"],
+                "owner": r["owner"],
+                "created_at": r["created_at"],
+            }
+            for r in send_rows
+        ]
+
         return {
             "ok": True,
             "window_minutes": window_min,
             "events_count": len(events),
             "claims_count": len(claims),
             "reactions_count": len(rx_rows),
+            "sends_count": len(recent_sends),
             "claims_by_state": claims_by_state,
             "claims_by_decision": claims_by_decision,
             "relay_budgets": relay_budgets,
             "recent_items": recent_items,
+            "recent_sends": recent_sends,
         }
 
 
@@ -1577,6 +1669,105 @@ class FeishuBridgeApi:
                 raise BridgeFeishuError(code, msg, request_id=request_id)
             return payload
 
+    def _request_multipart(
+        self,
+        path: str,
+        *,
+        data: dict[str, Any],
+        file_field: str,
+        file_path: Path,
+        file_name: str,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        url = f"{self.api_base}{path}"
+        token_retried = False
+        net_retried = False
+        while True:
+            token = self.get_tenant_access_token(force_refresh=token_retried)
+            headers = {"Authorization": f"Bearer {token}"}
+            sess = self._get_session()
+            try:
+                with file_path.open("rb") as fh:
+                    resp = sess.post(
+                        url,
+                        headers=headers,
+                        data=data,
+                        files={file_field: (file_name, fh, "application/octet-stream")},
+                        timeout=timeout,
+                    )
+            except _TRANSIENT_HTTP_ERRORS as exc:
+                if not net_retried:
+                    net_retried = True
+                    logger.warning("feishu_bridge_multipart_retry path=%s err=%s", path, type(exc).__name__)
+                    self._reset_session()
+                    continue
+                raise BridgeError(f"Feishu multipart upload failed after retry ({path}): {exc}") from exc
+
+            request_id = resp.headers.get("X-Tt-Logid")
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise BridgeFeishuError(
+                    None,
+                    f"non-JSON upload response (HTTP {resp.status_code})",
+                    request_id=request_id,
+                ) from exc
+
+            code = payload.get("code")
+            if code in _FEISHU_TOKEN_EXPIRED_CODES and not token_retried:
+                self._invalidate_token()
+                token_retried = True
+                continue
+            if code != 0:
+                msg = str(payload.get("msg") or "unknown Feishu upload error")
+                logger.warning(
+                    "feishu_bridge_upload_error path=%s code=%s msg=%s request_id=%s",
+                    path, code, msg, request_id,
+                )
+                raise BridgeFeishuError(code, msg, request_id=request_id)
+            return payload
+
+    def upload_image(self, file_path: Path, *, file_name: str | None = None) -> str:
+        payload = self._request_multipart(
+            "/open-apis/im/v1/images",
+            data={"image_type": "message"},
+            file_field="image",
+            file_path=file_path,
+            file_name=file_name or file_path.name,
+            timeout=60.0,
+        )
+        image_key = ((payload.get("data") or {}).get("image_key"))
+        if not image_key:
+            raise BridgeFeishuError(None, "missing image_key in Feishu upload response")
+        return str(image_key)
+
+    def upload_file(
+        self,
+        file_path: Path,
+        *,
+        file_type: str,
+        file_name: str | None = None,
+        duration_ms: int | None = None,
+    ) -> str:
+        form: dict[str, Any] = {
+            "file_type": file_type,
+            "file_name": file_name or file_path.name,
+        }
+        if duration_ms is not None:
+            form["duration"] = str(int(duration_ms))
+        payload = self._request_multipart(
+            "/open-apis/im/v1/files",
+            data=form,
+            file_field="file",
+            file_path=file_path,
+            file_name=file_name or file_path.name,
+            timeout=90.0,
+        )
+        file_key = ((payload.get("data") or {}).get("file_key"))
+        if not file_key:
+            raise BridgeFeishuError(None, "missing file_key in Feishu upload response")
+        return str(file_key)
+
     def get_bot_info(self) -> dict[str, Any]:
         payload = self._request_json("GET", "/open-apis/bot/v3/info", timeout=10.0)
         return payload.get("bot") if isinstance(payload.get("bot"), dict) else {}
@@ -1588,6 +1779,7 @@ class FeishuBridgeApi:
         msg_type: str,
         content_json: str,
         chunk_uuid: str,
+        receive_id_type: str = "chat_id",
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
         fallback_plain_text: str | None = None,
@@ -1620,7 +1812,7 @@ class FeishuBridgeApi:
                 payload = self._request_json(
                     "POST",
                     "/open-apis/im/v1/messages",
-                    params={"receive_id_type": "chat_id"},
+                    params={"receive_id_type": receive_id_type},
                     json_body={
                         "receive_id": chat_id,
                         "msg_type": msg_type,
@@ -1637,7 +1829,7 @@ class FeishuBridgeApi:
             payload = self._request_json(
                 "POST",
                 "/open-apis/im/v1/messages",
-                params={"receive_id_type": "chat_id"},
+                params={"receive_id_type": receive_id_type},
                 json_body={
                     "receive_id": chat_id,
                     "msg_type": msg_type,
@@ -1652,7 +1844,7 @@ class FeishuBridgeApi:
                 payload = self._request_json(
                     "POST",
                     "/open-apis/im/v1/messages",
-                    params={"receive_id_type": "chat_id"},
+                    params={"receive_id_type": receive_id_type},
                     json_body={
                         "receive_id": chat_id,
                         "msg_type": "text",
@@ -1675,12 +1867,15 @@ class FeishuBridgeApi:
         text: str,
         base_uuid: str,
         msg_type: str = "post",
+        receive_id_type: str = "chat_id",
         reply_to_message_id: str | None = None,
         reply_in_thread: bool = False,
         mention_user_id: str | None = None,
     ) -> dict[str, Any]:
         if msg_type not in {"post", "text"}:
             raise ValueError("msg_type must be 'post' or 'text'")
+        if receive_id_type not in {"chat_id", "open_id"}:
+            raise ValueError("receive_id_type must be 'chat_id' or 'open_id'")
         if mention_user_id is not None:
             if not isinstance(mention_user_id, str) or not mention_user_id.startswith("ou_") or "," in mention_user_id:
                 raise ValueError(
@@ -1702,12 +1897,129 @@ class FeishuBridgeApi:
                 msg_type=msg_type,
                 content_json=content_json,
                 chunk_uuid=chunk_uuid,
+                receive_id_type=receive_id_type,
                 reply_to_message_id=reply_to_message_id if (idx == 0 or reply_in_thread) else None,
                 reply_in_thread=reply_in_thread,
                 fallback_plain_text=chunk if msg_type == "post" else None,
             )
             sent_ids.append(mid)
         return {"message_ids": sent_ids, "chunks": len(chunks), "uuid": base_uuid}
+
+    def send_media_message(
+        self,
+        *,
+        chat_id: str,
+        file_path: str | Path,
+        msg_type: str,
+        base_uuid: str,
+        text: str | None = None,
+        cover_path: str | Path | None = None,
+        duration_ms: int | None = None,
+        receive_id_type: str = "chat_id",
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        mention_user_id: str | None = None,
+        allowed_roots: Sequence[Path] | None = None,
+        blocked_paths: Sequence[Path] | None = None,
+    ) -> dict[str, Any]:
+        if receive_id_type not in {"chat_id", "open_id"}:
+            raise ValueError("receive_id_type must be 'chat_id' or 'open_id'")
+        if mention_user_id is not None:
+            if not isinstance(mention_user_id, str) or not mention_user_id.startswith("ou_") or "," in mention_user_id:
+                raise ValueError(
+                    "mention_user_id must be a single application-scoped open_id starting with 'ou_' (L1 §1.2)"
+                )
+
+        meta = validate_media_file(
+            file_path,
+            msg_type=msg_type,
+            allowed_roots=allowed_roots,
+            blocked_paths=blocked_paths,
+        )
+        image_key: str | None = None
+        file_key: str | None = None
+        if msg_type == "image":
+            image_key = self.upload_image(meta["path"], file_name=meta["file_name"])
+        else:
+            if cover_path:
+                cover_meta = validate_media_file(
+                    cover_path,
+                    msg_type="image",
+                    allowed_roots=allowed_roots,
+                    blocked_paths=blocked_paths,
+                )
+                image_key = self.upload_image(cover_meta["path"], file_name=cover_meta["file_name"])
+            file_key = self.upload_file(
+                meta["path"],
+                file_type=meta["feishu_file_type"],
+                file_name=meta["file_name"],
+                duration_ms=duration_ms,
+            )
+
+        sent_ids: list[str] = []
+        clean_text = (text or "").strip() or None
+        if msg_type == "image" and (mention_user_id or clean_text):
+            # Single post message carrying native @, optional caption, and embedded image_key.
+            post_content = build_image_post_content(
+                image_key or "",
+                text=clean_text,
+                mention_user_id=mention_user_id,
+            )
+            mid = self._send_single_chunk(
+                chat_id=chat_id,
+                msg_type="post",
+                content_json=post_content,
+                chunk_uuid=derive_chunk_uuid(base_uuid, 0),
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to_message_id,
+                reply_in_thread=reply_in_thread,
+            )
+            sent_ids.append(mid)
+        else:
+            native_content = build_native_media_content(
+                msg_type,
+                image_key=image_key,
+                file_key=file_key,
+                duration_ms=duration_ms,
+            )
+            mid0 = self._send_single_chunk(
+                chat_id=chat_id,
+                msg_type=msg_type,
+                content_json=native_content,
+                chunk_uuid=derive_chunk_uuid(base_uuid, 0),
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to_message_id,
+                reply_in_thread=reply_in_thread,
+            )
+            sent_ids.append(mid0)
+            # Native media/file/audio cannot carry Feishu <at>; send deterministic companion post when needed.
+            if mention_user_id or clean_text:
+                companion_text = clean_text or f"已发送附件：{meta['file_name']}"
+                post_content = build_human_reply_post(companion_text, mention_user_id=mention_user_id)
+                mid1 = self._send_single_chunk(
+                    chat_id=chat_id,
+                    msg_type="post",
+                    content_json=post_content,
+                    chunk_uuid=derive_chunk_uuid(base_uuid, 1),
+                    receive_id_type=receive_id_type,
+                    reply_to_message_id=reply_to_message_id if reply_in_thread else None,
+                    reply_in_thread=reply_in_thread,
+                )
+                sent_ids.append(mid1)
+
+        return {
+            "message_ids": sent_ids,
+            "chunks": len(sent_ids),
+            "uuid": base_uuid,
+            "media": {
+                "msg_type": msg_type,
+                "file_name": meta["file_name"],
+                "file_size": meta["file_size"],
+                "file_sha256": meta["file_sha256"],
+                "image_key": image_key,
+                "file_key": file_key,
+            },
+        }
 
     def add_reaction(self, message_id: str, emoji_type: str) -> dict[str, Any]:
         mid = validate_path_token(message_id, field_name="message_id")
@@ -1945,6 +2257,8 @@ class BridgeService:
         receiver_health_fn: Callable[[], dict[str, Any]] | None = None,
         bot_open_id: str | None = None,
         webhook_url: str | None = None,
+        allowed_media_roots: Sequence[Path] | None = None,
+        blocked_media_paths: Sequence[Path] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.app_id = app_id
@@ -1956,6 +2270,8 @@ class BridgeService:
         self._clock = clock or time.monotonic
         self._started_at = self._clock()
         self._webhook = _WebhookDispatcher(webhook_url, auth) if webhook_url else None
+        self.allowed_media_roots = [Path(p).expanduser().resolve() for p in (allowed_media_roots or [])] or None
+        self.blocked_media_paths = [Path(p).expanduser().resolve() for p in (blocked_media_paths or [])]
 
     def close(self) -> None:
         if self._webhook is not None:
@@ -2002,11 +2318,26 @@ class BridgeService:
         }
 
     def handle_send(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        receive_id_type = str(payload.get("receive_id_type") or "chat_id").strip()
+        if receive_id_type not in {"chat_id", "open_id"}:
+            raise ValueError("receive_id_type must be 'chat_id' or 'open_id'")
         chat_id = validate_path_token(str(payload.get("chat_id") or ""), field_name="chat_id")
+        file_path = payload.get("file_path")
+        cover_path = payload.get("cover_path")
+        duration_ms = payload.get("duration_ms")
         text = payload.get("text")
-        if not isinstance(text, str) or not text:
-            raise ValueError("text must be a non-empty string")
-        msg_type = str(payload.get("msg_type") or "post")
+        msg_type = str(payload.get("msg_type") or ("image" if file_path else "post"))
+        is_media = bool(file_path) or msg_type in VALID_MEDIA_MSG_TYPES
+        if is_media:
+            if not isinstance(file_path, str) or not file_path.strip():
+                raise ValueError("file_path is required for media msg_type")
+            if msg_type not in VALID_MEDIA_MSG_TYPES:
+                raise ValueError("msg_type must be one of image, media, file, audio when file_path is provided")
+            if text is not None and not isinstance(text, str):
+                raise ValueError("text must be a string when provided")
+        else:
+            if not isinstance(text, str) or not text:
+                raise ValueError("text must be a non-empty string")
         reply_to = payload.get("reply_to_message_id")
         if reply_to is not None:
             reply_to = validate_path_token(str(reply_to), field_name="reply_to_message_id")
@@ -2065,14 +2396,42 @@ class BridgeService:
         else:
             raise ValueError("origin_message_id, idempotency_key, or uuid is required")
 
-        res = self.api.send_message(
+        if is_media:
+            res = self.api.send_media_message(
+                chat_id=chat_id,
+                file_path=str(file_path).strip(),
+                msg_type=msg_type,
+                base_uuid=base_uuid,
+                text=text,
+                cover_path=str(cover_path).strip() if isinstance(cover_path, str) and cover_path.strip() else None,
+                duration_ms=int(duration_ms) if duration_ms is not None else None,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+                reply_in_thread=reply_in_thread,
+                mention_user_id=mention_user_id,
+                allowed_roots=self.allowed_media_roots,
+                blocked_paths=self.blocked_media_paths,
+            )
+        else:
+            res = self.api.send_message(
+                chat_id=chat_id,
+                text=str(text),
+                base_uuid=base_uuid,
+                msg_type=msg_type,
+                receive_id_type=receive_id_type,
+                reply_to_message_id=reply_to,
+                reply_in_thread=reply_in_thread,
+                mention_user_id=mention_user_id,
+            )
+        self.store.record_send_audit(
+            uuid=res["uuid"],
             chat_id=chat_id,
-            text=text,
-            base_uuid=base_uuid,
             msg_type=msg_type,
-            reply_to_message_id=reply_to,
-            reply_in_thread=reply_in_thread,
-            mention_user_id=mention_user_id,
+            message_ids=res["message_ids"],
+            origin_message_id=origin_mid,
+            claim_id=claim_id,
+            media=res.get("media"),
+            owner=str(owner) if owner else None,
         )
         claim_completed = False
         if origin_mid:
@@ -2092,7 +2451,7 @@ class BridgeService:
                 except Exception as exc:
                     logger.warning("feishu_bridge_send_react_done_failed mid=%s err=%s", done_target, exc)
                     done_reacted = False
-        return 200, {
+        resp_body: dict[str, Any] = {
             "ok": True,
             "message_ids": res["message_ids"],
             "chunks": res["chunks"],
@@ -2101,6 +2460,9 @@ class BridgeService:
             "claim_completed": claim_completed,
             "done_reacted": done_reacted,
         }
+        if res.get("media"):
+            resp_body["media"] = res["media"]
+        return 200, resp_body
 
     def handle_react(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         mid = validate_path_token(str(payload.get("message_id") or ""), field_name="message_id")
@@ -2468,6 +2830,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                     return
 
             self._send_json(404, {"ok": False, "error": "not_found"})
+        except MediaValidationError as exc:
+            self._send_json(exc.status_code, {"ok": False, "error": "media_validation_error", "detail": str(exc)})
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": "bad_request", "detail": str(exc)})
         except BridgeFeishuError as exc:
@@ -2558,6 +2922,8 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json(404, {"ok": False, "error": "not_found"})
+        except MediaValidationError as exc:
+            self._send_json(exc.status_code, {"ok": False, "error": "media_validation_error", "detail": str(exc)})
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": "bad_request", "detail": str(exc)})
         except BridgeFeishuError as exc:
@@ -2680,6 +3046,7 @@ def serve_bridge(
     stale_seconds: float = DEFAULT_STALE_SECONDS,
     max_disconnect_seconds: float = DEFAULT_MAX_DISCONNECT_SECONDS,
     webhook_url: str | None = None,
+    allowed_media_roots: Sequence[str | Path] | None = None,
 ) -> int:
     """Run the resident `feishu-at bridge` daemon (Feishu WS + loopback HTTP)."""
     import lark_oapi as lark
@@ -2720,6 +3087,17 @@ def serve_bridge(
             }
         return rx.health_snapshot()
 
+    env_resolved = Path(env_file).expanduser().resolve()
+    default_media_roots = [Path(p).expanduser().resolve() for p in allowed_media_roots] if allowed_media_roots else [
+        Path.cwd().resolve(),
+        Path("/tmp").resolve(),
+        state.resolve(),
+    ]
+    blocked_media = [
+        env_resolved,
+        (state / "bridge.token").resolve(),
+        (state / "bridge.db").resolve(),
+    ]
     service = BridgeService(
         app_id=app_id,
         store=store,
@@ -2728,6 +3106,8 @@ def serve_bridge(
         receiver_health_fn=_rx_health,
         bot_open_id=bot_open_id,
         webhook_url=webhook_url,
+        allowed_media_roots=default_media_roots,
+        blocked_media_paths=blocked_media,
     )
 
     httpd = BridgeHTTPServer((bind_host, int(port)), service)

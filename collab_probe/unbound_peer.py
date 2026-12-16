@@ -1,0 +1,194 @@
+import re
+import threading
+import time
+from typing import Any, Callable
+
+DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS = 1800.0
+
+_BIND_PATTERN = re.compile(
+    r"^(?:信任|绑定|允许|trust|bind)\s+(ou_[A-Za-z0-9_-]{6,64})$",
+    re.IGNORECASE,
+)
+_UNBIND_PATTERN = re.compile(
+    r"^(?:解绑|取消信任|移除|撤销|untrust|unbind)\s+(ou_[A-Za-z0-9_-]{6,64})$",
+    re.IGNORECASE,
+)
+_TRAILING_PUNCTUATION = " \t\r\n!！。."
+
+
+def parse_direct_peer_trust_command(text: str) -> tuple[str, str] | None:
+    cleaned = text.strip().rstrip(_TRAILING_PUNCTUATION).strip()
+    if not cleaned:
+        return None
+    match = _BIND_PATTERN.match(cleaned)
+    if match:
+        return ("bind", match.group(1))
+    match = _UNBIND_PATTERN.match(cleaned)
+    if match:
+        return ("unbind", match.group(1))
+    return None
+
+
+class UnboundPeerCooldown:
+    def __init__(
+        self,
+        cooldown_seconds: float = DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.cooldown_seconds = cooldown_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._last_notified: dict[tuple[str, str], float] = {}
+        self._suppressed: dict[tuple[str, str], int] = {}
+
+    def should_notify(self, chat_id: str, peer_open_id: str) -> bool:
+        key = (chat_id, peer_open_id)
+        with self._lock:
+            now = self._clock()
+            last = self._last_notified.get(key)
+            if last is not None and (now - last) < self.cooldown_seconds:
+                self._suppressed[key] = self._suppressed.get(key, 0) + 1
+                return False
+            self._last_notified[key] = now
+            self._suppressed[key] = 0
+            return True
+
+    def clear(
+        self,
+        chat_id: str | None = None,
+        peer_open_id: str | None = None,
+    ) -> None:
+        with self._lock:
+            if chat_id is None and peer_open_id is None:
+                self._last_notified.clear()
+                self._suppressed.clear()
+                return
+            keys = [
+                key
+                for key in set(self._last_notified) | set(self._suppressed)
+                if (chat_id is None or key[0] == chat_id)
+                and (peer_open_id is None or key[1] == peer_open_id)
+            ]
+            for key in keys:
+                self._last_notified.pop(key, None)
+                self._suppressed.pop(key, None)
+
+    def suppressed_count(self, chat_id: str, peer_open_id: str) -> int:
+        with self._lock:
+            return self._suppressed.get((chat_id, peer_open_id), 0)
+
+
+def _normalize_excerpt(message_excerpt: str, max_chars: int = 80) -> str:
+    collapsed = re.sub(r"\r\n|\r|\n", " ", message_excerpt or "").strip()
+    return collapsed[:max_chars]
+
+
+def format_unbound_peer_notice(
+    *,
+    peer_open_id: str,
+    chat_id: str,
+    peer_name: str | None = None,
+    message_excerpt: str = "",
+    self_name: str | None = None,
+    supports_card: bool = False,
+) -> str:
+    display_name = (peer_name or "").strip() or "未命名机器人"
+    excerpt = _normalize_excerpt(message_excerpt)
+    lines: list[str] = []
+    if self_name:
+        lines.append(f"我是 {self_name}，收到一条来自未绑定同伴的协作请求。")
+    else:
+        lines.append("收到一条来自未绑定同伴的协作请求。")
+    lines.append(f"群聊：{chat_id}")
+    lines.append(f"同伴：{display_name}（{peer_open_id}）")
+    if excerpt:
+        lines.append(f"消息摘录：{excerpt}")
+    lines.append("按 L1 fail-closed 规则，该消息已被拦截，未执行。")
+    if supports_card:
+        lines.append("请在下方卡片中点击按钮处理。")
+    else:
+        lines.append("如需允许其协作，可任选一种方式：")
+        lines.append(f"1）直接在本私聊回复：信任 {peer_open_id}")
+        lines.append(f"2）或在群里发送：绑定 @{display_name}")
+    return "\n".join(lines)
+
+
+def build_unbound_peer_bind_card(
+    *,
+    self_agent: str,
+    chat_id: str,
+    peer_open_id: str,
+    peer_name: str | None = None,
+    message_excerpt: str = "",
+    owner_open_id: str = "",
+) -> dict[str, Any]:
+    display_name = (peer_name or "").strip() or "未命名机器人"
+    excerpt = _normalize_excerpt(message_excerpt)
+    markdown_lines = [
+        f"**群聊**：{chat_id}",
+        f"**同伴**：{display_name}（{peer_open_id}）",
+    ]
+    if excerpt:
+        markdown_lines.append(f"**消息摘录**：{excerpt}")
+    markdown_lines.append("按 L1 fail-closed 规则，该消息已被拦截，未执行。")
+
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "orange",
+            "title": {
+                "tag": "plain_text",
+                "content": "未绑定同伴请求协作",
+            },
+        },
+        "elements": [
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": "\n".join(markdown_lines),
+                },
+            },
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {
+                            "tag": "plain_text",
+                            "content": "信任并绑定",
+                        },
+                        "type": "primary",
+                        "value": {
+                            "kind": "team_manager",
+                            "action": "bind_discovered",
+                            "agent": self_agent,
+                            "open_id": peer_open_id,
+                            "display_name": display_name,
+                            "chat_id": chat_id,
+                            "chat_type": "group",
+                            "expected_user": owner_open_id,
+                        },
+                    },
+                    {
+                        "tag": "button",
+                        "text": {
+                            "tag": "plain_text",
+                            "content": "暂不绑定",
+                        },
+                        "type": "default",
+                        "value": {
+                            "kind": "team_manager",
+                            "action": "ignore_unbound",
+                            "agent": self_agent,
+                            "open_id": peer_open_id,
+                            "display_name": display_name,
+                            "chat_id": chat_id,
+                            "chat_type": "group",
+                            "expected_user": owner_open_id,
+                        },
+                    },
+                ],
+            },
+        ],
+    }

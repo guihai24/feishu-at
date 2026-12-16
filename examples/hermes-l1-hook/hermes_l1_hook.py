@@ -31,8 +31,19 @@ from urllib import request as urlrequest
 from uuid import NAMESPACE_URL, uuid5
 
 try:
-    from collab_probe.l1_rules import is_closing_ack, strip_reply_quote_prefix
+    from collab_probe.l1_rules import (
+        UnboundPeerCooldown,
+        format_unbound_peer_notice,
+        is_closing_ack,
+        parse_direct_peer_trust_command,
+        strip_reply_quote_prefix,
+    )
 except ImportError:  # Standalone fallback when copied outside the feishu-at checkout
+    from collab_probe.unbound_peer import (  # type: ignore[no-redef]
+        UnboundPeerCooldown,
+        format_unbound_peer_notice,
+        parse_direct_peer_trust_command,
+    )
     _HANDSHAKE = re.compile(r"^大家好，我是\s*[^\s（）()]{1,48}（已就绪，无需回复）")
     _ACK = {"收到", "好的", "好", "明白", "了解", "谢谢", "无需回复", "不用回复", "已就绪", "辛苦了"}
     _REPLY_HEAD = re.compile(
@@ -181,8 +192,83 @@ def _chat_of(session_id: str | None) -> str:
     raise NotImplementedError("wire to your Hermes session store")
 
 
+def _send_owner_dm(owner_open_id: str, text: str, key: str) -> str | None:
+    """Send direct owner DM via Feishu `receive_id_type=open_id` (best-effort)."""
+    if not owner_open_id or not owner_open_id.startswith("ou_"):
+        return None
+    msg_uuid = str(uuid5(NAMESPACE_URL, key))[:50]
+    content = json.dumps({"text": text}, ensure_ascii=False)
+    try:
+        res = _api(
+            "POST",
+            "/im/v1/messages",
+            {"receive_id": owner_open_id, "msg_type": "text", "uuid": msg_uuid, "content": content},
+            "?receive_id_type=open_id",
+        )
+    except Exception:
+        return None
+    return (res.get("data") or {}).get("message_id") if res.get("code") == 0 else None
+
+
+UNBOUND_COOLDOWN = UnboundPeerCooldown()
+
+
+def _peers_json_path() -> str:
+    return os.path.expanduser(os.environ.get("FEISHU_COLLAB_PEERS_FILE") or "~/.hermes/feishu_collab_peers.json")
+
+
+def _load_trusted_peers() -> set[str]:
+    peers = {p.strip() for p in _env("FEISHU_COLLAB_PEERS").split(",") if p.strip().startswith("ou_")}
+    path = _peers_json_path()
+    if os.path.isfile(path):
+        try:
+            data = json.loads(open(path, encoding="utf-8").read())
+            raw_peers = data.get("peers") if isinstance(data, dict) else data
+            if isinstance(raw_peers, dict):
+                peers.update(k for k in raw_peers if isinstance(k, str) and k.startswith("ou_"))
+            elif isinstance(raw_peers, list):
+                peers.update(k for k in raw_peers if isinstance(k, str) and k.startswith("ou_"))
+        except Exception:
+            pass
+    return peers
+
+
+def _save_trusted_peer(peer_oid: str, *, add: bool) -> None:
+    path = _peers_json_path()
+    cur: dict[str, str] = {}
+    if os.path.isfile(path):
+        try:
+            data = json.loads(open(path, encoding="utf-8").read())
+            if isinstance(data, dict) and isinstance(data.get("peers"), dict):
+                cur = {str(k): str(v) for k, v in data["peers"].items()}
+        except Exception:
+            pass
+    if add:
+        cur[peer_oid] = cur.get(peer_oid, "")
+    else:
+        cur.pop(peer_oid, None)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"peers": cur, "updated_at": time.time()}, fh, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _is_bot_sender(event: Any) -> bool:
+    raw = getattr(event, "raw_message", None)
+    if raw is not None:
+        ev = _get_field(raw, "event") or raw
+        sender = _get_field(ev, "sender")
+        stype = str(_get_field(sender, "sender_type") or "").lower()
+        if stype in {"app", "bot"}:
+            return True
+    return str(getattr(getattr(event, "source", None), "sender_type", "") or "").lower() in {"app", "bot"}
+
+
 def pre_gateway_dispatch(event: Any = None, **_: Any) -> dict[str, str] | None:
-    """Seam 1 (Silence + Origin capture): drop pure closing-acks before turn creation."""
+    """Seam 1 (Silence + Unbound-Peer Active DM Notice + Origin capture)."""
     if event is None or getattr(event, "internal", False):
         return None
     src = getattr(event, "source", None)
@@ -190,13 +276,44 @@ def pre_gateway_dispatch(event: Any = None, **_: Any) -> dict[str, str] | None:
     if platform != "feishu":
         return None
     body = strip_reply_quote_prefix(getattr(event, "text", "") or "")
+    owner_oid = _env("FEISHU_OWNER_OPEN_ID")
+    sender_oid = _extract_sender_open_id(event)
+
+    # Owner one-step DM trust/untrust hot-binding (`信任 ou_xxx` / `解绑 ou_xxx`)
+    if getattr(src, "chat_type", None) == "p2p" and owner_oid and sender_oid == owner_oid:
+        direct = parse_direct_peer_trust_command(body)
+        if direct is not None:
+            op, target_oid = direct
+            _save_trusted_peer(target_oid, add=(op == "bind"))
+            if op == "bind":
+                UNBOUND_COOLDOWN.clear(peer_open_id=target_oid)
+            verb = "已信任并绑定同伴" if op == "bind" else "已解绑同伴"
+            _send_owner_dm(owner_oid, f"{verb}：{target_oid}（已写入 0600 名单并即时生效）。", f"hermes-trust:{op}:{target_oid}:{getattr(event, 'message_id', '')}")
+            return {"action": "skip", "reason": f"l1_peer_{op}"}
+
     if is_closing_ack(body):
         return {"action": "skip", "reason": "l1_closing_ack"}
+
     if getattr(src, "chat_type", None) == "group":
+        # Fail-closed on unbound peer bots, but notify owner via DM (30m cooldown) instead of silent blackhole.
+        if _is_bot_sender(event):
+            trusted = _load_trusted_peers()
+            if sender_oid not in trusted:
+                chat_id = str(getattr(src, "chat_id", "") or "")
+                if owner_oid and chat_id and sender_oid and UNBOUND_COOLDOWN.should_notify(chat_id, sender_oid):
+                    notice = format_unbound_peer_notice(
+                        peer_open_id=sender_oid,
+                        chat_id=chat_id,
+                        message_excerpt=body,
+                        self_name=_env("FEISHU_BOT_NAME") or None,
+                        supports_card=False,
+                    )
+                    _send_owner_dm(owner_oid, notice, f"hermes-unbound:{chat_id}:{sender_oid}:{getattr(event, 'message_id', '')}")
+                return {"action": "skip", "reason": "l1_unbound_peer"}
         # Prefer actual sender `source.user_id` (app-scoped `ou_` for both humans & peer Bots).
         ORIGIN[str(src.chat_id)] = {
             "mid": str(getattr(event, "message_id", "") or ""),
-            "at": _extract_sender_open_id(event),
+            "at": sender_oid,
             "ts": time.monotonic(),
         }
         event.reply_expected = False  # Required so `[SILENT]` is accepted by Hermes silence_allowed()
