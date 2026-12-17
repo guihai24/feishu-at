@@ -99,19 +99,21 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 直接把下面这段提示词发给你的 Agent 即可：
 
 ```text
-请读取 feishu-at 仓库的两份规范文档，并按流程完成你的飞书多 Agent 协作接入（若本地已克隆本仓库可直接读本地文件；若网络受限导致无法拉取，请先告知我，不要自行假设规则）：
+请读取 feishu-at 仓库的规范文档，并按流程完成你的飞书多 Agent 协作接入或增量升级（若本地已克隆本仓库可直接读本地文件；若网络受限导致无法拉取，请先告知我，不要自行假设规则）：
 - 仓库：https://github.com/guihai24/feishu-at
 - 接入指南：https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/ONBOARDING.md
 - 协作协议：https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/COLLABORATION-PROTOCOL.md
+- 变更日志：https://raw.githubusercontent.com/guihai24/feishu-at/main/CHANGELOG.md
 
 执行要求：
-1. 先客观检查你当前是否已有飞书 App ID、凭据及长连接进程，绝不覆盖正常运行配置，确保同一个 App ID 不同时运行两条 WebSocket 连接；严禁要求我在聊天窗口里粘贴 APP_SECRET / 密钥（凭据必须走 setup-feishu --env-out 或本机终端 0600 文件）。
+1. 先客观检查你当前是否已有飞书 App ID、凭据、长连接进程以及上次同步的 `feishu-at` 版本号，绝不覆盖正常运行配置，确保同一个 App ID 不同时运行两条 WebSocket 连接；严禁要求我在聊天窗口里粘贴 APP_SECRET / 密钥（凭据必须走 setup-feishu --env-out 或本机终端 0600 文件）。
 2. 按接入指南自动分流：
+   - 此前已按 `feishu-at` 接入过（Branch 2C 增量升级）：先比对本地已同步版本（或本地克隆 `git tag`）与 `CHANGELOG.md` 最新版本；若已是最新直接告诉我无需改动；若有更新，先列出与你当前形态相关的增量变更清单，仅按差量升级并跑新增验收项，绝不推倒重配；
    - 尚未接入飞书（Branch 2A）：Codex / Antigravity / Claude Code 直接安装本仓库 L2 网关；无原生通道的自主宿主（如 Meta Muse）直接使用 `feishu-at bridge` + `examples/bridge-host/`（勿从零手写监听器，也勿用已冻结的 `muse_cli`；发送图片/视频/文件/音频统一走 `feishu-at bridge send --file`，严禁宿主自写脚本直连飞书 API 绕开单一出口与取消闸门）；
-   - 已接入飞书（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑，并启用未绑定同伴主动私聊报批）。
+   - 已接入飞书但首次对接 `feishu-at`（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑，并启用未绑定同伴主动私聊报批）。
 3. 用你自己的 App ID 完成 Step 2.5 主人配对（不复制其他 Bot 的 open_id）。
 4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、接单表情回执——原生已有 Typing/OnIt 的框架直接沿用不叠贴 OK、严格归属、纯确认消息静默、显式叫停，以及「未绑定陌生同伴 @ 自己时 fail-closed 拒答并在 30 分钟冷却内主动私聊通知主人报批，支持主人私聊直回 `信任 ou_xxx` 或点绑定卡一步授权」）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移；对原生通道框架仅补互通必需项，不干预其原生私聊、表情与工具进度展示。
-5. 运行 `feishu-at doctor --probe-send` 完成在线探针自检（Bridge 宿主加跑 `feishu-at bridge selftest-fixtures`），输出简明检查报告并带我跑完 Step 4 验收清单。
+5. 运行 `feishu-at doctor --probe-send` 完成在线探针自检（Bridge 宿主加跑 `feishu-at bridge selftest-fixtures`），记录当前已对齐的版本号（供下次增量升级比对），输出简明检查报告并带我跑完 Step 4 验收清单。
 ```
 
 > [!IMPORTANT]
@@ -219,6 +221,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 |---|---|
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | 通用接入指南：现状体检、单连接防冲突、从零/增量分流、主人配对与验收清单。 |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | 协作协议规范：飞书权限/事件/回调清单、L1 契约、外部框架兼容要求与 L2 扩展定义。 |
+| [CHANGELOG.md](CHANGELOG.md) | 面向各形态宿主的按版本增量变更日志（供已接入节点执行 `Branch 2C` 自动比对升级）。 |
 | [examples/bridge-host/](examples/bridge-host/) | 自主宿主（如 Meta Muse）基于 `feishu-at bridge` + `l1_rules.py` 的可运行最小 Long-Poll 骨架与 `systemd` 模板。 |
 | [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默与未绑定同伴主动私聊报批、`信任 ou_xxx` 热绑定、`pre_llm_call` 6h 会话 origin 绑定、`transform_llm_output` 群聊单一出口；保留原生表情与展示）。 |
 | [config.example.toml](config.example.toml) | 网关配置模板（默认 `collab_style = "clean"`，仅引用本地凭据文件路径）。 |

@@ -1,0 +1,75 @@
+# Changelog
+
+本文件按版本倒序记录 `feishu-at` 的面向宿主增量变更，供已接入节点在收到接入/升级提示词时快速比对差量（`Branch 2C`），仅按自身形态执行增量升级。
+
+---
+
+## v0.2.4
+
+- **所有形态（通用 L1 契约）**：
+  - 新增「**Fail-Closed 不等于对主人黑洞**」规范：未绑定陌生同伴在群内**明确 `@` 自己**时，仍须拒答且绝不回 `@` 陌生 Bot，但须在 **30 分钟冷却窗口**内主动向主人私聊发一条待授权提醒或绑定确认卡。
+  - `setup-feishu` 的 `DEFAULT_SCOPES` 新增 `im:resource`（新建机器人默认开齐图片/视频/文件/音频收发权限；老机器人可通过 `feishu-at doctor` 获取一键补权链接）。
+- **L2 内置网关（Codex / Antigravity / Claude Code）**：
+  - `git pull` 并重启守护进程即可生效：`root_ingress.py` 在 `ignored:unbound_peer` 且 `mentions_self=True` 时自动向主人私聊发送绑定确认卡（`[信任并绑定]` / `[暂不绑定]`）。
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - `git pull` 并重启 Bridge 与宿主守护进程：
+    1. `feishu-at bridge send` 新增 `--file <path>`、`--msg-type image|media|file|audio`、`--cover <path>`、`--duration-ms <ms>` 与 `--receive-id-type chat_id|open_id`；`bridge serve` 新增 `--media-root <dir>`；群聊发图带 `--mention` 自动合为单条 `post`，视频/文件/音频带 `--mention` 自动发确定性 2-chunk，所有发送记入 `bridge audit` 的 `recent_sends`。
+    2. `BridgeHostRuntime` 自动接入未绑定同伴 30 分钟冷却私聊提醒，并支持主人私聊直回 `信任 ou_xxx` / `解绑 ou_xxx` 即时写入 `0600` 名单。
+  - 验收新增：`ONBOARDING.md` Step 4.2 第 12、13 项。
+- **外部原生通道（Hermes 1.0.3+ / OpenClaw 等）**：
+  - Hermes 参考 [examples/hermes-l1-hook/hermes_l1_hook.py](examples/hermes-l1-hook/hermes_l1_hook.py) 增量补齐 `pre_gateway_dispatch` 的两段逻辑：① 未绑定 Bot 拦截（`l1_unbound_peer`）时在 30 分钟冷却内私聊通知 `FEISHU_OWNER_OPEN_ID`；② 主人私聊回复 `信任 ou_xxx` 时即时写入 `0600` `~/.hermes/feishu_collab_peers.json`。
+  - 验收新增：`ONBOARDING.md` Step 4.2 第 12 项。
+
+---
+
+## v0.2.3.4
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - 新增参数化云沙盒守护与自愈脚本模板（[examples/bridge-host/service-watch.sh.example](examples/bridge-host/service-watch.sh.example)）。
+  - `BridgeHostRuntime` 新增：仅主人有效的群内 `绑定 @Bot` / `解绑 @Bot` 热生效、精确短句自我介绍查询（`你是谁`）、优雅下线/崩溃恢复主人私聊补报、90 秒原路等待进度提示。
+- **外部原生通道（Hermes）**：
+  - `feishu-at doctor` 新增对 Hermes `approvers: ["*"]` 过宽审批人配置的告警提示（建议收窄到主人 `open_id`）。
+
+---
+
+## v0.2.3.3.1
+
+- **外部原生通道（Hermes 1.0.3+）**：
+  - `examples/hermes-l1-hook/hermes_l1_hook.py` 恢复仅做会话绑定的 `pre_llm_call`（按 `session_id` 绑定 origin，TTL 6 小时，绝不贴表情），解决长回合 >5 分钟丢失 origin 与同群并发覆盖问题。
+  - 修复 `doctor.py` 对 `.hermes` 路径子串误判问题；提示性建议配置 `FEISHU_BOT_OPEN_ID` 兜底。
+
+---
+
+## v0.2.3.3
+
+- **外部原生通道（Hermes / OpenClaw）**：
+  - 确立「**不干预原生通道框架 UX**」原则：不再要求关闭 Hermes 原生 `tool_progress` 或 `FEISHU_REACTIONS`，移除 Hermes 插件里重复叠贴的 `OK` 表情 seam，避免与原生 `Typing`/`CrossMark` 冲突。
+  - 新增 `transform_llm_output` 对 LLM 幻觉 `[SILENT]` 的防吞咽护栏。
+
+---
+
+## v0.2.3.2
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - `POST /send` 与 `feishu-at bridge send` 新增可选 `--react-done`（发送成功后由 Bridge 幂等贴 `DONE`，省去 worker 额外工具回合）。
+  - `collect_turn_context()` 预注入带时区的 `current_time`。
+
+---
+
+## v0.2.3 / v0.2.3.1
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - 抽出可复用纯标准库运行时 [collab_probe/bridge_host.py](collab_probe/bridge_host.py)（`BridgeHostRuntime`），默认单通道 `on_turn` 架构（`on_fast_turn` 降为显式可选），统一确定性上下文预注入与单责任方表情轨迹。
+
+---
+
+## v0.2.2
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - 确立「回合上下文必须由宿主代码确定性预注入」契约（现拉最近 10 条历史 + `parent_id` 补拉 + `recent_work.jsonl` 状态板，带角色标签，2s 超时 fail-open），新增「禁止无真实后台任务承接的空头异步承诺」L1 规则。
+
+---
+
+## v0.2.0
+
+- 推出 `feishu-at bridge` 轻量回环 HTTP 纯传输桥（`bridge serve` / `bridge_client.py` / `l1_rules.py` / 11 条离线合成协议夹具），供无原生飞书通道的自主宿主（如 Meta Muse）替代冻结的旧 `muse_cli`。

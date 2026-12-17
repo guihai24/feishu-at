@@ -99,19 +99,21 @@ Putting multiple independent AI bots into one Feishu/Lark group quickly hits pre
 Paste this single prompt to your agent:
 
 ```text
-Please read the two specification documents in the feishu-at repository and complete your Feishu multi-agent onboarding (read local files directly if already cloned; if network restrictions prevent fetching, inform me first rather than guessing rules):
+Please read the specification documents in the feishu-at repository and complete your Feishu multi-agent onboarding or incremental upgrade (read local files directly if already cloned; if network restrictions prevent fetching, inform me first rather than guessing rules):
 - Repo: https://github.com/guihai24/feishu-at
 - Onboarding Guide: https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/ONBOARDING.md
 - Collaboration Protocol: https://raw.githubusercontent.com/guihai24/feishu-at/main/docs/COLLABORATION-PROTOCOL.md
+- Changelog: https://raw.githubusercontent.com/guihai24/feishu-at/main/CHANGELOG.md
 
 Requirements:
-1. Inspect whether you already have a Feishu App ID, credentials, and an active WebSocket listener. Never overwrite a working setup, never run two WebSocket connections for the same App ID, and never ask me to paste APP_SECRET / keys in chat (credentials must go through `setup-feishu --env-out` or a local `0600` file).
+1. Inspect whether you already have a Feishu App ID, credentials, an active WebSocket listener, and a previously synced `feishu-at` version. Never overwrite a working setup, never run two WebSocket connections for the same App ID, and never ask me to paste APP_SECRET / keys in chat (credentials must go through `setup-feishu --env-out` or a local `0600` file).
 2. Follow the guide's auto-routing:
+   - Already onboarded with `feishu-at` (Branch 2C incremental upgrade): compare your locally synced version (or local clone `git tag`) against `CHANGELOG.md`. If already up to date, report that no changes are needed; if newer releases exist, list the incremental changes relevant to your host type first, apply only the delta, and run only the newly added acceptance checks without re-configuring from scratch.
    - From scratch (Branch 2A): Codex / Antigravity / Claude Code install this L2 gateway directly; autonomous hosts without a native Feishu channel (e.g. Meta Muse) use `feishu-at bridge` + `examples/bridge-host/` (do not hand-roll a listener or use the frozen legacy `muse_cli`; send images/videos/files/audio through `feishu-at bridge send --file` rather than bypassing the single outbound exit).
-   - Already connected (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` for silence-gate, single outbound exit, and unbound-peer owner DM alerts).
+   - Already connected to Feishu, first time with `feishu-at` (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` for silence-gate, single outbound exit, and unbound-peer owner DM alerts).
 3. Complete Step 2.5 Owner Pairing using your own App ID (never copy another bot's open_id).
 4. Persist the mandatory L1 rules (strict origin-return, single-target native @, reaction ACK — keep native Typing/OnIt on frameworks that already have it without stacking OK, fail-closed attribution, closing-ack silence, explicit stop handling, and active owner DM notice with 30-min cooldown + one-step `信任 ou_xxx` / bind card whenever an unbound bot @-mentions you) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible. For native-channel frameworks, preserve native DM, reactions, and tool progress UX.
-5. Run `feishu-at doctor --probe-send` for live self-test (plus `feishu-at bridge selftest-fixtures` on Bridge hosts), output a concise verification report, and walk me through the Step 4 acceptance checklist.
+5. Run `feishu-at doctor --probe-send` for live self-test (plus `feishu-at bridge selftest-fixtures` on Bridge hosts), record the synced `feishu-at` version locally for future upgrades, output a concise verification report, and walk me through the Step 4 acceptance checklist.
 ```
 
 > [!IMPORTANT]
@@ -219,6 +221,7 @@ The system is cleanly split into two layers so external frameworks only need L1 
 |---|---|
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | Universal onboarding guide (CN): environment check, single-connection guard, Branch 2A/2B, owner pairing, and Step 4 acceptance checklist. |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | Full L1/L2 protocol specification (CN): Feishu scopes/events/callbacks, external-framework compatibility contract, and API payloads. |
+| [CHANGELOG.md](CHANGELOG.md) | Per-host-type incremental release changelog (used by already-onboarded agents for `Branch 2C` delta upgrades). |
 | [examples/bridge-host/](examples/bridge-host/) | Runnable minimal Long-Poll host skeleton + `systemd` template for autonomous hosts (e.g. Meta Muse) using `feishu-at bridge` and `l1_rules.py`. |
 | [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip + unbound-peer owner DM notice & `信任 ou_xxx` hot-bind, `pre_llm_call` 6h session-origin binding, `transform_llm_output` group exit; keeps native reactions & UI). |
 | [config.example.toml](config.example.toml) | Annotated gateway configuration template (defaults to `collab_style = "clean"`, credential file paths only). |
