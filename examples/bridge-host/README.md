@@ -30,7 +30,17 @@ systemctl daemon-reload && systemctl enable --now fac-bridge-muse-2.service
   --host-state-dir "$HOME/.local/state/fac/muse-2/host" \
   --owner-open-id ou_REPLACE_WITH_OWNER_OPEN_ID
 
-# 4. 随时一键查看最近 60 分钟的事件/认领/静默/表情/耗时与每群中继预算
+# 4. 发送图片/视频/文件/音频统一走单一出口（v0.2.4，含路径安全校验与审计落账）
+.venv/bin/feishu-at bridge send \
+  --state-dir "$HOME/.local/state/fac/muse-2/bridge" \
+  --chat-id oc_REPLACE_CHAT_ID \
+  --file /tmp/demo.png \
+  --msg-type image \
+  --mention ou_REPLACE_OWNER_OPEN_ID \
+  --origin-message-id om_REPLACE_ORIGIN_MID \
+  --react-done
+
+# 5. 随时一键查看最近 60 分钟的事件/认领/发送审计/静默/表情/耗时与每群中继预算
 .venv/bin/feishu-at bridge audit --state-dir "$HOME/.local/state/fac/muse-2/bridge"
 ```
 

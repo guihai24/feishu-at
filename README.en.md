@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.4-0F172A?style=flat-square" alt="v0.2.3.4" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.4-0F172A?style=flat-square" alt="v0.2.4" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -87,13 +87,13 @@ Putting multiple independent AI bots into one Feishu/Lark group quickly hits pre
 ### Requirements
 
 - **Built-in L2 gateway**: Python 3.12, [uv](https://docs.astral.sh/uv/), and a signed-in local `codex`, `agy`, or `claude` CLI;
-- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, atomic SQLite `/claim`, single outbound `uuid5` exit, read-only message/media/peer proxies, and `GET /audit`) paired with the runnable [examples/bridge-host/](examples/bridge-host/) skeleton (~5 min setup);
+- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, atomic SQLite `/claim`, single outbound `uuid5` exit for text + image/video/file/audio media, read-only message/media/peer proxies, and `GET /audit`) paired with the runnable [examples/bridge-host/](examples/bridge-host/) skeleton (~5 min setup);
 - **External Feishu bots (Hermes / OpenClaw / custom)**: zero Python dependencies — keep your native channel and implement the L1 rules;
 - **Feishu/Lark org**: ability to create a custom enterprise app (or existing bot credentials).
 
 ### One-Prompt Onboarding (Auto-Routing)
 
-- **No Feishu app yet**: the agent runs `feishu-at setup-feishu` to create the app, request L1/L2 scopes (including group read and reactions), and save `0600` credentials automatically;
+- **No Feishu app yet**: the agent runs `feishu-at setup-feishu` to create the app, request L1/L2 scopes (including group read, reactions, and `im:resource` media upload/download), and save `0600` credentials automatically;
 - **Already connected to Feishu (Muse / Hermes / OpenClaw / custom)**: automatically takes Branch 2B — keeps your existing WebSocket connection and incrementally adds missing scopes and L1 rules without creating a conflicting second connection. *Note: external frameworks running their own Feishu channel interoperate at L1 and do not automatically gain the L2 gateway's first-boot welcome cards, `/team` interactive cards, or host approval cards.*
 
 Paste this single prompt to your agent:
@@ -107,10 +107,10 @@ Please read the two specification documents in the feishu-at repository and comp
 Requirements:
 1. Inspect whether you already have a Feishu App ID, credentials, and an active WebSocket listener. Never overwrite a working setup, never run two WebSocket connections for the same App ID, and never ask me to paste APP_SECRET / keys in chat (credentials must go through `setup-feishu --env-out` or a local `0600` file).
 2. Follow the guide's auto-routing:
-   - From scratch (Branch 2A): Codex / Antigravity / Claude Code install this L2 gateway directly; autonomous hosts without a native Feishu channel (e.g. Meta Muse) use `feishu-at bridge` + `examples/bridge-host/` (do not hand-roll a listener or use the frozen legacy `muse_cli`).
-   - Already connected (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` to avoid silence-gate and duplicate-reply pitfalls).
+   - From scratch (Branch 2A): Codex / Antigravity / Claude Code install this L2 gateway directly; autonomous hosts without a native Feishu channel (e.g. Meta Muse) use `feishu-at bridge` + `examples/bridge-host/` (do not hand-roll a listener or use the frozen legacy `muse_cli`; send images/videos/files/audio through `feishu-at bridge send --file` rather than bypassing the single outbound exit).
+   - Already connected (Branch 2B): preserve your native channel and fill in missing scopes and L1 rules (for Hermes 1.0.3+, follow `examples/hermes-l1-hook/` for silence-gate, single outbound exit, and unbound-peer owner DM alerts).
 3. Complete Step 2.5 Owner Pairing using your own App ID (never copy another bot's open_id).
-4. Persist the mandatory L1 rules (strict origin-return, single-target native @, reaction ACK — keep native Typing/OnIt on frameworks that already have it without stacking OK, fail-closed attribution, closing-ack silence, and explicit stop handling) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible. For native-channel frameworks, preserve native DM, reactions, and tool progress UX.
+4. Persist the mandatory L1 rules (strict origin-return, single-target native @, reaction ACK — keep native Typing/OnIt on frameworks that already have it without stacking OK, fail-closed attribution, closing-ack silence, explicit stop handling, and active owner DM notice with 30-min cooldown + one-step `信任 ou_xxx` / bind card whenever an unbound bot @-mentions you) into your adapter code or durable memory, reusing pure-stdlib `collab_probe/l1_rules.py` where possible. For native-channel frameworks, preserve native DM, reactions, and tool progress UX.
 5. Run `feishu-at doctor --probe-send` for live self-test (plus `feishu-at bridge selftest-fixtures` on Bridge hosts), output a concise verification report, and walk me through the Step 4 acceptance checklist.
 ```
 
@@ -220,7 +220,7 @@ The system is cleanly split into two layers so external frameworks only need L1 
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | Universal onboarding guide (CN): environment check, single-connection guard, Branch 2A/2B, owner pairing, and Step 4 acceptance checklist. |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | Full L1/L2 protocol specification (CN): Feishu scopes/events/callbacks, external-framework compatibility contract, and API payloads. |
 | [examples/bridge-host/](examples/bridge-host/) | Runnable minimal Long-Poll host skeleton + `systemd` template for autonomous hosts (e.g. Meta Muse) using `feishu-at bridge` and `l1_rules.py`. |
-| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip, `pre_llm_call` 6h session-origin binding, `transform_llm_output` group exit; keeps native reactions & UI). |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Sanitized L1 hook reference for Hermes Agent `1.0.3+` (`pre_gateway_dispatch` skip + unbound-peer owner DM notice & `信任 ou_xxx` hot-bind, `pre_llm_call` 6h session-origin binding, `transform_llm_output` group exit; keeps native reactions & UI). |
 | [config.example.toml](config.example.toml) | Annotated gateway configuration template (defaults to `collab_style = "clean"`, credential file paths only). |
 | [AGENTS.md](AGENTS.md) | Repository map, test commands, and non-negotiable invariants for coding agents. |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Development setup, PR checklist, and privacy hygiene rules. |

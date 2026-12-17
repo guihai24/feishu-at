@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.3.4-0F172A?style=flat-square" alt="v0.2.3.4" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.4-0F172A?style=flat-square" alt="v0.2.4" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -87,13 +87,13 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 ### 前置条件
 
 - **内置 L2 网关**：Python 3.12、[uv](https://docs.astral.sh/uv/)，以及本机已安装并登录的 `codex` / `agy` / `claude` CLI 之一；
-- **无原生飞书通道的自治宿主（如 Meta Muse）**：直接运行 `feishu-at bridge`（轻量回环 HTTP 传输桥，内置单 WS、代理、token 缓存、Long-Poll `/events`、SQLite 原子认领、统一 `uuid5` 单一出口、只读消息/图片/同伴代理与 `GET /audit` 审计）并搭配 [examples/bridge-host/](examples/bridge-host/) 骨架 5 分钟上手；
+- **无原生飞书通道的自治宿主（如 Meta Muse）**：直接运行 `feishu-at bridge`（轻量回环 HTTP 传输桥，内置单 WS、代理、token 缓存、Long-Poll `/events`、SQLite 原子认领、文字与图片/视频/文件/音频统一 `uuid5` 单一出口、只读消息/媒体/同伴代理与 `GET /audit` 审计）并搭配 [examples/bridge-host/](examples/bridge-host/) 骨架 5 分钟上手；
 - **已有飞书通道的外部 Bot（Hermes / OpenClaw 等）**：零 Python 依赖，只需保留原生通道并按 L1 协议配置即可；
 - **飞书环境**：一个可创建企业自建应用的飞书组织（或现成 Bot 凭据）。
 
 ### 一键提示词接入（自动分流）
 
-- **还没建飞书应用**：Agent 会自动调用内置 `feishu-at setup-feishu` 向导创建应用、申请 L1/L2 全量基础权限（含群消息与表情回执）并以 `0600` 落盘凭据，免去手动点几十个开关；
+- **还没建飞书应用**：Agent 会自动调用内置 `feishu-at setup-feishu` 向导创建应用、申请 L1/L2 全量基础权限（含群消息、表情回执与 `im:resource` 媒体收发）并以 `0600` 落盘凭据，免去手动点几十个开关；
 - **已有飞书 Bot（Muse / Hermes / OpenClaw / 自研）**：自动走 Branch 2B 保留原长连接通道、增量补齐权限与 L1 规则，严禁同 `App ID` 建第二条 WebSocket 连接。*注：外部自带通道框架仅按 L1 协议互通，不会自动获得下文 L2 内置网关独有的首启自我介绍卡、`/team` 交互卡或审批卡。*
 
 直接把下面这段提示词发给你的 Agent 即可：
@@ -107,10 +107,10 @@ https://github.com/user-attachments/assets/0eaa29ec-ee98-43b8-a13b-38af9d8ba11c
 执行要求：
 1. 先客观检查你当前是否已有飞书 App ID、凭据及长连接进程，绝不覆盖正常运行配置，确保同一个 App ID 不同时运行两条 WebSocket 连接；严禁要求我在聊天窗口里粘贴 APP_SECRET / 密钥（凭据必须走 setup-feishu --env-out 或本机终端 0600 文件）。
 2. 按接入指南自动分流：
-   - 尚未接入飞书（Branch 2A）：Codex / Antigravity / Claude Code 直接安装本仓库 L2 网关；无原生通道的自主宿主（如 Meta Muse）直接使用 `feishu-at bridge` + `examples/bridge-host/`（勿从零手写监听器，也勿用已冻结的 `muse_cli`）；
-   - 已接入飞书（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑）。
+   - 尚未接入飞书（Branch 2A）：Codex / Antigravity / Claude Code 直接安装本仓库 L2 网关；无原生通道的自主宿主（如 Meta Muse）直接使用 `feishu-at bridge` + `examples/bridge-host/`（勿从零手写监听器，也勿用已冻结的 `muse_cli`；发送图片/视频/文件/音频统一走 `feishu-at bridge send --file`，严禁宿主自写脚本直连飞书 API 绕开单一出口与取消闸门）；
+   - 已接入飞书（Branch 2B）：保留原生通道并增量补齐权限与 L1 规则（Hermes 1.0.3+ 请直接参考 `examples/hermes-l1-hook/` 避开静默与双发坑，并启用未绑定同伴主动私聊报批）。
 3. 用你自己的 App ID 完成 Step 2.5 主人配对（不复制其他 Bot 的 open_id）。
-4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、接单表情回执——原生已有 Typing/OnIt 的框架直接沿用不叠贴 OK、严格归属、纯确认消息静默与显式叫停）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移；对原生通道框架仅补互通必需项，不干预其原生私聊、表情与工具进度展示。
+4. 将协作协议中的 L1 必选规则（原路回源、单目标原生 @、接单表情回执——原生已有 Typing/OnIt 的框架直接沿用不叠贴 OK、严格归属、纯确认消息静默、显式叫停，以及「未绑定陌生同伴 @ 自己时 fail-closed 拒答并在 30 分钟冷却内主动私聊通知主人报批，支持主人私聊直回 `信任 ou_xxx` 或点绑定卡一步授权」）固化到代码或持久记忆中，优先复用纯标准库 `collab_probe/l1_rules.py` 避免规则漂移；对原生通道框架仅补互通必需项，不干预其原生私聊、表情与工具进度展示。
 5. 运行 `feishu-at doctor --probe-send` 完成在线探针自检（Bridge 宿主加跑 `feishu-at bridge selftest-fixtures`），输出简明检查报告并带我跑完 Step 4 验收清单。
 ```
 
@@ -220,7 +220,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 | [docs/ONBOARDING.md](docs/ONBOARDING.md) | 通用接入指南：现状体检、单连接防冲突、从零/增量分流、主人配对与验收清单。 |
 | [docs/COLLABORATION-PROTOCOL.md](docs/COLLABORATION-PROTOCOL.md) | 协作协议规范：飞书权限/事件/回调清单、L1 契约、外部框架兼容要求与 L2 扩展定义。 |
 | [examples/bridge-host/](examples/bridge-host/) | 自主宿主（如 Meta Muse）基于 `feishu-at bridge` + `l1_rules.py` 的可运行最小 Long-Poll 骨架与 `systemd` 模板。 |
-| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默、`pre_llm_call` 6h 会话 origin 绑定、`transform_llm_output` 群聊单一出口；保留原生表情与展示）。 |
+| [examples/hermes-l1-hook/](examples/hermes-l1-hook/) | Hermes Agent `1.0.3+` 脱敏 L1 接管参考实现（`pre_gateway_dispatch` 静默与未绑定同伴主动私聊报批、`信任 ou_xxx` 热绑定、`pre_llm_call` 6h 会话 origin 绑定、`transform_llm_output` 群聊单一出口；保留原生表情与展示）。 |
 | [config.example.toml](config.example.toml) | 网关配置模板（默认 `collab_style = "clean"`，仅引用本地凭据文件路径）。 |
 | [AGENTS.md](AGENTS.md) | 面向 Coding Agent 的仓库结构、测试命令与开发不变量。 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 本地开发环境、PR 自查清单与脱敏规范。 |
