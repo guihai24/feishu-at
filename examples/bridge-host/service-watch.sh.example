@@ -5,12 +5,14 @@
 #
 # Standard persistent Linux/macOS hosts only need systemd (`Restart=always`) or launchd
 # (`KeepAlive=true`). Use this script ONLY on ephemeral-root cloud sandboxes, triggered
-# periodically (e.g. every 1-2 minutes via host cron or platform scheduler).
+# periodically (e.g. every 10-60s via host cron / platform scheduler) WITHOUT waking an LLM.
 #
-# Recovery boundary:
-# - Guarantees automatic recovery after VM recycle / process crash.
-# - Does NOT guarantee zero-downtime during VM recycle; in-flight messages may be delayed
-#   until Bridge reconnects, but will not be lost once Feishu/Bridge resumes.
+# Recovery boundary (read before tuning):
+# - Guarantees direct script-only recovery (no LLM wakeup) after VM recycle / process crash,
+#   structured JSONL recovery timing logs, and Bridge reconnect backfill (v0.2.5.1+).
+# - Does NOT eliminate "offline -> detected" latency when the entire VM (including this
+#   watchdog's scheduler) is paused or replaced by the cloud platform; sub-minute outage
+#   detection requires an external always-on host probing health/heartbeat.
 #
 # All paths and unit names are parameterized via environment variables. Never hardcode
 # personal paths, usernames, or credentials into this script.
@@ -24,13 +26,20 @@ FAC_SYSTEMD_DIR="${FAC_SYSTEMD_DIR:-/etc/systemd/system}"
 FAC_BRIDGE_STATE_DIR="${FAC_BRIDGE_STATE_DIR:-$HOME/.local/state/fac/bridge}"
 FAC_FEISHU_AT_BIN="${FAC_FEISHU_AT_BIN:-$HOME/.local/bin/feishu-at}"
 FAC_LOCK_FILE="${FAC_LOCK_FILE:-/tmp/feishu-at-service-watch.lock}"
+FAC_HEARTBEAT_FILE="${FAC_HEARTBEAT_FILE:-$HOME/.local/share/feishu-at/service-watch.heartbeat}"
+FAC_RECOVERY_LOG="${FAC_RECOVERY_LOG:-$HOME/.local/share/feishu-at/service-watch-recovery.jsonl}"
+FAC_CONNECT_WAIT_SECONDS="${FAC_CONNECT_WAIT_SECONDS:-30}"
 FAC_SYSTEMCTL_SCOPE="${FAC_SYSTEMCTL_SCOPE:-system}" # "system" or "user"
 
-# Single-instance guard so overlapping cron ticks never race.
+# Single-instance guard so overlapping ticks never race.
 exec 9>"$FAC_LOCK_FILE"
 if ! flock -n 9; then
   exit 0
 fi
+
+now_epoch() {
+  date +%s
+}
 
 sc() {
   if [ "$FAC_SYSTEMCTL_SCOPE" = "user" ]; then
@@ -40,7 +49,15 @@ sc() {
   fi
 }
 
+detected_at="$(now_epoch)"
+last_alive=""
+if [ -f "$FAC_HEARTBEAT_FILE" ]; then
+  last_alive="$(tr -dc '0-9' < "$FAC_HEARTBEAT_FILE" || true)"
+fi
+
 units_restored=0
+actions_taken=()
+
 restore_unit_if_missing() {
   local unit="$1"
   local target="$FAC_SYSTEMD_DIR/$unit"
@@ -51,6 +68,7 @@ restore_unit_if_missing() {
       cp "$backup" "$target"
       chmod 0644 "$target"
       units_restored=1
+      actions_taken+=("restore:$unit")
       echo "[service-watch] restored missing unit: $target from $backup" >&2
     else
       echo "[service-watch] WARN: unit $target missing and backup $backup not found" >&2
@@ -69,6 +87,7 @@ ensure_active() {
   local unit="$1"
   if ! sc is-active --quiet "$unit"; then
     sc enable --now "$unit" || sc restart "$unit"
+    actions_taken+=("start:$unit")
     echo "[service-watch] started inactive unit: $unit" >&2
   fi
 }
@@ -77,9 +96,77 @@ ensure_active "$FAC_BRIDGE_UNIT"
 ensure_active "$FAC_HOST_UNIT"
 
 # Probe Bridge health endpoint; restart Bridge unit if unresponsive or failed.
+health_json=""
 if [ -x "$FAC_FEISHU_AT_BIN" ]; then
-  if ! "$FAC_FEISHU_AT_BIN" bridge health --state-dir "$FAC_BRIDGE_STATE_DIR" >/dev/null 2>&1; then
+  if ! health_json="$("$FAC_FEISHU_AT_BIN" bridge health --state-dir "$FAC_BRIDGE_STATE_DIR" 2>/dev/null)"; then
+    actions_taken+=("restart:$FAC_BRIDGE_UNIT")
     echo "[service-watch] bridge health probe failed; restarting $FAC_BRIDGE_UNIT" >&2
     sc restart "$FAC_BRIDGE_UNIT"
+    health_json=""
   fi
 fi
+
+# Healthy no-op tick: silently refresh persistent heartbeat and exit cleanly.
+if [ "${#actions_taken[@]}" -eq 0 ]; then
+  mkdir -p "$(dirname "$FAC_HEARTBEAT_FILE")"
+  printf '%s\n' "$(now_epoch)" > "$FAC_HEARTBEAT_FILE"
+  chmod 0600 "$FAC_HEARTBEAT_FILE" 2>/dev/null || true
+  exit 0
+fi
+
+# Recovery path: wait for Bridge connected=true (bounded) and write structured JSONL audit row.
+bridge_connected_at=""
+if [ -x "$FAC_FEISHU_AT_BIN" ]; then
+  deadline=$(( $(now_epoch) + FAC_CONNECT_WAIT_SECONDS ))
+  while [ "$(now_epoch)" -le "$deadline" ]; do
+    if h_out="$("$FAC_FEISHU_AT_BIN" bridge health --state-dir "$FAC_BRIDGE_STATE_DIR" 2>/dev/null)"; then
+      health_json="$h_out"
+      if printf '%s' "$h_out" | grep -q '"connected":[[:space:]]*true'; then
+        bridge_connected_at="$(now_epoch)"
+        break
+      fi
+    fi
+    sleep 1
+  done
+fi
+
+finished_at="$(now_epoch)"
+mkdir -p "$(dirname "$FAC_HEARTBEAT_FILE")" "$(dirname "$FAC_RECOVERY_LOG")"
+printf '%s\n' "$finished_at" > "$FAC_HEARTBEAT_FILE"
+chmod 0600 "$FAC_HEARTBEAT_FILE" 2>/dev/null || true
+
+python3 - "$FAC_RECOVERY_LOG" "$last_alive" "$detected_at" "$bridge_connected_at" "$finished_at" "${actions_taken[*]}" "$health_json" << 'PYEOF'
+import json, os, sys
+
+log_path, last_alive_s, det_s, conn_s, fin_s, actions_s, health_s = sys.argv[1:8]
+det = int(det_s)
+fin = int(fin_s)
+last_alive = int(last_alive_s) if last_alive_s.isdigit() else None
+conn = int(conn_s) if conn_s.isdigit() else None
+health = {}
+if health_s.strip():
+    try:
+        health = json.loads(health_s)
+    except Exception:
+        health = {}
+
+row = {
+    "detected_at": det,
+    "last_alive_at": last_alive,
+    "bridge_connected_at": conn,
+    "finished_at": fin,
+    "detect_delay_seconds": (det - last_alive) if last_alive is not None else None,
+    "detect_to_connected_seconds": (conn - det) if conn is not None else None,
+    "total_downtime_seconds": ((conn or fin) - last_alive) if last_alive is not None else None,
+    "total_repair_seconds": fin - det,
+    "actions": actions_s.split() if actions_s else [],
+    "bridge_connected": bool(health.get("connected", False)),
+    "last_backfill": health.get("last_backfill"),
+}
+with open(log_path, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+try:
+    os.chmod(log_path, 0o600)
+except OSError:
+    pass
+PYEOF

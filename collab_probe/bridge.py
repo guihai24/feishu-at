@@ -66,7 +66,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.5.1"
+BRIDGE_VERSION = "0.2.5.1.1"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0

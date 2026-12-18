@@ -4,6 +4,13 @@
 
 ---
 
+## v0.2.5.1.1
+
+- **Bridge 自主宿主（云端临时沙盒恢复模板）**：
+  - 升级 [examples/bridge-host/service-watch.sh.example](examples/bridge-host/service-watch.sh.example) 为标准「脚本直修 + 持久心跳 + 结构化 JSONL 恢复台账（`FAC_RECOVERY_LOG`）」模板：健康 tick 静默刷心跳不刷屏，仅真发生恢复时等待 `connected=true` 并自动落盘 `detect_delay_seconds` / `detect_to_connected_seconds` / `total_downtime_seconds` / `total_repair_seconds` / `last_backfill` 摘要；同时写明「整机休眠/换机期间同宿主巡检同步停摆」属平台物理边界，需异机监控才可压低发现延迟。
+
+---
+
 ## v0.2.5.1
 
 - **Bridge 自主宿主（Meta Muse 等）**：
