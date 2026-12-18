@@ -35,28 +35,32 @@ def _rest_msg(
 
 
 class _FakeBackfillApi(FeishuBridgeApi):
+    """Stub ONLY the lowest `_request_json` seam so real `list_chats`/`list_messages` signatures run."""
+
     def __init__(self, chats: list[dict], messages_by_chat: dict[str, list[dict] | Exception]) -> None:
         super().__init__("cli_test", "sec_test")
         self._chats = chats
         self._messages_by_chat = messages_by_chat
 
-    def list_chats(self, *, page_size: int = 20, page_token: str | None = None) -> dict:
-        return {"items": list(self._chats), "has_more": False}
-
-    def list_messages(
+    def _request_json(
         self,
-        chat_id: str,
+        method: str,
+        path: str,
         *,
-        page_size: int = 20,
-        sort_type: str = "ByCreateTimeDesc",
-        start_time: str | None = None,
-        end_time: str | None = None,
-        page_token: str | None = None,
+        params=None,
+        json_body=None,
+        timeout: float = 15.0,
+        allow_error_codes=frozenset(),
     ) -> dict:
-        val = self._messages_by_chat.get(chat_id, [])
-        if isinstance(val, Exception):
-            raise val
-        return {"items": list(val), "has_more": False}
+        if path == "/open-apis/im/v1/chats":
+            return {"code": 0, "data": {"items": list(self._chats), "has_more": False}}
+        if path == "/open-apis/im/v1/messages":
+            cid = str((params or {}).get("container_id") or "")
+            val = self._messages_by_chat.get(cid, [])
+            if isinstance(val, Exception):
+                raise val
+            return {"code": 0, "data": {"items": list(val), "has_more": False}}
+        raise AssertionError(f"unexpected Feishu path in backfill test: {method} {path}")
 
 
 def test_filter_and_sort_guardrails_replied_proactive_stop_and_bots():

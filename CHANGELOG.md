@@ -4,6 +4,14 @@
 
 ---
 
+## v0.2.5.1
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - 修复 `BridgeService.backfill_missed_messages()` 调用 `FeishuBridgeApi.list_messages()` 时误传位置参数 `cid` 导致补拉全部报错 `takes 1 positional argument but 2 were given` 的缺陷，改为严格关键字传参 `chat_id=cid`。
+  - 离线测试收紧为仅 stub 底层 `_request_json`，确保真实 `list_messages` / `list_chats` 签名全程参与回归检验。
+
+---
+
 ## v0.2.5
 
 - **Bridge 自主宿主（Meta Muse 等）**：
