@@ -692,7 +692,7 @@ def evaluate_inbound_event(
             "extra": extra,
         }
 
-    if (is_trusted_peer or silence_human_closing_ack) and is_closing_ack(text):
+    if (is_trusted_peer or silence_human_closing_ack or bool(event.get("backfilled"))) and is_closing_ack(text):
         return {
             "action": "silent",
             "should_react_ok": False,
@@ -730,3 +730,4 @@ from .unbound_peer import (  # noqa: E402
     format_unbound_peer_notice,
     parse_direct_peer_trust_command,
 )
+from .bridge_backfill import coalesce_backfill_events  # noqa: E402

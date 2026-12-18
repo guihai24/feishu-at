@@ -4,6 +4,17 @@
 
 ---
 
+## v0.2.5
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - `git pull` 并重启 Bridge 与宿主守护进程：
+    1. **重连有界补拉（解决 VM 替换/短断线丢私聊与群人类消息）**：`BridgeStore` 新增持久化 `bridge_known_chats`（不受 24h 事件 TTL 清理影响，私聊 `p2p` 优先）；`bridge serve` 新增 `--backfill-window-seconds`（默认 `600` 秒 / 10 分钟）与 `--seed-chat-id`（可重复，空库冷启动也能补拉主人私聊），WS 建连与断线重连后后台异步单飞补拉（30 秒冷却，跳过已精确引用回复与同批 `/stop` 之前的过期消息，仅补可核验 `open_id` 的人类消息）；新增 `POST /backfill` 与 `feishu-at bridge backfill`。
+    2. **补拉批合并单回合回复**：`BridgeHostRuntime`（及 `l1_rules.coalesce_backfill_events()`）自动将同一会话、同一发件人的多条连续 `backfilled=True` 消息合并为 **1 次回复**（前 N-1 条静默认领记账 `backfill_coalesced_into:<last_mid>`，完全重复文本折叠标注“连续发送 N 次”，断线期间纯确认静默不补发）。
+  - 验收新增：`ONBOARDING.md` Step 4.1 第 3.6 项（断线 5 分钟连发 3 条恢复后合并补回且不重复、断线期间纯确认静默）。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.4
 
 - **所有形态（通用 L1 契约）**：

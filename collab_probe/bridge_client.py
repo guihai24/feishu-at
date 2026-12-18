@@ -337,6 +337,17 @@ class BridgeClient:
             timeout=15.0,
         )
 
+    def backfill(
+        self,
+        *,
+        window_seconds: float | None = None,
+        force: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
+        body: dict[str, Any] = {"force": bool(force)}
+        if window_seconds is not None:
+            body["window_seconds"] = float(window_seconds)
+        return self.request_json("POST", "/backfill", json_body=body, timeout=60.0)
+
     def get_message(self, message_id: str, *, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
         return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=float(timeout))
 

@@ -41,6 +41,13 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 import requests
 
+from .bridge_backfill import (
+    DEFAULT_BACKFILL_COOLDOWN_SECONDS,
+    DEFAULT_BACKFILL_MAX_CHATS,
+    DEFAULT_BACKFILL_MAX_PER_CHAT,
+    DEFAULT_BACKFILL_WINDOW_SECONDS,
+    filter_and_sort_backfill_messages,
+)
 from .bridge_client import BridgeClient, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT
 from .bridge_fixtures import build_synthetic_bridge_fixtures
 from .bridge_media import (
@@ -59,7 +66,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.4"
+BRIDGE_VERSION = "0.2.5"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -485,10 +492,19 @@ class BridgeStore:
                     received_at REAL NOT NULL,
                     event_age_seconds REAL,
                     stale INTEGER NOT NULL DEFAULT 0,
+                    backfilled INTEGER NOT NULL DEFAULT 0,
                     raw_json TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_bridge_events_received
                     ON bridge_events(received_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_known_chats (
+                    chat_id TEXT PRIMARY KEY,
+                    chat_type TEXT NOT NULL DEFAULT 'group',
+                    last_seen_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_known_chats_seen
+                    ON bridge_known_chats(last_seen_at);
 
                 CREATE TABLE IF NOT EXISTS bridge_claims (
                     message_id TEXT PRIMARY KEY,
@@ -537,12 +553,15 @@ class BridgeStore:
                     ON bridge_sends(created_at);
                 """
             )
-            # Zero-downtime idempotent migration for pre-v0.2.0.4 bridge.db files.
+            # Zero-downtime idempotent migration for pre-v0.2.5 bridge.db files.
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bridge_claims)").fetchall()}
             if "waiting_for" not in cols:
                 self._conn.execute("ALTER TABLE bridge_claims ADD COLUMN waiting_for TEXT")
             if "wait_until" not in cols:
                 self._conn.execute("ALTER TABLE bridge_claims ADD COLUMN wait_until REAL")
+            ev_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(bridge_events)").fetchall()}
+            if "backfilled" not in ev_cols:
+                self._conn.execute("ALTER TABLE bridge_events ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:
@@ -571,6 +590,7 @@ class BridgeStore:
                 else None
             ),
             "stale": bool(row["stale"]),
+            "backfilled": bool(row["backfilled"]) if "backfilled" in row.keys() else False,
             "raw": raw,
         }
 
@@ -631,6 +651,41 @@ class BridgeStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def seed_known_chat(self, chat_id: str, *, chat_type: str = "p2p", now: float | None = None) -> None:
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return
+        ctype = "p2p" if str(chat_type or "").lower() == "p2p" else "group"
+        ts = self._clock() if now is None else float(now)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bridge_known_chats(chat_id, chat_type, last_seen_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET
+                    chat_type = CASE WHEN excluded.chat_type = 'p2p' THEN 'p2p' ELSE bridge_known_chats.chat_type END,
+                    last_seen_at = MAX(bridge_known_chats.last_seen_at, excluded.last_seen_at)
+                """,
+                (cid, ctype, ts),
+            )
+
+    def list_known_chats(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        capped = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT chat_id, chat_type, last_seen_at
+                FROM bridge_known_chats
+                ORDER BY CASE WHEN chat_type = 'p2p' THEN 0 ELSE 1 END ASC, last_seen_at DESC
+                LIMIT ?
+                """,
+                (capped,),
+            ).fetchall()
+        return [
+            {"chat_id": r["chat_id"], "chat_type": r["chat_type"], "last_seen_at": float(r["last_seen_at"])}
+            for r in rows
+        ]
+
     def record_event(
         self,
         raw: dict[str, Any],
@@ -638,6 +693,7 @@ class BridgeStore:
         event_type: str | None = None,
         now: float | None = None,
         bot_open_id: str | None = None,
+        backfilled: bool = False,
     ) -> tuple[dict[str, Any] | None, bool]:
         """Persist a raw Feishu event (never drops stale events; marks `stale`).
 
@@ -701,8 +757,8 @@ class BridgeStore:
                     INSERT OR IGNORE INTO bridge_events (
                         dedupe_key, event_id, event_type, message_id, chat_id,
                         chat_type, create_time_ms, received_at, event_age_seconds,
-                        stale, raw_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        stale, backfilled, raw_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         dedupe_key,
@@ -715,10 +771,23 @@ class BridgeStore:
                         ts,
                         event_age_seconds,
                         1 if stale else 0,
+                        1 if backfilled else 0,
                         raw_json,
                     ),
                 )
                 inserted = cur.rowcount == 1
+                if chat_id:
+                    ctype = "p2p" if str(chat_type or "").lower() == "p2p" else "group"
+                    self._conn.execute(
+                        """
+                        INSERT INTO bridge_known_chats(chat_id, chat_type, last_seen_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(chat_id) DO UPDATE SET
+                            chat_type = CASE WHEN excluded.chat_type = 'p2p' THEN 'p2p' ELSE bridge_known_chats.chat_type END,
+                            last_seen_at = MAX(bridge_known_chats.last_seen_at, excluded.last_seen_at)
+                        """,
+                        (chat_id, ctype, ts),
+                    )
                 row = self._conn.execute(
                     "SELECT * FROM bridge_events WHERE dedupe_key = ?",
                     (dedupe_key,),
@@ -2259,6 +2328,9 @@ class BridgeService:
         webhook_url: str | None = None,
         allowed_media_roots: Sequence[Path] | None = None,
         blocked_media_paths: Sequence[Path] | None = None,
+        backfill_window_seconds: float = DEFAULT_BACKFILL_WINDOW_SECONDS,
+        backfill_cooldown_seconds: float = DEFAULT_BACKFILL_COOLDOWN_SECONDS,
+        seed_chat_ids: Sequence[str] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.app_id = app_id
@@ -2272,6 +2344,14 @@ class BridgeService:
         self._webhook = _WebhookDispatcher(webhook_url, auth) if webhook_url else None
         self.allowed_media_roots = [Path(p).expanduser().resolve() for p in (allowed_media_roots or [])] or None
         self.blocked_media_paths = [Path(p).expanduser().resolve() for p in (blocked_media_paths or [])]
+        self.backfill_window_seconds = max(0.0, float(backfill_window_seconds))
+        self.backfill_cooldown_seconds = max(0.0, float(backfill_cooldown_seconds))
+        self._backfill_lock = threading.Lock()
+        self._last_backfill_mono = -1e9
+        self._last_backfill_summary: dict[str, Any] | None = None
+        for cid in seed_chat_ids or ():
+            if str(cid).strip():
+                self.store.seed_known_chat(str(cid).strip(), chat_type="p2p")
 
     def close(self) -> None:
         if self._webhook is not None:
@@ -2282,6 +2362,121 @@ class BridgeService:
         if inserted and record is not None and self._webhook is not None:
             self._webhook.enqueue(record)
         return record, inserted
+
+    def backfill_missed_messages(
+        self,
+        *,
+        window_seconds: float | None = None,
+        force: bool = False,
+        max_chats: int = DEFAULT_BACKFILL_MAX_CHATS,
+        max_per_chat: int = DEFAULT_BACKFILL_MAX_PER_CHAT,
+        now_epoch: float | None = None,
+    ) -> dict[str, Any]:
+        """Pull recent human messages across known p2p DMs and group chats after reconnect."""
+        win = self.backfill_window_seconds if window_seconds is None else max(0.0, float(window_seconds))
+        if self.store.stale_seconds > 0:
+            win = min(win, self.store.stale_seconds)
+        if win <= 0:
+            return {"ok": True, "skipped": True, "reason": "backfill_disabled", "inserted": 0}
+
+        if not self._backfill_lock.acquire(blocking=False):
+            return {"ok": True, "skipped": True, "reason": "backfill_in_progress", "inserted": 0}
+        try:
+            mono_now = self._clock()
+            if not force and (mono_now - self._last_backfill_mono) < self.backfill_cooldown_seconds:
+                return {"ok": True, "skipped": True, "reason": "cooldown_active", "inserted": 0}
+            self._last_backfill_mono = mono_now
+
+            epoch_now = time.time() if now_epoch is None else float(now_epoch)
+            start_epoch = max(0, int(epoch_now - win))
+            min_create_ms = int((epoch_now - win) * 1000.0)
+
+            chat_order: list[tuple[str, str]] = []
+            seen_cids: set[str] = set()
+            for row in self.store.list_known_chats(limit=max_chats * 2):
+                cid = str(row["chat_id"])
+                if cid not in seen_cids:
+                    seen_cids.add(cid)
+                    chat_order.append((cid, str(row["chat_type"])))
+            try:
+                live_chats = self.api.list_chats(page_size=min(50, max_chats * 2))
+                for ch in live_chats.get("items") or []:
+                    if not isinstance(ch, dict):
+                        continue
+                    cid = str(ch.get("chat_id") or "").strip()
+                    if cid and cid not in seen_cids:
+                        seen_cids.add(cid)
+                        chat_order.append((cid, "group"))
+            except Exception as exc:
+                logger.warning("bridge_backfill_list_chats_failed err=%s", exc)
+
+            chat_order = chat_order[: max(1, int(max_chats))]
+            scanned_chats = 0
+            inserted_total = 0
+            skipped_errors: list[dict[str, Any]] = []
+
+            for cid, ctype in chat_order:
+                scanned_chats += 1
+                try:
+                    data = self.api.list_messages(
+                        cid,
+                        page_size=50,
+                        sort_type="ByCreateTimeDesc",
+                        start_time=str(start_epoch),
+                    )
+                except Exception as exc:
+                    skipped_errors.append({"chat_id": cid, "error": str(exc)})
+                    logger.warning("bridge_backfill_chat_skipped chat_id=%s err=%s", cid, exc)
+                    continue
+                items = data.get("items") or []
+                normalized_raws = filter_and_sort_backfill_messages(
+                    items,
+                    chat_id=cid,
+                    chat_type=ctype,
+                    self_app_id=self.app_id,
+                    bot_open_id=self.bot_open_id,
+                    min_create_ms=min_create_ms,
+                    max_per_chat=max_per_chat,
+                )
+                for raw in normalized_raws:
+                    rec, inserted = self.store.record_event(
+                        raw,
+                        event_type="im.message.receive_v1",
+                        bot_open_id=self.bot_open_id,
+                        now=epoch_now,
+                        backfilled=True,
+                    )
+                    if inserted and rec is not None:
+                        inserted_total += 1
+                        if self._webhook is not None:
+                            self._webhook.enqueue(rec)
+
+            summary = {
+                "ok": True,
+                "skipped": False,
+                "window_seconds": win,
+                "scanned_chats": scanned_chats,
+                "inserted": inserted_total,
+                "errors": skipped_errors,
+                "completed_at": round(epoch_now, 3),
+            }
+            self._last_backfill_summary = summary
+            logger.info(
+                "bridge_backfill_done window=%ss chats=%s inserted=%s errors=%s",
+                win, scanned_chats, inserted_total, len(skipped_errors),
+            )
+            return summary
+        finally:
+            self._backfill_lock.release()
+
+    def trigger_backfill_async(self, *, window_seconds: float | None = None, force: bool = False) -> None:
+        t = threading.Thread(
+            target=self.backfill_missed_messages,
+            kwargs={"window_seconds": window_seconds, "force": force},
+            name="feishu-bridge-backfill",
+            daemon=True,
+        )
+        t.start()
 
     def health_payload(self) -> dict[str, Any]:
         rx = (
@@ -2315,6 +2510,7 @@ class BridgeService:
             "waiting_claims": st["waiting_claims"],
             "expired_waiting_claims": st["expired_waiting_claims"],
             "stale_escalated_claims": st["stale_escalated_claims"],
+            "last_backfill": self._last_backfill_summary,
         }
 
     def handle_send(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2921,6 +3117,16 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, res)
                 return
 
+            if path == "/backfill":
+                win_raw = body.get("window_seconds")
+                win_val = float(win_raw) if win_raw is not None else None
+                res = svc.backfill_missed_messages(
+                    window_seconds=win_val,
+                    force=bool(body.get("force", True)),
+                )
+                self._send_json(200, res)
+                return
+
             self._send_json(404, {"ok": False, "error": "not_found"})
         except MediaValidationError as exc:
             self._send_json(exc.status_code, {"ok": False, "error": "media_validation_error", "detail": str(exc)})
@@ -3047,6 +3253,8 @@ def serve_bridge(
     max_disconnect_seconds: float = DEFAULT_MAX_DISCONNECT_SECONDS,
     webhook_url: str | None = None,
     allowed_media_roots: Sequence[str | Path] | None = None,
+    backfill_window_seconds: float = DEFAULT_BACKFILL_WINDOW_SECONDS,
+    seed_chat_ids: Sequence[str] | None = None,
 ) -> int:
     """Run the resident `feishu-at bridge` daemon (Feishu WS + loopback HTTP)."""
     import lark_oapi as lark
@@ -3108,6 +3316,8 @@ def serve_bridge(
         webhook_url=webhook_url,
         allowed_media_roots=default_media_roots,
         blocked_media_paths=blocked_media,
+        backfill_window_seconds=backfill_window_seconds,
+        seed_chat_ids=seed_chat_ids,
     )
 
     httpd = BridgeHTTPServer((bind_host, int(port)), service)
@@ -3182,10 +3392,18 @@ def serve_bridge(
                     )
                 time.sleep(0.1)
             logger.info("feishu-at bridge WebSocket connected app_id=%s bot_open_id=%s", app_id, bot_open_id)
+            service.trigger_backfill_async()
+            was_connected = True
             while not stop.is_set():
                 receiver.check_disconnect_timeout(max_disconnect_seconds)
                 if receiver.failed.is_set():
                     raise RuntimeError(f"bridge Feishu WebSocket failed: {receiver.last_error}")
+                snap = receiver.health_snapshot()
+                now_connected = bool(snap.get("connected")) and not bool(snap.get("reconnecting"))
+                if now_connected and not was_connected:
+                    logger.info("feishu-at bridge WebSocket reconnected; triggering missed-message backfill")
+                    service.trigger_backfill_async()
+                was_connected = now_connected
                 time.sleep(0.5)
     finally:
         receiver_ref["rx"] = None

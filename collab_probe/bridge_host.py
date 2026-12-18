@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable
 
 from .bridge_client import BridgeClient
+from .bridge_backfill import coalesce_backfill_events
 from .l1_rules import (
     DEFAULT_RELAY_LIMIT,
     DEFAULT_ROLE_AUTONOMOUS_HOST,
@@ -478,7 +479,12 @@ class BridgeHostRuntime:
         except Exception as exc:
             logger.debug("%s reaction skipped: %s", emoji_type, exc)
 
-    def process_event(self, ev: dict[str, Any]) -> str:
+    def process_event(
+        self,
+        ev: dict[str, Any],
+        *,
+        coalesced_backfill: dict[str, Any] | None = None,
+    ) -> str:
         """Process one normalized `/events` record deterministically. Returns the action taken."""
         ev_type = str(ev.get("event_type") or "")
         chat_id = str(ev.get("chat_id") or "")
@@ -763,6 +769,8 @@ class BridgeHostRuntime:
                 context_file=self.context_file,
                 timeout=self.context_timeout,
             )
+            if coalesced_backfill:
+                turn_ctx["coalesced_backfill"] = coalesced_backfill
             buf.append({
                 "role": sender_role_tag(
                     str(ev.get("sender_type") or ""),
@@ -853,6 +861,73 @@ class BridgeHostRuntime:
             for cl in wd.get("claims") or []:
                 logger.warning("expired waiting claim detected (check GET /messages before retry): %s", cl["message_id"])
 
+    def process_event_batch(self, events: list[dict[str, Any]]) -> list[str]:
+        """Process a batch of Bridge events, coalescing consecutive backfilled messages per (chat, sender) into one turn."""
+        outcomes: list[str] = []
+        for item in coalesce_backfill_events(events):
+            if item["kind"] == "single":
+                outcomes.append(self.process_event(item["event"]))
+                continue
+
+            run_events = list(item["superseded"]) + [item["anchor"]]
+            eligible: list[dict[str, Any]] = []
+            for ev in run_events:
+                cid = str(ev.get("chat_id") or "")
+                verdict = evaluate_inbound_event(
+                    ev,
+                    owner_open_ids=self.owners,
+                    trusted_peer_open_ids=self.peers,
+                    relay_used=self.relay_used.get(cid, 0),
+                    relay_limit=self.relay_limit,
+                )
+                if verdict["action"] == "accept":
+                    eligible.append(ev)
+                else:
+                    outcomes.append(self.process_event(ev))
+
+            if not eligible:
+                continue
+            if len(eligible) == 1:
+                outcomes.append(self.process_event(eligible[0]))
+                continue
+
+            anchor = eligible[-1]
+            anchor_mid = str(anchor.get("message_id") or "")
+            superseded_mids: list[str] = []
+            for sup in eligible[:-1]:
+                sup_mid = str(sup.get("message_id") or "")
+                if sup_mid:
+                    superseded_mids.append(sup_mid)
+                    try:
+                        self.client.claim(
+                            message_id=sup_mid,
+                            decision="silent",
+                            owner=self.owner_label,
+                            reason=f"backfill_coalesced_into:{anchor_mid}",
+                        )
+                    except Exception as exc:
+                        logger.debug("backfill silent claim skipped for %s: %s", sup_mid, exc)
+                outcomes.append("backfill_coalesced")
+
+            re_coalesced = coalesce_backfill_events(eligible)
+            summary = (
+                re_coalesced[0]["summary"]
+                if re_coalesced and re_coalesced[0].get("kind") == "coalesced"
+                else item["summary"]
+            )
+            outcomes.append(
+                self.process_event(
+                    anchor,
+                    coalesced_backfill={
+                        "count": len(eligible),
+                        "superseded_message_ids": superseded_mids,
+                        "anchor_message_id": anchor_mid,
+                        "summary": summary,
+                    },
+                )
+            )
+        return outcomes
+
     def run_forever(self) -> int:
         last_watchdog_at = 0.0
         stopping = False
@@ -881,9 +956,10 @@ class BridgeHostRuntime:
                 if page.get("truncated"):
                     logger.warning("event log truncated (oldest_seq=%s > since_id=%s)", page.get("oldest_seq"), self.last_seq)
 
-                for ev in page.get("events") or []:
-                    self.process_event(ev)
-                    self.last_seq = int(ev["seq"])
+                evs = list(page.get("events") or [])
+                if evs:
+                    self.process_event_batch(evs)
+                    self.last_seq = int(evs[-1]["seq"])
                     save_last_seq(self.seq_file, self.last_seq)
 
                 now = time.monotonic()

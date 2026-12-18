@@ -101,6 +101,8 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_serve.add_argument("--max-disconnect-seconds", type=float, default=300.0, help="exit for supervisor restart if WS stays disconnected longer than N seconds (default 300; 0 disables)")
     p_serve.add_argument("--webhook-url", help="optional best-effort push webhook URL (SQLite /events remains primary)")
     p_serve.add_argument("--media-root", action="append", dest="media_roots", help="allowed local root directory for bridge send --file (repeatable)")
+    p_serve.add_argument("--backfill-window-seconds", type=float, default=600.0, help="reconnect missed-message backfill lookback window in seconds (default 600; 0 disables)")
+    p_serve.add_argument("--seed-chat-id", action="append", dest="seed_chat_ids", help="seed p2p/group chat_id for cold-start reconnect backfill (repeatable)")
 
     p_health = sub.add_parser("health", help="fetch bridge health snapshot")
     _add_client_args(p_health)
@@ -193,6 +195,10 @@ def _run_bridge_cli(argv: list[str]) -> int:
     p_react.add_argument("--emoji", required=True)
     p_react.add_argument("--claim-id", help="optional cancel-gate claim_id")
 
+    p_bf = sub.add_parser("backfill", help="trigger bounded missed-message backfill across known p2p DMs and group chats")
+    _add_client_args(p_bf)
+    p_bf.add_argument("--window-seconds", type=float, help="lookback window in seconds (default bridge configured window)")
+
     p_msgs = sub.add_parser("messages", help="read-only Feishu message or chat history proxy")
     _add_client_args(p_msgs)
     p_msgs.add_argument("--message-id")
@@ -261,6 +267,8 @@ def _run_bridge_cli(argv: list[str]) -> int:
             max_disconnect_seconds=bargs.max_disconnect_seconds,
             webhook_url=bargs.webhook_url,
             allowed_media_roots=bargs.media_roots,
+            backfill_window_seconds=bargs.backfill_window_seconds,
+            seed_chat_ids=bargs.seed_chat_ids,
         )
 
     if bargs.bridge_cmd == "selftest-fixtures":
@@ -407,6 +415,8 @@ def _run_bridge_cli(argv: list[str]) -> int:
                 emoji_type=bargs.emoji,
                 claim_id=bargs.claim_id,
             )
+        elif bargs.bridge_cmd == "backfill":
+            status, data = client.backfill(window_seconds=bargs.window_seconds, force=True)
         elif bargs.bridge_cmd == "messages":
             if bargs.message_id:
                 status, data = client.get_message(bargs.message_id)
