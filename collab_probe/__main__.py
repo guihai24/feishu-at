@@ -199,6 +199,30 @@ def _run_bridge_cli(argv: list[str]) -> int:
     _add_client_args(p_bf)
     p_bf.add_argument("--window-seconds", type=float, help="lookback window in seconds (default bridge configured window)")
 
+    p_card = sub.add_parser("send-card", help="send an interactive Feishu decision card with clickable buttons")
+    _add_client_args(p_card)
+    p_card.add_argument("--chat-id", required=True)
+    p_card.add_argument("--title", required=True)
+    p_card.add_argument("--body", required=True)
+    p_card.add_argument("--option", action="append", dest="options", required=True, help="button option (repeatable; optional :primary or :danger suffix)")
+    p_card.add_argument("--allowed-user", action="append", dest="allowed_users", required=True, help="authorized open_id allowed to click (repeatable)")
+    p_card.add_argument("--template", default="blue")
+    p_card.add_argument("--ttl-seconds", type=float, default=86400.0)
+    p_card.add_argument("--receive-id-type", default="chat_id", choices=["chat_id", "open_id"])
+    p_card.add_argument("--reply-to", dest="reply_to_message_id")
+    p_card.add_argument("--reply-in-thread", action="store_true")
+    p_card.add_argument("--origin-message-id")
+    p_card.add_argument("--claim-id")
+    p_card.add_argument("--idempotency-key")
+    p_card.add_argument("--owner")
+
+    p_rcard = sub.add_parser("resolve-card", help="programmatically mark a pending decision card resolved (e.g. after text fallback)")
+    _add_client_args(p_rcard)
+    p_rcard.add_argument("--card-id", required=True)
+    p_rcard.add_argument("--chosen-label", required=True)
+    p_rcard.add_argument("--chosen-value")
+    p_rcard.add_argument("--resolved-by", default="host_text")
+
     p_msgs = sub.add_parser("messages", help="read-only Feishu message or chat history proxy")
     _add_client_args(p_msgs)
     p_msgs.add_argument("--message-id")
@@ -417,6 +441,30 @@ def _run_bridge_cli(argv: list[str]) -> int:
             )
         elif bargs.bridge_cmd == "backfill":
             status, data = client.backfill(window_seconds=bargs.window_seconds, force=True)
+        elif bargs.bridge_cmd == "send-card":
+            status, data = client.send_card(
+                chat_id=bargs.chat_id,
+                title=bargs.title,
+                body=bargs.body,
+                options=bargs.options,
+                allowed_users=bargs.allowed_users,
+                template=bargs.template,
+                ttl_seconds=bargs.ttl_seconds,
+                receive_id_type=bargs.receive_id_type,
+                reply_to_message_id=bargs.reply_to_message_id,
+                reply_in_thread=bargs.reply_in_thread,
+                origin_message_id=bargs.origin_message_id,
+                claim_id=bargs.claim_id,
+                idempotency_key=bargs.idempotency_key,
+                owner=bargs.owner,
+            )
+        elif bargs.bridge_cmd == "resolve-card":
+            status, data = client.resolve_card(
+                bargs.card_id,
+                chosen_label=bargs.chosen_label,
+                chosen_value=bargs.chosen_value,
+                resolved_by=bargs.resolved_by,
+            )
         elif bargs.bridge_cmd == "messages":
             if bargs.message_id:
                 status, data = client.get_message(bargs.message_id)

@@ -516,6 +516,43 @@ class BridgeHostRuntime:
             )
             return "welcome"
 
+        # 1.5 Decision card callback event (`card.action.trigger` emitted by Bridge v0.2.6+)
+        if ev_type == "card.action.trigger":
+            soid = str(ev.get("sender_open_id") or "").strip()
+            if soid not in self.owners:
+                return "ignore"
+            raw_msg = (((ev.get("raw") or {}).get("event") or {}).get("message") or {})
+            try:
+                card_payload = json.loads(str(raw_msg.get("content") or "{}"))
+            except Exception:
+                card_payload = {}
+            chosen_label = str(card_payload.get("chosen_label") or card_payload.get("text") or "").strip()
+            verdict = {
+                "action": "card_decision",
+                "should_react_ok": False,
+                "reason": "card_action_trigger",
+                "text": chosen_label,
+                "claim_decision": "escalated",
+                "extra": {
+                    "chat_id": chat_id,
+                    "chat_type": str(ev.get("chat_type") or "p2p"),
+                    "card_decision": card_payload,
+                },
+            }
+            turn_ctx = collect_turn_context(
+                self.client,
+                ev,
+                owners=self.owners,
+                bot_app_id=self.bot_app_id,
+                bot_open_id=self.bot_open_id,
+                fallback_buffer=list(self.fallback_buffers.get(chat_id, ())),
+                context_file=self.context_file,
+                timeout=self.context_timeout,
+            )
+            turn_ctx["card_decision"] = card_payload
+            self.on_turn(self.client, ev, verdict, turn_ctx)
+            return "card_decision"
+
         # 2. Auto-learn owner DM chat_id + handle owner-only in-group `绑定 @某Bot` / `解绑 @某Bot`
         if ev_type == "im.message.receive_v1" and chat_id:
             stype = str(ev.get("sender_type") or "").lower()

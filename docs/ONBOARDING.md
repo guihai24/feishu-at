@@ -428,6 +428,7 @@ Muse 这类顶层自治宿主具备自身记忆、定时任务与会话调度，
 | 3 | **常驻守护与断连自愈验收** | **所有 Bot** | 常规主机确认已由 `launchd` / `systemd` 托管（代理主机已配置 `0600` `EnvironmentFile`），手动 `kill` 接收进程后等待 10–15s；云端临时沙盒另核对 [service-watch.sh.example](../examples/bridge-host/service-watch.sh.example) 备份目录与巡检生效 | 进程自动重启并重新连上飞书 WebSocket，`health_snapshot` / `feishu-at status` 恢复健康，且 `local_receivers` 仅见 1 个实例无旧连接残留（云沙盒明确保证回收后自动恢复、消息可延迟不丢，不保证回收期间零中断） |
 | 3.5 | **上下文连续性与诚实承诺验收** | **自主宿主（Bridge）** | ① **同渠道短跟进**：长讨论 + Bot 反问后，用户仅回一句极短补充（如「再加上 X 和 Y」）；② **跨渠道进度追问**：在旁聊/终端做完一件事后，去飞书私聊问进度并试探「搞定后发我」 | ① 准确衔接前文意图，不把短补充当全新问题反问；② 读状态板准确答出最新状态，查不到则明说，无真实后台任务承接时绝不空口承诺「搞定后自动发你」 |
 | 3.6 | **断线重连补拉与多条合并验收** | **自主宿主（Bridge，`v0.2.5`）** | 停止 Bridge 5 分钟内主人连续发 3 条普通消息 + 1 条纯确认（“收到，谢谢”），随后重启 Bridge（建议启动参数带 `--seed-chat-id <主人私聊oc_...>`） | 重连后 3 条普通消息按时间升序补回，并由 `BridgeHostRuntime` / `coalesce_backfill_events` 合并为 **1 次完整回复**且不重复；断线期间纯确认静默不补发；`bridge backfill` 二次执行 `inserted=0` |
+| 3.7 | **交互决策卡片与回调收起验收** | **自主宿主（Bridge，`v0.2.6`）** | 通过 `feishu-at bridge send-card --option "确认运行:primary" --option "先停:danger" --allowed-user <主人ou_...>` 发送决策卡（老机器人若未开 `card.action.trigger`，先跑 `feishu-at setup-feishu --app-id <cli_xxx>` 一键扫码补权） | 主人点击按钮后卡片 1 秒内原地变绿收起且无重复按钮，宿主通过 `/events` 收到 `card.action.trigger` 并续跑；非本人点击弹警告拒绝；重复点击不二次触发 |
 | 4 | **L2 首启暖场与控制面验收** | **仅 L2 内置网关** | 启动后查看主人私聊；执行 `feishu-at status`、聊天内 `/status`、`/team`、`/stop` 与高风险审批卡 | 首次启动自动收到自我介绍 + 上手速查卡 + 一键绑定卡；`feishu-at status` 显示运行中；`/team` 卡片与审批卡生效且无自动超时（外部框架跳过本项） |
 
 ### 4.2 多节点协作验收（2 个及以上 Bot 入群后联调；单机阶段标注“待第二个 Bot 入群后测”）

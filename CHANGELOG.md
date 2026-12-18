@@ -4,6 +4,20 @@
 
 ---
 
+## v0.2.6
+
+- **Bridge 自主宿主（Meta Muse 等）**：
+  - 新增**通用交互决策卡片**能力（[collab_probe/bridge_cards.py](collab_probe/bridge_cards.py) + `POST /send-card` + `POST /cards/{id}/resolve` + `feishu-at bridge send-card` / `resolve-card`）：
+    1. 宿主遇到“确认运行 / 先停”或“方案 A / B”等决策型交互时，直接发带按钮的飞书 Schema 1.0 卡片（底部自带文字回复兜底提示，支持 `--allowed-user` 仅主人可点、单次有效防重复点与过期校验）；
+    2. `serve_bridge()` 注册 `card.action.trigger` 长连接回调：主人点击按钮后 Bridge `<50ms` 内本地校验并**原地收起卡片更新为「已选择：XXX」**，同时把 `event_type="card.action.trigger"` 写入 `/events` 供 `BridgeHostRuntime` 或自定义宿主立即续跑；
+    3. 若主人直接文字回复而非点击按钮，宿主可调用 `bridge resolve-card` 关闭待决卡片防二次误点。
+  - **老机器人补开 `card.action.trigger` + `im:resource` 一键升级步骤**：
+    - 若老机器人此前未开启 `card.action.trigger` 回调，升级时直接运行 `.venv/bin/feishu-at setup-feishu --app-id <cli_xxx>` 扫码一键修复补权并重启 Bridge（如为早期纯手工自建应用不支持扫码 repair，则打开 `https://open.feishu.cn/app/<cli_xxx>/event` 勾选 `card.action.trigger` 长连接回调并发布版本）。
+  - 验收新增：`ONBOARDING.md` Step 4.1 第 3.7 项（发送决策卡 → 非本人点击被拒 → 主人点击原地变绿收起 → 宿主收到 `card.action.trigger` 事件续跑 → 重复点击不重复触发）。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.5.1.1
 
 - **Bridge 自主宿主（云端临时沙盒恢复模板）**：

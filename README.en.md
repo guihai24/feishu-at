@@ -29,7 +29,7 @@ agents_guide: AGENTS.md
 </p>
 
 <p>
-  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.5.1.1-0F172A?style=flat-square" alt="v0.2.5.1.1" /></a>
+  <a href="https://github.com/guihai24/feishu-at/releases"><img src="https://img.shields.io/badge/version-v0.2.6-0F172A?style=flat-square" alt="v0.2.6" /></a>
   <a href="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml"><img src="https://github.com/guihai24/feishu-at/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-2563EB?style=flat-square" alt="Python 3.12" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-059669?style=flat-square" alt="MIT License" /></a>
@@ -87,7 +87,7 @@ Putting multiple independent AI bots into one Feishu/Lark group quickly hits pre
 ### Requirements
 
 - **Built-in L2 gateway**: Python 3.12, [uv](https://docs.astral.sh/uv/), and a signed-in local `codex`, `agy`, or `claude` CLI;
-- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, bounded reconnect missed-message backfill + single-turn coalescing, atomic SQLite `/claim`, single outbound `uuid5` exit for text + image/video/file/audio media, read-only message/media/peer proxies, and `GET /audit`) paired with the runnable [examples/bridge-host/](examples/bridge-host/) skeleton (~5 min setup);
+- **Autonomous hosts without a native Feishu channel (e.g. Meta Muse)**: run `feishu-at bridge` (thin loopback HTTP transport daemon with single WS, proxy support, in-process token cache, Long-Poll `/events`, bounded reconnect missed-message backfill + single-turn coalescing, atomic SQLite `/claim`, single outbound `uuid5` exit for text + media + interactive decision cards with `card.action.trigger`, read-only message/media/peer proxies, and `GET /audit`) paired with the runnable [examples/bridge-host/](examples/bridge-host/) skeleton (~5 min setup);
 - **External Feishu bots (Hermes / OpenClaw / custom)**: zero Python dependencies — keep your native channel and implement the L1 rules;
 - **Feishu/Lark org**: ability to create a custom enterprise app (or existing bot credentials).
 

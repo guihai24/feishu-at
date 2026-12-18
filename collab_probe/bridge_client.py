@@ -348,6 +348,57 @@ class BridgeClient:
             body["window_seconds"] = float(window_seconds)
         return self.request_json("POST", "/backfill", json_body=body, timeout=60.0)
 
+    def send_card(
+        self,
+        *,
+        chat_id: str,
+        title: str,
+        body: str,
+        options: list[Any],
+        allowed_users: list[str],
+        template: str = "blue",
+        ttl_seconds: float = 86400.0,
+        receive_id_type: str = "chat_id",
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+        origin_message_id: str | None = None,
+        claim_id: str | None = None,
+        idempotency_key: str | None = None,
+        owner: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "title": title,
+            "body": body,
+            "options": options,
+            "allowed_users": allowed_users,
+            "template": template,
+            "ttl_seconds": float(ttl_seconds),
+            "receive_id_type": receive_id_type,
+            "reply_to_message_id": reply_to_message_id,
+            "reply_in_thread": reply_in_thread,
+            "origin_message_id": origin_message_id,
+            "claim_id": claim_id,
+            "idempotency_key": idempotency_key,
+            "owner": owner,
+        }
+        return self.request_json("POST", "/send-card", json_body=payload, timeout=30.0)
+
+    def resolve_card(
+        self,
+        card_id: str,
+        *,
+        chosen_label: str,
+        chosen_value: str | None = None,
+        resolved_by: str = "host_text",
+    ) -> tuple[int, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "chosen_label": chosen_label,
+            "chosen_value": chosen_value or chosen_label,
+            "resolved_by": resolved_by,
+        }
+        return self.request_json("POST", f"/cards/{quote(card_id, safe='')}/resolve", json_body=payload, timeout=15.0)
+
     def get_message(self, message_id: str, *, timeout: float = 15.0) -> tuple[int, dict[str, Any]]:
         return self.request_json("GET", f"/messages/{quote(message_id, safe='')}", timeout=float(timeout))
 

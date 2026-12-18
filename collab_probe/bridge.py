@@ -48,6 +48,11 @@ from .bridge_backfill import (
     DEFAULT_BACKFILL_WINDOW_SECONDS,
     filter_and_sort_backfill_messages,
 )
+from .bridge_cards import (
+    build_decision_card,
+    build_resolved_decision_card,
+    normalize_options,
+)
 from .bridge_client import BridgeClient, DEFAULT_BRIDGE_HOST, DEFAULT_BRIDGE_PORT
 from .bridge_fixtures import build_synthetic_bridge_fixtures
 from .bridge_media import (
@@ -66,7 +71,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.5.1.1"
+BRIDGE_VERSION = "0.2.6"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -551,6 +556,28 @@ class BridgeStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_bridge_sends_created
                     ON bridge_sends(created_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_cards (
+                    card_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL,
+                    message_id TEXT,
+                    origin_message_id TEXT,
+                    claim_id TEXT,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    options_json TEXT NOT NULL,
+                    allowed_users_json TEXT NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'pending',
+                    chosen_value TEXT,
+                    chosen_label TEXT,
+                    resolved_by TEXT,
+                    resolution TEXT,
+                    created_at REAL NOT NULL,
+                    expires_at REAL,
+                    resolved_at REAL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_cards_state
+                    ON bridge_cards(state, created_at);
                 """
             )
             # Zero-downtime idempotent migration for pre-v0.2.5 bridge.db files.
@@ -1427,6 +1454,122 @@ class BridgeStore:
                 "stale_escalated_claims": int(stale_escalated),
             }
 
+    def create_card(
+        self,
+        *,
+        card_id: str,
+        chat_id: str,
+        message_id: str | None,
+        origin_message_id: str | None,
+        claim_id: str | None,
+        title: str,
+        body: str,
+        options: list[dict[str, str]],
+        allowed_users: list[str],
+        ttl_seconds: float | None = 86400.0,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = self._clock() if now is None else float(now)
+        exp = (ts + float(ttl_seconds)) if (ttl_seconds is not None and float(ttl_seconds) > 0) else None
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bridge_cards (
+                    card_id, chat_id, message_id, origin_message_id, claim_id,
+                    title, body, options_json, allowed_users_json, state,
+                    created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                """,
+                (
+                    card_id,
+                    chat_id,
+                    message_id,
+                    origin_message_id,
+                    claim_id,
+                    title,
+                    body,
+                    json.dumps(options, ensure_ascii=False),
+                    json.dumps(list(allowed_users), ensure_ascii=False),
+                    ts,
+                    exp,
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM bridge_cards WHERE card_id = ?", (card_id,)).fetchone()
+        return self._row_to_card(row)
+
+    def _row_to_card(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "card_id": row["card_id"],
+            "chat_id": row["chat_id"],
+            "message_id": row["message_id"],
+            "origin_message_id": row["origin_message_id"],
+            "claim_id": row["claim_id"],
+            "title": row["title"],
+            "body": row["body"],
+            "options": json.loads(row["options_json"] or "[]"),
+            "allowed_users": json.loads(row["allowed_users_json"] or "[]"),
+            "state": row["state"],
+            "chosen_value": row["chosen_value"],
+            "chosen_label": row["chosen_label"],
+            "resolved_by": row["resolved_by"],
+            "resolution": row["resolution"],
+            "created_at": float(row["created_at"]),
+            "expires_at": float(row["expires_at"]) if row["expires_at"] is not None else None,
+            "resolved_at": float(row["resolved_at"]) if row["resolved_at"] is not None else None,
+        }
+
+    def get_card(self, card_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM bridge_cards WHERE card_id = ?", (card_id,)).fetchone()
+        return self._row_to_card(row) if row is not None else None
+
+    def resolve_card(
+        self,
+        card_id: str,
+        *,
+        chosen_value: str,
+        chosen_label: str,
+        resolved_by: str,
+        resolution: str = "clicked",
+        now: float | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
+        """Atomically transition a pending decision card to `resolved` (single-use)."""
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute("SELECT * FROM bridge_cards WHERE card_id = ?", (card_id,)).fetchone()
+                if row is None:
+                    self._conn.execute("COMMIT")
+                    return "not_found", None
+                card = self._row_to_card(row)
+                if card["state"] != "pending":
+                    self._conn.execute("COMMIT")
+                    return "already_resolved", card
+                if card["expires_at"] is not None and ts > card["expires_at"]:
+                    self._conn.execute(
+                        "UPDATE bridge_cards SET state = 'expired', resolved_at = ? WHERE card_id = ?",
+                        (ts, card_id),
+                    )
+                    row2 = self._conn.execute("SELECT * FROM bridge_cards WHERE card_id = ?", (card_id,)).fetchone()
+                    self._conn.execute("COMMIT")
+                    return "expired", self._row_to_card(row2)
+                self._conn.execute(
+                    """
+                    UPDATE bridge_cards
+                    SET state = 'resolved', chosen_value = ?, chosen_label = ?,
+                        resolved_by = ?, resolution = ?, resolved_at = ?
+                    WHERE card_id = ?
+                    """,
+                    (chosen_value, chosen_label, resolved_by, resolution, ts, card_id),
+                )
+                row2 = self._conn.execute("SELECT * FROM bridge_cards WHERE card_id = ?", (card_id,)).fetchone()
+                self._conn.execute("COMMIT")
+                return "resolved", self._row_to_card(row2)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
     def record_send_audit(
         self,
         *,
@@ -1973,6 +2116,29 @@ class FeishuBridgeApi:
             )
             sent_ids.append(mid)
         return {"message_ids": sent_ids, "chunks": len(chunks), "uuid": base_uuid}
+
+    def send_card_message(
+        self,
+        *,
+        chat_id: str,
+        card: dict[str, Any],
+        base_uuid: str,
+        receive_id_type: str = "chat_id",
+        reply_to_message_id: str | None = None,
+        reply_in_thread: bool = False,
+    ) -> dict[str, Any]:
+        if receive_id_type not in {"chat_id", "open_id"}:
+            raise ValueError("receive_id_type must be 'chat_id' or 'open_id'")
+        mid = self._send_single_chunk(
+            chat_id=chat_id,
+            msg_type="interactive",
+            content_json=json.dumps(card, ensure_ascii=False),
+            chunk_uuid=derive_chunk_uuid(base_uuid, 0),
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to_message_id,
+            reply_in_thread=reply_in_thread,
+        )
+        return {"message_ids": [mid], "chunks": 1, "uuid": base_uuid}
 
     def send_media_message(
         self,
@@ -2660,6 +2826,226 @@ class BridgeService:
             resp_body["media"] = res["media"]
         return 200, resp_body
 
+    def handle_send_card(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        receive_id_type = str(payload.get("receive_id_type") or "chat_id").strip()
+        if receive_id_type not in {"chat_id", "open_id"}:
+            raise ValueError("receive_id_type must be 'chat_id' or 'open_id'")
+        chat_id = validate_path_token(str(payload.get("chat_id") or ""), field_name="chat_id")
+        title = str(payload.get("title") or "").strip()
+        body = str(payload.get("body") or "").strip()
+        if not title and not body:
+            raise ValueError("title or body is required")
+        options = normalize_options(payload.get("options") or [])
+        raw_allowed = payload.get("allowed_users") or []
+        if isinstance(raw_allowed, str):
+            raw_allowed = [raw_allowed]
+        allowed_users = [str(u).strip() for u in raw_allowed if str(u).strip().startswith("ou_")]
+        if not allowed_users:
+            raise ValueError("allowed_users must contain at least one open_id (ou_...)")
+
+        reply_to = payload.get("reply_to_message_id")
+        if reply_to is not None:
+            reply_to = validate_path_token(str(reply_to), field_name="reply_to_message_id")
+        reply_in_thread = bool(payload.get("reply_in_thread", False))
+        origin_mid = payload.get("origin_message_id")
+        claim_id = payload.get("claim_id")
+        idempotency_key = payload.get("idempotency_key")
+        owner = payload.get("owner")
+        ttl_seconds = float(payload.get("ttl_seconds", 86400.0))
+        template = str(payload.get("template") or "blue").strip().lower()
+
+        if claim_id is not None and str(claim_id).strip():
+            claim_id = validate_path_token(str(claim_id), field_name="claim_id")
+            anchor = self.store.get_claim(claim_id)
+            if anchor is not None and anchor["state"] == "cancelled":
+                return 409, {"ok": False, "error": "claim_cancelled", "claim": anchor}
+
+        if origin_mid is not None and str(origin_mid).strip():
+            origin_mid = validate_path_token(str(origin_mid), field_name="origin_message_id")
+            existing = self.store.get_claim(origin_mid)
+            if existing is not None and existing["state"] == "cancelled":
+                return 409, {"ok": False, "error": "claim_cancelled", "claim": existing}
+            base_uuid = derive_send_uuid(self.app_id, f"card:{origin_mid}:{idempotency_key or title}")
+        elif idempotency_key is not None and str(idempotency_key).strip():
+            origin_mid = None
+            base_uuid = derive_send_uuid(self.app_id, f"card:{str(idempotency_key).strip()}")
+        else:
+            origin_mid = None
+            base_uuid = derive_send_uuid(self.app_id, f"card:{chat_id}:{secrets.token_hex(8)}")
+
+        card_id = f"bc_{base_uuid.replace('-', '')[:16]}"
+        existing_card = self.store.get_card(card_id)
+        if existing_card is not None:
+            return 200, {
+                "ok": True,
+                "card_id": card_id,
+                "message_id": existing_card["message_id"],
+                "message_ids": [existing_card["message_id"]] if existing_card["message_id"] else [],
+                "uuid": base_uuid,
+                "deduped": True,
+                "card": existing_card,
+            }
+
+        card_json = build_decision_card(
+            card_id=card_id,
+            title=title or "请确认",
+            body=body,
+            options=options,
+            template=template,
+        )
+        res = self.api.send_card_message(
+            chat_id=chat_id,
+            card=card_json,
+            base_uuid=base_uuid,
+            receive_id_type=receive_id_type,
+            reply_to_message_id=reply_to,
+            reply_in_thread=reply_in_thread,
+        )
+        mid = res["message_ids"][0]
+        saved = self.store.create_card(
+            card_id=card_id,
+            chat_id=chat_id,
+            message_id=mid,
+            origin_message_id=origin_mid,
+            claim_id=claim_id,
+            title=title or "请确认",
+            body=body,
+            options=options,
+            allowed_users=allowed_users,
+            ttl_seconds=ttl_seconds,
+        )
+        self.store.record_send_audit(
+            uuid=res["uuid"],
+            chat_id=chat_id,
+            msg_type="interactive",
+            message_ids=res["message_ids"],
+            origin_message_id=origin_mid,
+            claim_id=claim_id,
+            owner=str(owner) if owner else None,
+        )
+        return 200, {
+            "ok": True,
+            "card_id": card_id,
+            "message_id": mid,
+            "message_ids": res["message_ids"],
+            "uuid": res["uuid"],
+            "deduped": False,
+            "card": saved,
+        }
+
+    def handle_resolve_card(self, card_id: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        cid = validate_path_token(card_id, field_name="card_id")
+        chosen_label = str(payload.get("chosen_label") or payload.get("chosen_value") or "已通过文字处理").strip()
+        chosen_value = str(payload.get("chosen_value") or chosen_label).strip()
+        resolved_by = str(payload.get("resolved_by") or "host_text").strip()
+        status, card = self.store.resolve_card(
+            cid,
+            chosen_value=chosen_value,
+            chosen_label=chosen_label,
+            resolved_by=resolved_by,
+            resolution="text_fallback",
+        )
+        if status == "not_found":
+            return 404, {"ok": False, "error": "card_not_found"}
+        return 200, {"ok": True, "status": status, "card": card}
+
+    def handle_card_action(self, data: Any) -> Any:
+        """Synchronous (<50ms) handler for Feishu `card.action.trigger` callbacks."""
+        def _mk_resp(toast_type: str, toast_text: str, card: dict[str, Any] | None = None) -> Any:
+            payload: dict[str, Any] = {"toast": {"type": toast_type, "content": toast_text}}
+            if card is not None:
+                payload["card"] = {"type": "raw", "data": card}
+            try:
+                from lark_oapi.event.callback.model.p2_card_action_trigger import P2CardActionTriggerResponse
+                return P2CardActionTriggerResponse(payload)
+            except Exception:
+                return payload
+
+        if isinstance(data, dict):
+            ev = data.get("event") or data
+            operator = ev.get("operator") or {}
+            action = ev.get("action") or {}
+            operator_oid = str(operator.get("open_id") or "").strip()
+            value = action.get("value")
+        else:
+            ev = getattr(data, "event", None)
+            operator = getattr(ev, "operator", None)
+            action = getattr(ev, "action", None)
+            operator_oid = str(getattr(operator, "open_id", "") or "").strip()
+            value = getattr(action, "value", None)
+
+        if not isinstance(value, dict) or value.get("kind") != "bridge_decision":
+            return _mk_resp("error", "无效的决策卡片回调参数")
+
+        card_id = str(value.get("card_id") or "").strip()
+        chosen_value = str(value.get("option_value") or "").strip()
+        chosen_label = str(value.get("option_label") or chosen_value).strip()
+        card = self.store.get_card(card_id)
+        if card is None:
+            return _mk_resp("warning", "未找到对应的决策卡片记录")
+
+        if operator_oid not in set(card["allowed_users"]):
+            return _mk_resp("warning", "仅授权本人可点击此决策卡片")
+
+        status, updated = self.store.resolve_card(
+            card_id,
+            chosen_value=chosen_value,
+            chosen_label=chosen_label,
+            resolved_by=operator_oid,
+            resolution="clicked",
+        )
+        if status == "expired":
+            return _mk_resp("warning", "该决策卡片已过期")
+        if status == "already_resolved" and updated is not None:
+            collapsed = build_resolved_decision_card(
+                title=updated["title"],
+                body=updated["body"],
+                chosen_label=str(updated.get("chosen_label") or chosen_label),
+                resolution=str(updated.get("resolution") or "clicked"),
+            )
+            return _mk_resp("info", f"该决策已处理（{updated.get('chosen_label') or chosen_label}）", collapsed)
+
+        assert updated is not None
+        # Emit a standard synthetic event into bridge_events so hosts receive it via Long-Poll /events.
+        synthetic_raw = {
+            "header": {
+                "event_id": f"card_action:{card_id}",
+                "event_type": "card.action.trigger",
+                "app_id": self.app_id,
+            },
+            "event": {
+                "sender": {"sender_type": "user", "sender_id": {"open_id": operator_oid}},
+                "message": {
+                    "message_id": f"card_{card_id}",
+                    "chat_id": updated["chat_id"],
+                    "chat_type": "p2p",
+                    "message_type": "card_decision",
+                    "create_time": str(int(time.time() * 1000)),
+                    "content": json.dumps(
+                        {
+                            "text": chosen_label,
+                            "card_id": card_id,
+                            "card_message_id": updated["message_id"],
+                            "origin_message_id": updated["origin_message_id"],
+                            "claim_id": updated["claim_id"],
+                            "chosen_value": chosen_value,
+                            "chosen_label": chosen_label,
+                            "operator_open_id": operator_oid,
+                        },
+                        ensure_ascii=False,
+                    ),
+                },
+            },
+        }
+        self.ingest_raw_event(synthetic_raw, event_type="card.action.trigger")
+        collapsed = build_resolved_decision_card(
+            title=updated["title"],
+            body=updated["body"],
+            chosen_label=chosen_label,
+            resolution="clicked",
+        )
+        return _mk_resp("success", f"已选择：{chosen_label}", collapsed)
+
     def handle_react(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         mid = validate_path_token(str(payload.get("message_id") or ""), field_name="message_id")
         emoji = validate_path_token(str(payload.get("emoji_type") or ""), field_name="emoji_type")
@@ -3112,6 +3498,18 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(status, res)
                 return
 
+            if path == "/send-card":
+                status, res = svc.handle_send_card(body)
+                self._send_json(status, res)
+                return
+
+            if path.startswith("/cards/") and path.endswith("/resolve"):
+                parts = [p for p in path.split("/") if p]
+                if len(parts) == 3 and parts[2] == "resolve":
+                    status, res = svc.handle_resolve_card(parts[1], body)
+                    self._send_json(status, res)
+                    return
+
             if path == "/react":
                 status, res = svc.handle_react(body)
                 self._send_json(status, res)
@@ -3380,6 +3778,7 @@ def serve_bridge(
             app_id,
             app_secret,
             _on_message,
+            on_card_action=service.handle_card_action,
             on_reaction_created=_on_reaction,
             on_bot_added=_on_bot_added,
         ) as receiver:
