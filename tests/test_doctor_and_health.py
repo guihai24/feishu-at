@@ -965,9 +965,9 @@ def test_doctor_external_approval_policy_all_branches_multiprofile_and_crossapp(
     assert c_off is not None and c_off["status"] == "skip"
     assert "无人把关" in c_off["summary"]
 
-    # 6. timeout: 3600 (>=600) -> PASS
+    # 6. timeout: 3600 (>=600) + approvers_only: true -> PASS
     cfg_yaml.write_text(
-        "approvals:\n  mode: manual\n  timeout: 3600\n  approvers:\n    - ou_secret_approver_pii\n",
+        "approvals:\n  mode: manual\n  timeout: 3600\n  approvers_only: true\n  approvers:\n    - ou_secret_approver_pii\n",
         encoding="utf-8",
     )
     c_ok = check_external_approval_policy(env_file=hermes_env, target_app_id="cli_hermes_main", home_dir=home, environ={})

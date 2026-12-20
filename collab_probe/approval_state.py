@@ -639,6 +639,27 @@ class ApprovalStore:
                 (guard["app_id"], guard["expected_user"], task, guard["root_id"])).fetchone() is not None
         return False
 
+    def ensure_peer_owner_approver(
+        self,
+        task_id: str,
+        *,
+        app_id: str,
+        chat_id: str,
+        owner_open_ids: list[str] | set[str] | frozenset[str],
+        message_id: str,
+    ) -> bool:
+        """Eagerly bind single configured human owner as peer_owner on peer task admission (audit + guard)."""
+        clean = [u for u in sorted(set(owner_open_ids or ())) if isinstance(u, str) and u.startswith("ou_")]
+        if len(clean) != 1:
+            return False
+        return self._record_peer_owner_approver(
+            task_id,
+            app_id=app_id,
+            chat_id=chat_id,
+            user_id=clean[0],
+            message_id=message_id,
+        )
+
     def _record_peer_owner_approver(self, task_id: str, *, app_id: str, chat_id: str,
                                     user_id: str, message_id: str) -> bool:
         """Bind a single configured human owner as single-use approver for an authenticated peer task."""
@@ -861,9 +882,20 @@ class ApprovalStore:
             channel['source_message_id'])).fetchone() is not None
 
     def _grant_allowed(self, card, intent, guard):
-        return bool(intent and intent["provenance"] == "host_v1" and intent["task_grant_allowed"]
-                    and card["task_grant_disclosed"] and _load(intent["disclosure"]).get("risk") in {"low", "medium"}
-                    and self._owner_is_active(guard))
+        if not (
+            intent
+            and intent["provenance"] == "host_v1"
+            and intent["task_grant_allowed"]
+            and card["task_grant_disclosed"]
+            and _load(intent["disclosure"]).get("risk") in {"low", "medium"}
+            and self._owner_is_active(guard)
+        ):
+            return False
+        from .nuclear_guard import match_nuclear_resource
+
+        if match_nuclear_resource(command=str(intent["canonical_json"] or "")) is not None:
+            return False
+        return True
 
     def record_decision(self, operation_key: str, *, decision: str, actor: str,
                         event_key: str, selected_task_grant: bool = False) -> dict:

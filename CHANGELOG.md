@@ -4,6 +4,19 @@
 
 ---
 
+## v0.2.7
+
+- **全栈同伴权限模型（“95% 日常协作全自动 + 4 类核按钮强制人工 + 守卫策略自身严格拒绝同伴转述”）**：
+  - 新增纯标准库共享分类器 [collab_probe/nuclear_guard.py](collab_probe/nuclear_guard.py)（同时覆盖 `terminal` 命令与 `write_file`/`patch`/`edit_file` 等非 terminal 工具），按目标资源定义 4 类核按钮：① SSH 授权面（`authorized_keys`/`sshd_config`/私钥）；② 权限与账号（`sudoers`/`passwd`/`useradd`/云 IAM）；③ 凭证与密钥文件（`.env*`/`*.pem`/`*.key`/`*.cookie`），其中**守卫策略自身子类（`feishu_collab_peers.json`/`allowed_users`/`bridge.token`/`~/.hermes/config.yaml`/`runtime.toml`）对同伴转述直接硬拦截 `block`**；④ 主机网络与服务控制面（`ufw`/`iptables`/`/etc/nginx/*`/`/etc/systemd/system/*`/`crontab`）。
+  - 所有核按钮命中时强制禁用三层自动放行（任务级免再问、会话/永久 allowlist、`smart approval`），并在卡片/升级原因里完整展示 `主机 + 类别 + 工具 + 目标 + 动作预览` 防盲点；同时在 [SECURITY.md](SECURITY.md) 明确声明 `v0.2.7` 不依赖跨私聊转述验真。
+- **L2 内置网关**：
+  - [collab_probe/claude_engine.py](collab_probe/claude_engine.py) 与 [collab_probe/approval_state.py](collab_probe/approval_state.py) 接入 `nuclear_guard` 核按钮拦截（禁免再问 + 同伴触碰守卫策略自身直接拒绝），新增 `ensure_peer_owner_approver()` 支持同伴任务入站前置绑定 `peer_owner`。
+- **外部原生通道（Hermes 1.0.3+）**：
+  - [examples/hermes-l1-hook/hermes_l1_hook.py](examples/hermes-l1-hook/hermes_l1_hook.py) 新增确定性 **`pre_tool_call`** hook：日常工作区操作零打扰放行（保留 `smart approval`）；命中 4 类核按钮返回 `{"action": "approve"}` 直接绕过 `smart approval` 硬升级到人工审批（fail-closed）；同伴回合触碰守卫策略自身返回 `{"action": "block"}`；hook 支持热加载。
+  - [collab_probe/doctor.py](collab_probe/doctor.py) 升级 `external_approval_policy` 体检：除检测 `approvers: ["*"]` 外，新增检测缺失 **`approvers_only: true`**（防同伴自批自己发起的回合），并提示在 `approvers` 中同时列出主人 `ou_...` 与 `on_...`/租户 `user_id` 避免主人被拒。
+
+---
+
 ## v0.2.6
 
 - **Bridge 自主宿主（Meta Muse 等）**：

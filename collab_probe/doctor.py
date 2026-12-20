@@ -1874,8 +1874,10 @@ def check_external_approval_policy(
             },
         }
 
-    # Zero-PII check: ONLY test whether `approvals.approvers` contains wildcard `*` (never store/print any open_id).
+    # Zero-PII check: test whether `approvals.approvers` contains wildcard `*` or omits `approvers_only: true`
+    # (never store or print any real open_id / union_id).
     raw_approvers = approvals.get("approvers") if isinstance(approvals, dict) else None
+    approvers_only = bool(approvals.get("approvers_only", False)) if isinstance(approvals, dict) else False
     has_wildcard_approver = (
         (isinstance(raw_approvers, str) and raw_approvers.strip() == "*")
         or (isinstance(raw_approvers, list) and any(isinstance(x, str) and x.strip() == "*" for x in raw_approvers))
@@ -1887,7 +1889,7 @@ def check_external_approval_policy(
             "required": False,
             "summary": (
                 f"Hermes 审批人配置 approvals.approvers 包含通配符 `*`（{cfg_yaml}），"
-                "群内任意准入成员均可点击同意；建议收窄为主人本人的 open_id（ou_...）"
+                "群内任意准入成员均可点击同意；建议收窄为主人 ID（同时列出 ou_... 与 on_.../租户 user_id）并开启 approvers_only: true"
             ),
             "details": {
                 "framework": "hermes",
@@ -1895,7 +1897,34 @@ def check_external_approval_policy(
                 "mode": mode_str,
                 "timeout": timeout_disp,
                 "wildcard_approvers": True,
-                "fix_snippet": "approvals:\n  approvers:\n    - ou_<本应用视角下的主人open_id>",
+                "approvers_only": approvers_only,
+                "fix_snippet": (
+                    "approvals:\n"
+                    "  approvers_only: true\n"
+                    "  approvers:\n"
+                    "    - ou_<本应用视角下的主人open_id>\n"
+                    "    - on_<主人union_id或租户user_id(如有)>"
+                ),
+            },
+        }
+
+    if raw_approvers and not approvers_only:
+        return {
+            "name": "external_approval_policy",
+            "status": "warn",
+            "required": False,
+            "summary": (
+                f"Hermes 已配置 approvals.approvers 但未开启 approvals_only: true（{cfg_yaml}），"
+                "同伴 Bot 发起的回合仍可能由发起方通过 may_answer；建议同时开启 approvers_only: true 并核对主人多形态 ID（ou_/on_）"
+            ),
+            "details": {
+                "framework": "hermes",
+                "config_path": str(cfg_yaml),
+                "mode": mode_str,
+                "timeout": timeout_disp,
+                "wildcard_approvers": False,
+                "approvers_only": False,
+                "fix_snippet": "approvals:\n  approvers_only: true",
             },
         }
 
@@ -1913,6 +1942,7 @@ def check_external_approval_policy(
             "mode": mode_str,
             "timeout": timeout_disp,
             "wildcard_approvers": False,
+            "approvers_only": approvers_only,
         },
     }
 

@@ -184,6 +184,7 @@ def classify_claude_tool(
     allowed_roots: tuple[Path, ...] | None,
     strict_workspace_fence: bool,
     card_title: str = "Claude 操作审批",
+    origin_kind: str = "human_owner",
 ) -> tuple[str, dict | None, str | None, bool]:
     """Deterministically classify a Claude Code `can_use_tool` request into three tiers.
 
@@ -201,6 +202,19 @@ def classify_claude_tool(
     low_name = tool_name.strip().lower()
     base = Path(cwd).resolve()
     high_risk_reasons: list[str] = []
+
+    from .nuclear_guard import match_nuclear_resource
+
+    nuclear_hit = match_nuclear_resource(
+        tool_name=tool_name,
+        tool_args=tool_input,
+        origin_kind=origin_kind,
+    )
+    if nuclear_hit is not None:
+        if nuclear_hit["policy"] == "block":
+            logger.warning("Refusing peer tool call touching guard_self_policy (%s) for task %s", nuclear_hit["rule"], task_id)
+            return "policy_decline", None, None, False
+        high_risk_reasons.append(f"核按钮资源（{nuclear_hit['category']}/{nuclear_hit['rule']}）：{nuclear_hit['card_summary']}")
 
     if low_name == "bash":
         command = tool_input.get("command")
