@@ -783,6 +783,32 @@ def parse_trust_checkin_reply(text: str) -> str | None:
     return name
 
 
+_RT_CMD_RE = re.compile(r"^/roundtable(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_RT_INTENT_RE = re.compile(
+    r"(?:组织|发起|主持|开|安排|来|启动).{0,10}圆桌|进行圆桌讨论|圆桌(?:讨论|会议|评审)"
+)
+_RT_META_OR_STATUS_RE = re.compile(
+    r"(?:什么是|介绍一下|解释一下|怎么用|如何用|圆桌讨论是什么|圆桌功能"
+    r"|下发.*了吗|发.*了吗|有没有漏|漏了.*吗|进展|进度|结果出来|汇总了吗|还没回|谁没回)"
+)
+
+
+def detect_roundtable_request(text: str) -> tuple[bool, str]:
+    """Return `(matched, topic)` when an owner asks to start a roundtable (excluding status follow-ups)."""
+    cleaned = strip_reply_quote_prefix(str(text or "")).strip()
+    if not cleaned:
+        return (False, "")
+    cmd_m = _RT_CMD_RE.match(cleaned)
+    if cmd_m:
+        topic = (cmd_m.group(1) or "").strip()
+        return (True, topic or "未指定具体议题")
+    if _RT_META_OR_STATUS_RE.search(cleaned):
+        return (False, "")
+    if _RT_INTENT_RE.search(cleaned):
+        return (True, cleaned)
+    return (False, "")
+
+
 from .unbound_peer import (  # noqa: E402
     DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS,
     UnboundPeerCooldown,

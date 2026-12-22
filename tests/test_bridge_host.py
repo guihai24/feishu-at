@@ -880,3 +880,235 @@ def test_unbound_peer_card_name_lookup_three_buttons_and_fallback(tmp_path):
     assert "Agent Team" in c2.sent[0]["text"]
     assert "Muse" in c2.sent[0]["text"]
     assert "bridge-host" not in c2.sent[0]["text"]
+
+
+def test_real_bridge_envelopes_owner_mentions_and_deterministic_roundtable(tmp_path):
+    """Regression test against real `BridgeService` nested JSON envelopes (`data.items`) and REST string mention IDs."""
+    from collab_probe.bridge_host import collect_turn_context
+
+    class RealEnvelopeClient:
+        def __init__(self):
+            self.cards: list[dict] = []
+            self.sent: list[dict] = []
+            self.claims: list[dict] = []
+            self.reactions: list[tuple[str, str]] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_shiyu", "bot_open_id": "ou_self"}
+
+        def list_chats(self, **kw):
+            return 200, {"ok": True, "data": {"items": [{"chat_id": "oc_agent_team", "name": "Agent Team"}]}}
+
+        def list_messages(self, *, chat_id: str, page_size: int = 20, timeout: float = 3.0):
+            return 200, {
+                "ok": True,
+                "data": {
+                    "items": [
+                        {
+                            "message_id": "om_hist_real",
+                            "msg_type": "text",
+                            "sender": {"sender_type": "user", "id": "ou_owner"},
+                            "body": {"content": json.dumps({"text": "历史测试消息"}, ensure_ascii=False)},
+                        }
+                    ]
+                },
+            }
+
+        def get_message(self, message_id: str, *, timeout: float = 2.0):
+            if message_id == "om_rn_reply":
+                return 200, {
+                    "ok": True,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_rn_reply",
+                                "sender": {"sender_type": "app", "id": "cli_rn"},
+                                "body": {"content": json.dumps({"text": "结果：RT02"}, ensure_ascii=False)},
+                            }
+                        ]
+                    },
+                }
+            if message_id == "om_parent_real":
+                return 200, {
+                    "ok": True,
+                    "data": {
+                        "items": [
+                            {
+                                "message_id": "om_parent_real",
+                                "msg_type": "text",
+                                "sender": {"sender_type": "app", "id": "cli_shiyu"},
+                                # Real Feishu REST API returns string `id` rather than nested dict!
+                                "mentions": [{"key": "@_user_1", "id": "ou_ext_muse", "name": "Muse"}],
+                                "body": {"content": json.dumps({"text": "@_user_1 分享做法"}, ensure_ascii=False)},
+                            }
+                        ]
+                    },
+                }
+            return 404, {"ok": False}
+
+        def list_chat_peers(self, *, chat_id: str, page_size: int = 50, max_pages: int = 2):
+            return 200, {
+                "ok": True,
+                "discovered_bots": [
+                    {"open_id": "ou_rn_in_shiyu", "display_name": "RN-Hermes"},
+                    {"open_id": "ou_mini_in_shiyu", "display_name": "Mini-Hermes"},
+                ],
+            }
+
+        def send_card(self, **kw):
+            self.cards.append(kw)
+            return 200, {"ok": True, "card_id": f"card_{len(self.cards)}"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
+
+        def claim(self, **kw):
+            self.claims.append(kw)
+            return 201, {"ok": True}
+
+        def react(self, *, message_id: str, emoji_type: str):
+            self.reactions.append((message_id, emoji_type))
+            return 200, {"ok": True}
+
+    c = RealEnvelopeClient()
+    turns: list[dict] = []
+    rt = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=tmp_path / "real_env",
+        owner_open_ids={"ou_owner"},
+        owner_dm_chat_id="oc_dm_owner",
+        on_turn=lambda cl, ev, v, ctx: turns.append(ev),
+        client=c,
+    )
+    # Seed peer_apps from prior `@所有人 互信` history sweep
+    rt.peer_apps = {
+        "cli_rn": "RN-Hermes",
+        "cli_oracle_us": "Oracle_Hermes_US",
+        "cli_oracle_jp": "Oracle_Hermes_JP",
+    }
+
+    # 1. `collect_turn_context` unwraps real nested `data.items`
+    ctx = collect_turn_context(
+        c,
+        {"chat_id": "oc_agent_team", "raw": {"event": {"message": {"parent_id": "om_parent_real"}}}},
+        owners={"ou_owner"},
+        bot_app_id="cli_shiyu",
+        bot_open_id="ou_self",
+    )
+    assert ctx["recent_messages"] and ctx["recent_messages"][0]["text"] == "历史测试消息"
+    assert ctx["quoted_parent"] and "分享做法" in ctx["quoted_parent"]["text"]
+
+    # 2. `cli_ -> ou_` auto-upgrade works on real `GET /messages/{mid}` nested `data.items[0]`
+    ev_rn = {
+        "seq": 1,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_agent_team",
+        "chat_type": "group",
+        "message_id": "om_rn_reply",
+        "sender_type": "app",
+        "sender_open_id": "ou_rn_in_shiyu",
+        "message_type": "text",
+        "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True}],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 结果：RT02"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_rn) == "accept"
+    assert "ou_rn_in_shiyu" in rt.peers
+    assert rt._peer_names["ou_rn_in_shiyu"] == "RN-Hermes"
+    assert len(c.cards) == 0  # NO false unbound-peer interception!
+
+    # 3. Unbound peer card resolves `Agent Team` and `Muse` from real nested envelopes + string mention id
+    ev_ext = {
+        "seq": 2,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_agent_team",
+        "chat_type": "group",
+        "message_id": "om_ext_1",
+        "parent_id": "om_parent_real",
+        "sender_type": "app",
+        "sender_open_id": "ou_ext_muse",
+        "message_type": "text",
+        "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True}],
+        "raw": {"event": {"message": {"message_type": "text", "parent_id": "om_parent_real", "content": json.dumps({"text": "@_user_1 收到"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_ext) == "ignore"
+    assert len(c.cards) == 1
+    assert "Agent Team" in c.cards[0]["body"]
+    assert "Muse" in c.cards[0]["body"]
+
+    # 4. Owner multi-@ message auto-binds `Oracle_Hermes_US` from `peer_apps` into `self.peers`
+    ev_owner_multi = {
+        "seq": 3,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_agent_team",
+        "chat_type": "group",
+        "message_id": "om_owner_multi",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "mentions": [
+            {"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True},
+            {"key": "@_user_2", "open_id": "ou_oracle_us", "name": "Oracle_Hermes_US", "is_self": False},
+        ],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 @_user_2 同步"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_owner_multi) == "accept"
+    assert "ou_oracle_us" in rt.peers
+    assert rt._peer_names["ou_oracle_us"] == "Oracle_Hermes_US"
+
+    # 5. Deterministic roundtable flow from owner DM -> card with ready/unbound/missing-oid -> batch RT01..RT0N dispatch
+    ev_rt_dm = {
+        "seq": 4,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_dm_owner",
+        "chat_type": "p2p",
+        "message_id": "om_rt_dm",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "你在Agent Team群里和大家进行圆桌讨论一下，看看feishu-at还有哪些优化"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_rt_dm) == "roundtable_prompt"
+    rt_card = c.cards[-1]
+    assert rt_card["title"] == "圆桌会前确认 · 诗羽"
+    assert "RN-Hermes" in rt_card["body"]
+    assert "Oracle_Hermes_US" in rt_card["body"]
+    assert "Mini-Hermes" in rt_card["body"]
+    assert "Oracle_Hermes_JP" in rt_card["body"]
+    assert "@Oracle_Hermes_JP" in rt_card["body"]
+    ba_opt = next(o for o in rt_card["options"] if o["value"].startswith("rt:ba:"))
+
+    c.sent.clear()
+    ev_rt_go = {
+        "seq": 5,
+        "event_type": "card.action.trigger",
+        "chat_id": "oc_dm_owner",
+        "chat_type": "p2p",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "raw": {"event": {"message": {"content": json.dumps({"chosen_value": ba_opt["value"], "chosen_label": ba_opt["label"]})}}},
+    }
+    assert rt.process_event(ev_rt_go) == "roundtable_dispatched"
+    # Sent 3 group RT01..RT03 native @ dispatches + 1 factual receipt to owner DM
+    group_dispatches = [s for s in c.sent if s["chat_id"] == "oc_agent_team"]
+    assert len(group_dispatches) == 3
+    assert {s["mention_user_id"] for s in group_dispatches} == {"ou_rn_in_shiyu", "ou_oracle_us", "ou_mini_in_shiyu"}
+    dm_receipt = next(s for s in c.sent if s["chat_id"] == "oc_dm_owner")
+    assert "RT01" in dm_receipt["text"] and "RT02" in dm_receipt["text"] and "RT03" in dm_receipt["text"]
+    assert "Oracle_Hermes_JP" in dm_receipt["text"]
+
+    # 6. Follow-up status question must NOT re-trigger a new roundtable proposal
+    turns_before = len(turns)
+    ev_followup = {
+        "seq": 6,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_dm_owner",
+        "chat_type": "p2p",
+        "message_id": "om_rt_followup",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "圆桌讨论的任务都已经下发到所有人了吗，还有没有漏的"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_followup) == "accept"
+    assert len(turns) == turns_before + 1

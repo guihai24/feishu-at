@@ -27,6 +27,7 @@ import platform as _platform
 import signal
 import time
 from typing import Any, Callable
+from uuid import uuid4
 
 from .bridge_client import BridgeClient
 from .bridge_backfill import coalesce_backfill_events
@@ -39,6 +40,7 @@ from .l1_rules import (
     build_group_welcome_text,
     build_help_text,
     build_unbound_peer_decision_card_spec,
+    detect_roundtable_request,
     evaluate_inbound_event,
     extract_event_text,
     format_human_status_reply,
@@ -115,6 +117,56 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _unwrap_bridge_items(payload: Any) -> list[dict[str, Any]]:
+    """Unwrap items list from either nested `{"ok": true, "data": {"items": [...]}}` or flat `{"items": [...]}`."""
+    if not isinstance(payload, dict):
+        return []
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list):
+        data = payload.get("data")
+        if isinstance(data, dict):
+            raw_items = data.get("items")
+    return [x for x in (raw_items or []) if isinstance(x, dict)]
+
+
+def _unwrap_bridge_message(payload: Any) -> dict[str, Any]:
+    """Unwrap a single message object from real Bridge `GET /messages/{id}` or legacy flat mock responses."""
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data")
+    if isinstance(data, dict):
+        items = data.get("items")
+        if isinstance(items, list) and items and isinstance(items[0], dict):
+            return items[0]
+        msg = data.get("message")
+        if isinstance(msg, dict):
+            return msg
+        if "message_id" in data or "sender" in data:
+            return data
+    items = payload.get("items")
+    if isinstance(items, list) and items and isinstance(items[0], dict):
+        return items[0]
+    msg = payload.get("message")
+    if isinstance(msg, dict):
+        return msg
+    if "message_id" in payload or "sender" in payload:
+        return payload
+    return {}
+
+
+def _extract_mention_open_id(mention: dict[str, Any]) -> str:
+    """Extract `ou_...` from WS normalized dict, nested `id.open_id`, or REST string `id`."""
+    oid = str(mention.get("open_id") or "").strip()
+    if oid:
+        return oid
+    raw_id = mention.get("id")
+    if isinstance(raw_id, dict):
+        return str(raw_id.get("open_id") or "").strip()
+    if isinstance(raw_id, str):
+        return raw_id.strip()
+    return ""
 
 
 def extract_rest_message_text(item: dict[str, Any]) -> str:
@@ -200,7 +252,7 @@ def collect_turn_context(
     try:
         status, data = client.list_messages(chat_id=chat_id, page_size=page_size, timeout=timeout)
         if status == 200 and data.get("ok"):
-            items = list(data.get("items") or [])
+            items = _unwrap_bridge_items(data)
             for item in reversed(items):
                 if not isinstance(item, dict):
                     continue
@@ -242,7 +294,7 @@ def collect_turn_context(
         try:
             ps, pdata = client.get_message(parent_id, timeout=timeout)
             if ps == 200 and pdata.get("ok"):
-                pmsg = pdata.get("message") if isinstance(pdata.get("message"), dict) else {}
+                pmsg = _unwrap_bridge_message(pdata)
                 ptext = extract_rest_message_text(pmsg)
                 if ptext:
                     quoted_parent = {"message_id": parent_id, "text": truncate_head_tail(ptext)}
@@ -390,6 +442,8 @@ class BridgeHostRuntime:
         self._last_trust_sweep: dict[str, float] = {}
         self._chat_names: dict[str, str] = {}
         self._pending_unbound_events: dict[str, tuple[float, dict[str, Any], str | None]] = {}
+        self._pending_roundtables: dict[str, dict[str, Any]] = {}
+        self._dispatched_roundtables: dict[str, dict[str, Any]] = {}
         self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
         self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
         self.bot_app_id: str | None = None
@@ -423,7 +477,7 @@ class BridgeHostRuntime:
             return 0
         if st != 200 or not isinstance(data, dict):
             return 0
-        items = data.get("items") or ((data.get("data") or {}).get("items") if isinstance(data.get("data"), dict) else [])
+        items = _unwrap_bridge_items(data)
         learned = 0
         anchor_mid = win[0]
         for item in items or []:
@@ -542,7 +596,7 @@ class BridgeHostRuntime:
         try:
             st, data = self.client.list_chats(page_size=50)
             if st < 400 and isinstance(data, dict):
-                items = data.get("items") or (data.get("data") or {}).get("items") or []
+                items = _unwrap_bridge_items(data)
                 for it in items:
                     if not isinstance(it, dict):
                         continue
@@ -564,11 +618,11 @@ class BridgeHostRuntime:
             try:
                 ps, pdata = self.client.get_message(parent_id, timeout=2.0)
                 if ps < 400 and isinstance(pdata, dict):
-                    mobj = pdata.get("message") if isinstance(pdata.get("message"), dict) else pdata
+                    mobj = _unwrap_bridge_message(pdata)
                     for m in (mobj.get("mentions") or []):
                         if not isinstance(m, dict):
                             continue
-                        m_oid = str(m.get("open_id") or (m.get("id") or {}).get("open_id") or "").strip()
+                        m_oid = _extract_mention_open_id(m)
                         m_name = str(m.get("name") or "").strip()
                         if not m_name or m_name in {"所有人", "All"}:
                             continue
@@ -585,7 +639,7 @@ class BridgeHostRuntime:
             try:
                 ms, mdata = self.client.get_message(mid, timeout=2.0)
                 if ms < 400 and isinstance(mdata, dict):
-                    mobj = mdata.get("message") if isinstance(mdata.get("message"), dict) else mdata
+                    mobj = _unwrap_bridge_message(mdata)
                     sender = mobj.get("sender") if isinstance(mobj.get("sender"), dict) else {}
                     if str(sender.get("sender_type") or "").lower() == "app":
                         cli_id = str(sender.get("id") or "").strip()
@@ -594,6 +648,261 @@ class BridgeHostRuntime:
             except Exception as exc:
                 logger.debug("resolve_unbound_peer_name(mid) failed (fail-open): %s", exc)
         return None
+
+    def _learn_peers_from_owner_mentions(self, ev: dict[str, Any]) -> int:
+        """Auto-bind or backfill names for `ou_...` peer bots seen in an owner group message's mentions."""
+        mentions = ev.get("mentions") or []
+        if not isinstance(mentions, list) or not mentions:
+            return 0
+        trusted_apps_by_low = {
+            pname.strip().lower(): pname.strip()
+            for pname in self.peer_apps.values()
+            if pname and pname.strip()
+        }
+        changed = False
+        learned = 0
+        for m in mentions:
+            if not isinstance(m, dict) or m.get("is_self") is True:
+                continue
+            oid = _extract_mention_open_id(m)
+            m_name = str(m.get("name") or "").strip()
+            if not oid.startswith("ou_") or oid in self.owners or oid == self.bot_open_id:
+                continue
+            if oid in self.peers:
+                if m_name and not self._peer_names.get(oid):
+                    self._peer_names[oid] = m_name
+                    changed = True
+                continue
+            if m_name and m_name.lower() in trusted_apps_by_low:
+                self.peers.add(oid)
+                self._peer_names[oid] = trusted_apps_by_low[m_name.lower()]
+                self.unbound_peer_cooldown.clear(peer_open_id=oid)
+                changed = True
+                learned += 1
+                logger.info("owner_mention_bound_peer open_id=%s name=%s", oid, m_name)
+        if changed:
+            self._save_trusted_peers()
+        return learned
+
+    def _find_target_group_for_roundtable(self, ev: dict[str, Any], text: str) -> tuple[str, str] | None:
+        chat_id = str(ev.get("chat_id") or "")
+        if str(ev.get("chat_type") or "") == "group" and chat_id:
+            return (chat_id, self._resolve_chat_name(chat_id) or chat_id)
+        if hasattr(self.client, "list_chats"):
+            try:
+                st, data = self.client.list_chats(page_size=50)
+                if st < 400 and isinstance(data, dict):
+                    for it in _unwrap_bridge_items(data):
+                        cid = str(it.get("chat_id") or "").strip()
+                        cname = str(it.get("name") or "").strip()
+                        if cid and cname:
+                            self._chat_names[cid] = cname
+            except Exception as exc:
+                logger.debug("roundtable list_chats failed (fail-open): %s", exc)
+        low = (text or "").lower()
+        for cid, cname in self._chat_names.items():
+            if cname and cname.lower() in low:
+                return (cid, cname)
+        if len(self._chat_names) == 1:
+            cid, cname = next(iter(self._chat_names.items()))
+            return (cid, cname)
+        return None
+
+    def _build_roundtable_roster(
+        self, target_chat_id: str
+    ) -> tuple[list[tuple[str, str]], list[tuple[str, str]], list[str]]:
+        discovered_by_oid: dict[str, str] = {}
+        if hasattr(self.client, "list_chat_peers"):
+            try:
+                pc, pd = self.client.list_chat_peers(chat_id=target_chat_id, page_size=50, max_pages=2)
+                if pc == 200 and isinstance(pd, dict):
+                    for b in pd.get("discovered_bots") or []:
+                        if not isinstance(b, dict):
+                            continue
+                        oid = str(b.get("open_id") or "").strip()
+                        nm = str(b.get("display_name") or "").strip()
+                        if oid.startswith("ou_") and oid != self.bot_open_id and oid not in self.owners:
+                            discovered_by_oid[oid] = nm
+            except Exception as exc:
+                logger.debug("roundtable list_chat_peers failed (fail-open): %s", exc)
+
+        ready: list[tuple[str, str]] = []
+        for oid in sorted(self.peers):
+            if not oid.startswith("ou_") or oid == self.bot_open_id or oid in self.owners:
+                continue
+            name = self._peer_names.get(oid) or discovered_by_oid.get(oid) or f"同伴({oid[-6:]})"
+            ready.append((oid, name))
+
+        unbound: list[tuple[str, str]] = []
+        for oid, nm in sorted(discovered_by_oid.items()):
+            if oid not in self.peers:
+                unbound.append((oid, nm or f"未绑定({oid[-6:]})"))
+
+        seen_names_low = {nm.strip().lower() for _, nm in [*ready, *unbound] if nm}
+        missing_oid = sorted(
+            {
+                pname.strip()
+                for pname in self.peer_apps.values()
+                if pname and pname.strip() and pname.strip().lower() not in seen_names_low
+            }
+        )
+        return (ready, unbound, missing_oid)
+
+    def _start_roundtable_proposal(self, ev: dict[str, Any], topic: str) -> str | None:
+        if not hasattr(self.client, "send_card") or not self.owners:
+            return None
+        origin_chat_id = str(ev.get("chat_id") or "")
+        origin_mid = str(ev.get("message_id") or "")
+        if not origin_chat_id:
+            return None
+        target = self._find_target_group_for_roundtable(ev, topic)
+        if target is None:
+            return None
+        target_chat_id, target_chat_name = target
+        ready, unbound, missing_oid = self._build_roundtable_roster(target_chat_id)
+        if not ready and not unbound and not missing_oid:
+            return None
+
+        rt_id = uuid4().hex[:8]
+        self._pending_roundtables[rt_id] = {
+            "rt_id": rt_id,
+            "origin_chat_id": origin_chat_id,
+            "origin_mid": origin_mid,
+            "target_chat_id": target_chat_id,
+            "target_chat_name": target_chat_name,
+            "topic": topic[:400],
+            "ready": ready,
+            "unbound": unbound,
+            "missing_oid": missing_oid,
+            "created_at": time.monotonic(),
+        }
+
+        md_lines = [
+            f"**目标群聊**：{target_chat_name}",
+            f"**讨论议题**：{topic[:240]}",
+        ]
+        if ready:
+            md_lines.append("**可直接派发**：" + "、".join(nm for _, nm in ready))
+        else:
+            md_lines.append("**可直接派发**：暂无")
+        if unbound:
+            md_lines.append("**已发现但未绑定**：" + "、".join(nm for _, nm in unbound))
+        if missing_oid:
+            at_hint = " ".join(f"@{nm}" for nm in missing_oid)
+            md_lines.append(
+                f"**已互信但缺 open_id（无法主动 @）**：{'、'.join(missing_oid)}\n"
+                f"提示：在群里发一次 `{at_hint} 同步一下` 即可一次性补齐，无需再发 @所有人 互信。"
+            )
+        md_lines.append("点击确认后，宿主将逐个发出 `RT01..RT0N` 原生 @ 任务并回传真实回执。")
+
+        options: list[dict[str, str]] = []
+        if ready:
+            options.append({"label": f"确认派发（{len(ready)} 位）", "value": f"rt:go:{rt_id}", "style": "primary"})
+        if unbound:
+            options.append({
+                "label": f"全绑并派发（+{len(unbound)} 位）",
+                "value": f"rt:ba:{rt_id}",
+                "style": "primary" if not ready else "default",
+            })
+        options.append({"label": "取消", "value": f"rt:no:{rt_id}", "style": "default"})
+
+        try:
+            cst, _ = self.client.send_card(
+                chat_id=origin_chat_id,
+                title=f"圆桌会前确认 · {self.name}",
+                body="\n".join(md_lines),
+                options=options,
+                allowed_users=sorted(self.owners),
+                template="blue",
+                reply_to_message_id=origin_mid or None,
+                idempotency_key=f"rt-card:{rt_id}",
+                owner=self.owner_label,
+            )
+            if cst < 400:
+                return "roundtable_prompt"
+        except Exception as exc:
+            logger.warning("roundtable confirm card send failed: %s", exc)
+        self._pending_roundtables.pop(rt_id, None)
+        return None
+
+    def _handle_roundtable_card_decision(self, chosen_value: str) -> str | None:
+        if not chosen_value.startswith("rt:"):
+            return None
+        parts = chosen_value.split(":", 2)
+        if len(parts) != 3:
+            return None
+        _, code, rt_id = parts
+        prop = self._pending_roundtables.pop(rt_id, None)
+        if not prop:
+            return "roundtable_expired"
+        if code == "no":
+            return "roundtable_cancelled"
+        if code not in {"go", "ba"}:
+            return None
+
+        targets: list[tuple[str, str]] = list(prop["ready"])
+        if code == "ba" and prop["unbound"]:
+            for oid, nm in prop["unbound"]:
+                self.peers.add(oid)
+                if nm and not nm.startswith("未绑定("):
+                    self._peer_names[oid] = nm
+                self.unbound_peer_cooldown.clear(peer_open_id=oid)
+                targets.append((oid, nm))
+            self._save_trusted_peers()
+
+        succeeded: list[str] = []
+        failed: list[str] = []
+        topic = str(prop["topic"])
+        target_chat_id = str(prop["target_chat_id"])
+        for idx, (oid, nm) in enumerate(targets, 1):
+            tid = f"RT{idx:02d}"
+            text = (
+                f"任务{tid}｜圆桌讨论\n"
+                f"议题：{topic}\n"
+                "请给出基于事实/代码证据的观点与建议（没有就直说，不要凑数）。"
+                "回复时只需 @我，不要 @ 其他同伴；终态回复请以「结果：」开头并带任务号。"
+            )
+            try:
+                st, sdata = self.client.send(
+                    chat_id=target_chat_id,
+                    text=text,
+                    mention_user_id=oid,
+                    idempotency_key=f"rt:{rt_id}:{idx:02d}:{oid}",
+                    owner=self.owner_label,
+                )
+                if st < 400 and (not isinstance(sdata, dict) or sdata.get("ok", True) is not False):
+                    succeeded.append(f"{tid} → {nm}")
+                else:
+                    failed.append(f"{tid} → {nm}")
+            except Exception as exc:
+                logger.warning("roundtable dispatch %s (%s) failed: %s", tid, nm, exc)
+                failed.append(f"{tid} → {nm}")
+
+        self._dispatched_roundtables[rt_id] = {
+            **prop,
+            "succeeded": succeeded,
+            "failed": failed,
+            "dispatched_at": time.time(),
+        }
+
+        receipt_lines = [f"圆桌派发回执（{prop['target_chat_name']}）："]
+        if succeeded:
+            receipt_lines.append("已实际发出：" + "、".join(succeeded))
+        if failed:
+            receipt_lines.append("发送失败：" + "、".join(failed))
+        if prop["missing_oid"]:
+            receipt_lines.append("仍缺 open_id（未发出）：" + "、".join(prop["missing_oid"]))
+        try:
+            self.client.send(
+                chat_id=str(prop["origin_chat_id"]),
+                text="\n".join(receipt_lines),
+                reply_to_message_id=str(prop.get("origin_mid") or "") or None,
+                idempotency_key=f"rt-receipt:{rt_id}",
+                owner=self.owner_label,
+            )
+        except Exception as exc:
+            logger.warning("roundtable receipt send failed: %s", exc)
+        return "roundtable_dispatched"
 
     def _handle_unbound_peer_card_decision(self, chosen_value: str) -> str | None:
         if not chosen_value.startswith("up:"):
@@ -684,6 +993,9 @@ class BridgeHostRuntime:
             unbound_outcome = self._handle_unbound_peer_card_decision(chosen_value)
             if unbound_outcome is not None:
                 return unbound_outcome
+            rt_outcome = self._handle_roundtable_card_decision(chosen_value)
+            if rt_outcome is not None:
+                return rt_outcome
             chosen_label = str(card_payload.get("chosen_label") or card_payload.get("text") or "").strip()
             verdict = {
                 "action": "card_decision",
@@ -823,13 +1135,14 @@ class BridgeHostRuntime:
             if stype == "user" and soid in self.owners:
                 self.relay_used[chat_id] = 0
                 self.relay_notified[chat_id] = False
+                self._learn_peers_from_owner_mentions(ev)
             elif stype in {"app", "bot"}:
                 # Auto-upgrade trusted peer `cli_...` app_id to this viewer's app-scoped `ou_...` on first @.
                 if soid.startswith("ou_") and soid not in self.peers and mid and self.peer_apps:
                     try:
                         ms, mdata = self.client.get_message(mid, timeout=2.0)
                         if ms == 200 and isinstance(mdata, dict):
-                            mobj = mdata.get("message") if isinstance(mdata.get("message"), dict) else mdata
+                            mobj = _unwrap_bridge_message(mdata)
                             sender = mobj.get("sender") if isinstance(mobj.get("sender"), dict) else {}
                             if str(sender.get("sender_type") or "").lower() == "app":
                                 cli_id = str(sender.get("id") or "").strip()
@@ -1017,6 +1330,15 @@ class BridgeHostRuntime:
             return act
 
         if act == "accept" and mid:
+            if (
+                str(ev.get("sender_type") or "").lower() == "user"
+                and str(ev.get("sender_open_id") or "") in self.owners
+            ):
+                rt_matched, rt_topic = detect_roundtable_request(str(verdict.get("text") or ""))
+                if rt_matched:
+                    rt_res = self._start_roundtable_proposal(ev, rt_topic)
+                    if rt_res is not None:
+                        return rt_res
             # Single-channel default: unless `on_fast_turn` was explicitly opted in, route ALL
             # accepted turns to `on_turn` (with claim decision `escalated` so 180s watchdog covers it).
             dual_path_enabled = callable(self.on_fast_turn)
