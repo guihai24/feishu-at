@@ -33,6 +33,7 @@ from .bridge_backfill import coalesce_backfill_events
 from .l1_rules import (
     DEFAULT_RELAY_LIMIT,
     DEFAULT_ROLE_AUTONOMOUS_HOST,
+    DEFAULT_TRUST_WINDOW_SECONDS,
     bot_welcome_idempotency_key,
     build_group_welcome_text,
     build_help_text,
@@ -562,7 +563,7 @@ class BridgeHostRuntime:
             stype = str(ev.get("sender_type") or "").lower()
             soid = str(ev.get("sender_open_id") or "")
             mid = str(ev.get("message_id") or "")
-            # 2a. Two-step group trust handshake check-in learning (within 30s owner-opened window)
+            # 2a. Two-step group trust handshake check-in learning (within 5m owner-opened window)
             if ev.get("chat_type") == "group" and stype in {"app", "bot"} and soid.startswith("ou_") and soid != self.bot_open_id:
                 win = self._trust_windows.get(chat_id)
                 if win and time.monotonic() <= win[1]:
@@ -579,7 +580,7 @@ class BridgeHostRuntime:
                             return "trust_checkin_learned"
             if stype == "user" and soid in self.owners:
                 if ev.get("chat_type") == "group" and mid and is_group_trust_all_command(ev):
-                    self._trust_windows[chat_id] = (mid, time.monotonic() + 30.0)
+                    self._trust_windows[chat_id] = (mid, time.monotonic() + DEFAULT_TRUST_WINDOW_SECONDS)
                     self.client.send(
                         chat_id=chat_id,
                         text=format_trust_checkin_reply(self.name),

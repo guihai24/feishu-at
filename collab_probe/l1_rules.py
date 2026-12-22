@@ -724,6 +724,7 @@ def evaluate_inbound_event(
 
 
 TRUST_CHECKIN_PREFIX = "互信报到："
+DEFAULT_TRUST_WINDOW_SECONDS = 300.0
 _TRUST_ALL_KEYWORDS = frozenset({"互信", "全群互信", "本群互信", "互信报到", "建立互信"})
 _TRUST_CHECKIN_RE = re.compile(r"^互信报到[：:]\s*([^\r\n]+)$")
 
