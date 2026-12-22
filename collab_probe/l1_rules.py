@@ -651,6 +651,10 @@ def evaluate_inbound_event(
             "extra": extra,
         }
 
+    if chat_type == "group" and is_owner and is_mentions_all(event):
+        mentioned_self = True
+        text = strip_mentions_all_tokens(text)
+
     if chat_type == "group" and not mentioned_self:
         return {"action": "ignore", "should_react_ok": False, "reason": "group_not_mentioned_self", "text": text, "claim_decision": None, "extra": extra}
 
@@ -746,13 +750,18 @@ def is_mentions_all(event: dict[str, Any]) -> bool:
     return "@_all" in low or "[mentioned: @all]" in low
 
 
+def strip_mentions_all_tokens(text: str) -> str:
+    """Strip `[Mentioned: ...]` prefixes and `@_all` / `@all` / `@所有人` tokens."""
+    cleaned = re.sub(r"\[mentioned:[^\]]*\]", "", str(text or ""), flags=re.IGNORECASE)
+    cleaned = re.sub(r"@_all|@all|@所有人|＠所有人", "", cleaned, flags=re.IGNORECASE)
+    return re.sub(r"[ \t]+", " ", cleaned).strip()
+
+
 def is_group_trust_all_command(event: dict[str, Any]) -> bool:
     """Return True for an owner group `@所有人 互信` (or equivalent) handshake trigger."""
     if not is_mentions_all(event):
         return False
-    cleaned = extract_event_text(event)
-    cleaned = re.sub(r"\[mentioned:[^\]]*\]", "", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"@_all|@all|@所有人|＠所有人", "", cleaned, flags=re.IGNORECASE).strip()
+    cleaned = strip_mentions_all_tokens(extract_event_text(event))
     cleaned = re.sub(r"[\s。！!，,.;；]+", "", cleaned)
     return cleaned in _TRUST_ALL_KEYWORDS
 

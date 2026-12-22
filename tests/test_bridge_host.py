@@ -7,6 +7,7 @@ import sys
 
 from collab_probe.bridge import extract_normalized_event_fields
 from collab_probe.bridge_host import BridgeHostRuntime
+from collab_probe.l1_rules import evaluate_inbound_event
 
 
 def _make_dm_event(mid: str, text: str, *, seq: int = 1, parent_id: str | None = None) -> dict:
@@ -571,3 +572,111 @@ def test_trust_all_mentioned_prefix_history_sweep_and_app_id_upgrade(tmp_path):
     assert rt2.process_event(ev_first_at) == "accept"
     assert "ou_peer_1_in_self" in rt2.peers
     assert rt2._peer_names["ou_peer_1_in_self"] == "大小姐"
+
+
+def test_owner_group_mention_all_admitted_and_non_owner_or_bot_rejected(tmp_path):
+    # 1. Authenticated owner `@_all 请大家开始自我介绍吧` -> accept with clean text
+    ev_owner_all = {
+        "seq": 1,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_all_1",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "mentions": [{"key": "@_all", "open_id": "all", "name": "所有人", "is_self": False}],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_all 请大家开始自我介绍吧"}, ensure_ascii=False)}}},
+    }
+    v_owner = evaluate_inbound_event(ev_owner_all, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_owner["action"] == "accept"
+    assert v_owner["should_react_ok"] is True
+    assert v_owner["text"] == "请大家开始自我介绍吧"
+
+    # 2. `[Mentioned: @all] @_all 请自我介绍` -> accept with prefix and tokens stripped
+    ev_owner_prefixed = {
+        **ev_owner_all,
+        "seq": 2,
+        "message_id": "om_all_2",
+        "mentions": [],
+        "raw": {
+            "event": {
+                "message": {
+                    "message_type": "text",
+                    "content": json.dumps({"text": "[Mentioned: @all] @_all 请自我介绍"}, ensure_ascii=False),
+                }
+            }
+        },
+    }
+    v_prefixed = evaluate_inbound_event(ev_owner_prefixed, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_prefixed["action"] == "accept"
+    assert v_prefixed["should_react_ok"] is True
+    assert v_prefixed["text"] == "请自我介绍"
+
+    # 3. Non-owner human `@_all 大家好` -> strictly ignored
+    ev_stranger_all = {**ev_owner_all, "seq": 3, "message_id": "om_all_3", "sender_open_id": "ou_stranger"}
+    v_stranger = evaluate_inbound_event(ev_stranger_all, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_stranger["action"] == "ignore"
+    assert v_stranger["should_react_ok"] is False
+    assert v_stranger["reason"] == "group_not_mentioned_self"
+
+    # 4. Trusted peer bot `@_all 同步进展` -> strictly ignored (prevent broadcast storms)
+    ev_bot_all = {
+        **ev_owner_all,
+        "seq": 4,
+        "message_id": "om_all_4",
+        "sender_type": "app",
+        "sender_open_id": "ou_bot",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_all 同步进展"}, ensure_ascii=False)}}},
+    }
+    v_bot = evaluate_inbound_event(ev_bot_all, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_bot["action"] == "ignore"
+    assert v_bot["should_react_ok"] is False
+    assert v_bot["reason"] == "group_not_mentioned_self"
+
+    # 5. BridgeHostRuntime routes general owner `@所有人` to on_turn, while `@所有人 互信` hits trust_all_checkin
+    class FakeClient:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_self", "bot_open_id": "ou_self"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_s_{len(self.sent)}"}
+
+        def claim(self, **kw):
+            return 201, {"ok": True}
+
+        def react(self, **kw):
+            return 200, {"ok": True}
+
+    turns: list[tuple[dict, dict]] = []
+    client = FakeClient()
+    rt = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=tmp_path / "all_st",
+        owner_open_ids={"ou_owner"},
+        trusted_peer_open_ids={"ou_bot"},
+        on_turn=lambda c, ev, v, ctx: turns.append((ev, v)),
+        client=client,
+    )
+
+    assert rt.process_event(ev_owner_all) == "accept"
+    assert len(turns) == 1
+    assert turns[0][1]["text"] == "请大家开始自我介绍吧"
+
+    ev_owner_trust = {
+        **ev_owner_all,
+        "seq": 5,
+        "message_id": "om_all_trust",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_all 互信"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_owner_trust) == "trust_all_checkin"
+    assert len(turns) == 1
+    assert client.sent[-1]["text"] == "互信报到：诗羽"
+
+    assert rt.process_event(ev_stranger_all) == "ignore"
+    assert rt.process_event(ev_bot_all) == "ignore"
+    assert len(turns) == 1
