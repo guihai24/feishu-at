@@ -723,6 +723,53 @@ def evaluate_inbound_event(
     }
 
 
+TRUST_CHECKIN_PREFIX = "互信报到："
+_TRUST_ALL_KEYWORDS = frozenset({"互信", "全群互信", "本群互信", "互信报到", "建立互信"})
+_TRUST_CHECKIN_RE = re.compile(r"^互信报到[：:]\s*([^\r\n]+)$")
+
+
+def is_mentions_all(event: dict[str, Any]) -> bool:
+    """Return True if an inbound Feishu message uses `@所有人` / `@_all`."""
+    if event.get("mentions_all") is True:
+        return True
+    for m in (event.get("mentions") or []):
+        if not isinstance(m, dict):
+            continue
+        key = str(m.get("key") or "")
+        oid = str(m.get("open_id") or (m.get("id") or {}).get("open_id") or "").lower()
+        name = str(m.get("name") or "")
+        if key == "@_all" or oid == "all" or name in {"所有人", "All"}:
+            return True
+    raw_content = str((((event.get("raw") or {}).get("event") or {}).get("message") or {}).get("content") or "")
+    return "@_all" in raw_content
+
+
+def is_group_trust_all_command(event: dict[str, Any]) -> bool:
+    """Return True for an owner group `@所有人 互信` (or equivalent) handshake trigger."""
+    if not is_mentions_all(event):
+        return False
+    cleaned = extract_event_text(event)
+    cleaned = re.sub(r"@_all|@所有人|＠所有人", "", cleaned).strip()
+    cleaned = re.sub(r"[\s。！!，,.;；]+", "", cleaned)
+    return cleaned in _TRUST_ALL_KEYWORDS
+
+
+def format_trust_checkin_reply(bot_name: str) -> str:
+    label = re.sub(r"[\r\n]+", " ", str(bot_name or "Agent")).strip()[:40] or "Agent"
+    return f"{TRUST_CHECKIN_PREFIX}{label}"
+
+
+def parse_trust_checkin_reply(text: str) -> str | None:
+    """Extract peer display name from `互信报到：<name>` or return None."""
+    m = _TRUST_CHECKIN_RE.match(str(text or "").strip())
+    if not m:
+        return None
+    name = m.group(1).strip().strip("`'\"「」")
+    if not name or len(name) > 40:
+        return None
+    return name
+
+
 from .unbound_peer import (  # noqa: E402
     DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS,
     UnboundPeerCooldown,

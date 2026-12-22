@@ -39,9 +39,12 @@ from .l1_rules import (
     evaluate_inbound_event,
     extract_event_text,
     format_human_status_reply,
+    format_trust_checkin_reply,
     format_unbound_peer_notice,
+    is_group_trust_all_command,
     parse_bind_peer_command,
     parse_direct_peer_trust_command,
+    parse_trust_checkin_reply,
     truncate_head_tail,
     UnboundPeerCooldown,
 )
@@ -372,6 +375,7 @@ class BridgeHostRuntime:
         self.relay_used: dict[str, int] = {}
         self.relay_notified: dict[str, bool] = {}
         self.unbound_peer_cooldown = UnboundPeerCooldown()
+        self._trust_windows: dict[str, tuple[str, float]] = {}
         self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
         self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
         self.bot_app_id: str | None = None
@@ -553,11 +557,37 @@ class BridgeHostRuntime:
             self.on_turn(self.client, ev, verdict, turn_ctx)
             return "card_decision"
 
-        # 2. Auto-learn owner DM chat_id + handle owner-only in-group `绑定 @某Bot` / `解绑 @某Bot`
+        # 2. Auto-learn owner DM chat_id + handle owner-only `@所有人 互信` & `绑定 @某Bot` / `解绑 @某Bot`
         if ev_type == "im.message.receive_v1" and chat_id:
             stype = str(ev.get("sender_type") or "").lower()
             soid = str(ev.get("sender_open_id") or "")
+            mid = str(ev.get("message_id") or "")
+            # 2a. Two-step group trust handshake check-in learning (within 30s owner-opened window)
+            if ev.get("chat_type") == "group" and stype in {"app", "bot"} and soid.startswith("ou_") and soid != self.bot_open_id:
+                win = self._trust_windows.get(chat_id)
+                if win and time.monotonic() <= win[1]:
+                    raw_msg = (((ev.get("raw") or {}).get("event") or {}).get("message") or {})
+                    parent_id = str(ev.get("parent_id") or raw_msg.get("parent_id") or "").strip()
+                    if not parent_id or parent_id == win[0]:
+                        peer_name = parse_trust_checkin_reply(extract_event_text(ev))
+                        if peer_name:
+                            self.peers.add(soid)
+                            self._peer_names[soid] = peer_name
+                            self.unbound_peer_cooldown.clear(peer_open_id=soid)
+                            self._save_trusted_peers()
+                            logger.info("trust_all_learned chat=%s peer=%s name=%s", chat_id, soid, peer_name)
+                            return "trust_checkin_learned"
             if stype == "user" and soid in self.owners:
+                if ev.get("chat_type") == "group" and mid and is_group_trust_all_command(ev):
+                    self._trust_windows[chat_id] = (mid, time.monotonic() + 30.0)
+                    self.client.send(
+                        chat_id=chat_id,
+                        text=format_trust_checkin_reply(self.name),
+                        reply_to_message_id=mid,
+                        idempotency_key=f"trust-checkin:{mid}",
+                        owner=self.owner_label,
+                    )
+                    return "trust_all_checkin"
                 if ev.get("chat_type") == "p2p" and self.owner_dm_chat_id != chat_id:
                     self.owner_dm_chat_id = chat_id
                     self._write_heartbeat(clean_shutdown=False)

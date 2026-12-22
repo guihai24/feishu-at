@@ -355,3 +355,102 @@ def test_v0234_owner_hot_bind_intro_lifecycle_and_90s_waiting_notice(tmp_path):
     # Second tick -> deduplicated, does not resend
     rt.run_watchdog_once(now=2150.0)
     assert len(client.sent) == 1
+
+
+def test_group_trust_all_two_step_handshake_and_guards(tmp_path):
+    class FakeClient:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_shiyu", "bot_open_id": "ou_self"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
+
+    st_dir = tmp_path / "shiyu_st"
+    client = FakeClient()
+    rt = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=st_dir,
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: None,
+        client=client,
+    )
+
+    # 1. Non-owner `@所有人 互信` is ignored and opens no window
+    ev_bad = {
+        "seq": 1,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_bad_all",
+        "sender_type": "user",
+        "sender_open_id": "ou_stranger",
+        "message_type": "text",
+        "mentions": [{"key": "@_all", "open_id": "all", "name": "所有人", "is_self": False}],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_all 互信"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_bad) == "ignore"
+    assert client.sent == []
+
+    # 2. Owner `@所有人 互信` opens 30s window and posts `互信报到：诗羽`
+    ev_owner = {**ev_bad, "seq": 2, "message_id": "om_trust_m", "sender_open_id": "ou_owner"}
+    assert rt.process_event(ev_owner) == "trust_all_checkin"
+    assert len(client.sent) == 1
+    assert client.sent[0]["text"] == "互信报到：诗羽"
+    assert client.sent[0]["reply_to_message_id"] == "om_trust_m"
+
+    # 3. Peer replying to wrong parent_id is NOT trusted
+    ev_wrong_parent = {
+        "seq": 3,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_p_wrong",
+        "parent_id": "om_other",
+        "sender_type": "app",
+        "sender_open_id": "ou_wrong_bot",
+        "message_type": "text",
+        "raw": {"event": {"message": {"message_type": "text", "parent_id": "om_other", "content": json.dumps({"text": "互信报到：假冒"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_wrong_parent) == "ignore"
+    assert "ou_wrong_bot" not in rt.peers
+
+    # 4. MuseTown bot replying to M is learned & persisted
+    ev_muse = {
+        "seq": 4,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_p_muse",
+        "parent_id": "om_trust_m",
+        "sender_type": "app",
+        "sender_open_id": "ou_muse_in_shiyu",
+        "message_type": "text",
+        "raw": {"event": {"message": {"message_type": "text", "parent_id": "om_trust_m", "content": json.dumps({"text": "互信报到：大小姐"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_muse) == "trust_checkin_learned"
+    assert "ou_muse_in_shiyu" in rt.peers
+    assert rt._peer_names["ou_muse_in_shiyu"] == "大小姐"
+
+    # 5. Hermes-style native bot posting without parent_id inside the 30s window is also learned
+    ev_hermes = {
+        "seq": 5,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_1",
+        "chat_type": "group",
+        "message_id": "om_p_hermes",
+        "sender_type": "app",
+        "sender_open_id": "ou_hermes_in_shiyu",
+        "message_type": "text",
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "互信报到：RN-Hermes"}, ensure_ascii=False)}}},
+    }
+    assert rt.process_event(ev_hermes) == "trust_checkin_learned"
+    assert "ou_hermes_in_shiyu" in rt.peers
+    assert rt._peer_names["ou_hermes_in_shiyu"] == "RN-Hermes"
+
+    # Persists across reload
+    rt2 = BridgeHostRuntime(name="诗羽", host_state_dir=st_dir, owner_open_ids={"ou_owner"}, client=client)
+    assert {"ou_muse_in_shiyu", "ou_hermes_in_shiyu"}.issubset(rt2.peers)
