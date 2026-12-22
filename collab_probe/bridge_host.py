@@ -339,8 +339,9 @@ class BridgeHostRuntime:
         self.peers_file = self.host_state / "trusted_peers.json"
         self.heartbeat_file = self.host_state / "heartbeat.json"
 
-        # Merge persisted 0600 hot-bound peers into memory allowlist.
-        saved_peers = _read_json_dict(self.peers_file).get("peers")
+        # Merge persisted 0600 hot-bound peers & peer_apps (`cli_...`) into memory allowlists.
+        saved_doc = _read_json_dict(self.peers_file)
+        saved_peers = saved_doc.get("peers")
         self._peer_names: dict[str, str] = {}
         if isinstance(saved_peers, dict):
             for oid, label in saved_peers.items():
@@ -348,6 +349,12 @@ class BridgeHostRuntime:
                     self.peers.add(oid)
                     if isinstance(label, str) and label.strip():
                         self._peer_names[oid] = label.strip()
+        self.peer_apps: dict[str, str] = {}
+        saved_apps = saved_doc.get("peer_apps")
+        if isinstance(saved_apps, dict):
+            for aid, label in saved_apps.items():
+                if isinstance(aid, str) and aid.startswith("cli_"):
+                    self.peer_apps[aid] = str(label or "").strip()
 
         hb = _read_json_dict(self.heartbeat_file)
         self.owner_dm_chat_id: str | None = (
@@ -377,6 +384,7 @@ class BridgeHostRuntime:
         self.relay_notified: dict[str, bool] = {}
         self.unbound_peer_cooldown = UnboundPeerCooldown()
         self._trust_windows: dict[str, tuple[str, float]] = {}
+        self._last_trust_sweep: dict[str, float] = {}
         self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
         self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
         self.bot_app_id: str | None = None
@@ -385,7 +393,56 @@ class BridgeHostRuntime:
 
     def _save_trusted_peers(self) -> None:
         data = {oid: self._peer_names.get(oid, "") for oid in sorted(self.peers)}
-        _write_private_json(self.peers_file, {"peers": data, "updated_at": time.time()})
+        _write_private_json(
+            self.peers_file,
+            {
+                "peers": data,
+                "peer_apps": dict(sorted(self.peer_apps.items())),
+                "updated_at": time.time(),
+            },
+        )
+
+    def sweep_trust_window(self, chat_id: str) -> int:
+        """Actively pull recent group history during an open trust window to learn peer `cli_...` app IDs.
+
+        Works even when Feishu WS only pushes `@self` mentions; paired with first-`@` auto-upgrade
+        from `cli_...` -> app-scoped `ou_...` via `get_message(mid)`.
+        """
+        win = self._trust_windows.get(chat_id)
+        if not win or time.monotonic() > win[1]:
+            return 0
+        try:
+            st, data = self.client.list_messages(chat_id=chat_id, page_size=25, timeout=3.0)
+        except Exception as exc:
+            logger.debug("sweep_trust_window list_messages skipped chat=%s err=%s", chat_id, exc)
+            return 0
+        if st != 200 or not isinstance(data, dict):
+            return 0
+        items = data.get("items") or ((data.get("data") or {}).get("items") if isinstance(data.get("data"), dict) else [])
+        learned = 0
+        anchor_mid = win[0]
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            sender = item.get("sender") if isinstance(item.get("sender"), dict) else {}
+            if str(sender.get("sender_type") or "").lower() != "app":
+                continue
+            cli_id = str(sender.get("id") or "").strip()
+            if not cli_id.startswith("cli_") or (self.bot_app_id and cli_id == self.bot_app_id):
+                continue
+            parent_id = str(item.get("parent_id") or "").strip()
+            if parent_id and parent_id != anchor_mid:
+                continue
+            peer_name = parse_trust_checkin_reply(extract_rest_message_text(item))
+            if not peer_name:
+                continue
+            if self.peer_apps.get(cli_id) != peer_name:
+                self.peer_apps[cli_id] = peer_name
+                learned += 1
+                logger.info("trust_all_app_learned chat=%s app_id=%s name=%s", chat_id, cli_id, peer_name)
+        if learned:
+            self._save_trusted_peers()
+        return learned
 
     def _write_heartbeat(self, *, clean_shutdown: bool = False, now: float | None = None) -> None:
         ts = time.time() if now is None else float(now)
@@ -663,11 +720,32 @@ class BridgeHostRuntime:
         # 3. Maintain per-group human-anchored relay budget (only Bot messages with native `@`)
         if ev_type == "im.message.receive_v1" and ev.get("chat_type") == "group" and chat_id:
             stype = str(ev.get("sender_type") or "").lower()
-            if stype == "user" and str(ev.get("sender_open_id") or "") in self.owners:
+            soid = str(ev.get("sender_open_id") or "")
+            mid = str(ev.get("message_id") or "")
+            if stype == "user" and soid in self.owners:
                 self.relay_used[chat_id] = 0
                 self.relay_notified[chat_id] = False
-            elif stype in {"app", "bot"} and (ev.get("mentions") or []):
-                self.relay_used[chat_id] = self.relay_used.get(chat_id, 0) + 1
+            elif stype in {"app", "bot"}:
+                # Auto-upgrade trusted peer `cli_...` app_id to this viewer's app-scoped `ou_...` on first @.
+                if soid.startswith("ou_") and soid not in self.peers and mid and self.peer_apps:
+                    try:
+                        ms, mdata = self.client.get_message(mid, timeout=2.0)
+                        if ms == 200 and isinstance(mdata, dict):
+                            mobj = mdata.get("message") if isinstance(mdata.get("message"), dict) else mdata
+                            sender = mobj.get("sender") if isinstance(mobj.get("sender"), dict) else {}
+                            if str(sender.get("sender_type") or "").lower() == "app":
+                                cli_id = str(sender.get("id") or "").strip()
+                                if cli_id in self.peer_apps:
+                                    pname = self.peer_apps[cli_id] or cli_id
+                                    self.peers.add(soid)
+                                    self._peer_names[soid] = pname
+                                    self.unbound_peer_cooldown.clear(peer_open_id=soid)
+                                    self._save_trusted_peers()
+                                    logger.info("trust_app_upgraded_to_open_id app_id=%s open_id=%s name=%s", cli_id, soid, pname)
+                    except Exception as exc:
+                        logger.debug("peer app_id upgrade lookup skipped mid=%s err=%s", mid, exc)
+                if ev.get("mentions") or []:
+                    self.relay_used[chat_id] = self.relay_used.get(chat_id, 0) + 1
 
         # 3. Canonical 4-step L1 evaluation BEFORE any OK reaction
         verdict = evaluate_inbound_event(
@@ -891,6 +969,15 @@ class BridgeHostRuntime:
     def run_watchdog_once(self, *, now: float | None = None) -> None:
         ts = time.time() if now is None else float(now)
         self._write_heartbeat(clean_shutdown=False, now=ts)
+        now_mono = time.monotonic()
+        for cid, win in list(self._trust_windows.items()):
+            if now_mono > win[1]:
+                self._trust_windows.pop(cid, None)
+                self._last_trust_sweep.pop(cid, None)
+                continue
+            if now_mono - self._last_trust_sweep.get(cid, 0.0) >= 8.0:
+                self._last_trust_sweep[cid] = now_mono
+                self.sweep_trust_window(cid)
         sc, sd = self.client.list_claims(state="open", decision="escalated", stale_seconds=180)
         if sc == 200:
             for cl in sd.get("claims") or []:

@@ -230,6 +230,12 @@ def test_v0234_owner_hot_bind_intro_lifecycle_and_90s_waiting_notice(tmp_path):
             self.sent.append(kw)
             return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
 
+        def claim(self, **kw):
+            return 201, {"ok": True}
+
+        def react(self, **kw):
+            return 200, {"ok": True}
+
         def list_chat_peers(self, *, chat_id: str, **_):
             return 200, {"ok": True, "humans": [], "discovered_bots": [{"open_id": "ou_peer_new", "display_name": "Mini-Hermes"}]}
 
@@ -369,6 +375,12 @@ def test_group_trust_all_two_step_handshake_and_guards(tmp_path):
             self.sent.append(kw)
             return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
 
+        def claim(self, **kw):
+            return 201, {"ok": True}
+
+        def react(self, **kw):
+            return 200, {"ok": True}
+
     st_dir = tmp_path / "shiyu_st"
     client = FakeClient()
     rt = BridgeHostRuntime(
@@ -454,3 +466,108 @@ def test_group_trust_all_two_step_handshake_and_guards(tmp_path):
     # Persists across reload
     rt2 = BridgeHostRuntime(name="诗羽", host_state_dir=st_dir, owner_open_ids={"ou_owner"}, client=client)
     assert {"ou_muse_in_shiyu", "ou_hermes_in_shiyu"}.issubset(rt2.peers)
+
+
+def test_trust_all_mentioned_prefix_history_sweep_and_app_id_upgrade(tmp_path):
+    class SweepClient:
+        def __init__(self):
+            self.sent: list[dict] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_self", "bot_open_id": "ou_self"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_sent_{len(self.sent)}"}
+
+        def claim(self, **kw):
+            return 201, {"ok": True}
+
+        def react(self, **kw):
+            return 200, {"ok": True}
+
+        def list_messages(self, *, chat_id: str, page_size: int = 25, timeout: float = 3.0):
+            return 200, {
+                "ok": True,
+                "items": [
+                    {
+                        "message_id": "om_hist_1",
+                        "msg_type": "text",
+                        "parent_id": "om_trig_1",
+                        "sender": {"sender_type": "app", "id": "cli_peer_1"},
+                        "body": {"content": json.dumps({"text": "互信报到：大小姐"}, ensure_ascii=False)},
+                    }
+                ],
+            }
+
+        def get_message(self, message_id: str, *, timeout: float = 2.0):
+            return 200, {
+                "ok": True,
+                "message": {
+                    "message_id": message_id,
+                    "sender": {"sender_type": "app", "id": "cli_peer_1"},
+                },
+            }
+
+    st_dir = tmp_path / "sweep_st"
+    client = SweepClient()
+    rt = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=st_dir,
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: None,
+        client=client,
+    )
+
+    # 1. Hermes adapter prefix `[Mentioned: @all] @all 互信` triggers check-in & opens window
+    ev_hermes_all = {
+        "seq": 1,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_sweep",
+        "chat_type": "group",
+        "message_id": "om_trig_1",
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+        "message_type": "text",
+        "mentions": [],
+        "raw": {
+            "event": {
+                "message": {
+                    "message_type": "text",
+                    "content": json.dumps({"text": "[Mentioned: @all] @all 互信"}, ensure_ascii=False),
+                }
+            }
+        },
+    }
+    assert rt.process_event(ev_hermes_all) == "trust_all_checkin"
+
+    # 2. Active history sweep learns `cli_peer_1` -> "大小姐" even when WS didn't push peer reply
+    assert rt.sweep_trust_window("oc_group_sweep") == 1
+    assert rt.peer_apps == {"cli_peer_1": "大小姐"}
+
+    # 3. Persists across restart
+    rt2 = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=st_dir,
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: None,
+        client=client,
+    )
+    assert rt2.peer_apps == {"cli_peer_1": "大小姐"}
+
+    # 4. First inbound `@` from `ou_peer_1_in_self` upgrades `cli_peer_1` -> `ou_peer_1_in_self` and accepts!
+    ev_first_at = {
+        "seq": 2,
+        "event_type": "im.message.receive_v1",
+        "chat_id": "oc_group_sweep",
+        "chat_type": "group",
+        "message_id": "om_peer_first",
+        "sender_type": "app",
+        "sender_open_id": "ou_peer_1_in_self",
+        "message_type": "text",
+        "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True}],
+        "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": "@_user_1 你好"}, ensure_ascii=False)}}},
+    }
+    assert rt2.process_event(ev_first_at) == "accept"
+    assert "ou_peer_1_in_self" in rt2.peers
+    assert rt2._peer_names["ou_peer_1_in_self"] == "大小姐"

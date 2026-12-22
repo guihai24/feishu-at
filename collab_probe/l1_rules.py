@@ -730,7 +730,7 @@ _TRUST_CHECKIN_RE = re.compile(r"^互信报到[：:]\s*([^\r\n]+)$")
 
 
 def is_mentions_all(event: dict[str, Any]) -> bool:
-    """Return True if an inbound Feishu message uses `@所有人` / `@_all`."""
+    """Return True if an inbound Feishu message uses `@所有人` / `@_all` / `[Mentioned: @all]`."""
     if event.get("mentions_all") is True:
         return True
     for m in (event.get("mentions") or []):
@@ -742,7 +742,8 @@ def is_mentions_all(event: dict[str, Any]) -> bool:
         if key == "@_all" or oid == "all" or name in {"所有人", "All"}:
             return True
     raw_content = str((((event.get("raw") or {}).get("event") or {}).get("message") or {}).get("content") or "")
-    return "@_all" in raw_content
+    low = raw_content.lower()
+    return "@_all" in low or "[mentioned: @all]" in low
 
 
 def is_group_trust_all_command(event: dict[str, Any]) -> bool:
@@ -750,7 +751,8 @@ def is_group_trust_all_command(event: dict[str, Any]) -> bool:
     if not is_mentions_all(event):
         return False
     cleaned = extract_event_text(event)
-    cleaned = re.sub(r"@_all|@所有人|＠所有人", "", cleaned).strip()
+    cleaned = re.sub(r"\[mentioned:[^\]]*\]", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"@_all|@all|@所有人|＠所有人", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"[\s。！!，,.;；]+", "", cleaned)
     return cleaned in _TRUST_ALL_KEYWORDS
 

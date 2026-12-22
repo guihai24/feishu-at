@@ -653,11 +653,14 @@ def scan_local_receivers(
     all_ppids = {pid: ppid for pid, ppid, _ in procs}
     feishu_at_procs: list[tuple[int, int, str]] = []
     bridge_procs: list[tuple[int, int, str]] = []
+    legacy_daemon_procs: list[tuple[int, int, str]] = []
     external_procs: dict[str, list[tuple[int, int, str]]] = {}
 
     for pid, ppid, cmd in procs:
         if pid == my_pid:
             continue
+        if re.search(r"(?:^|/)(?:muse_host_daemon|[a-z0-9_-]+_host_daemon)\.py(?:\s|$)", cmd, flags=re.IGNORECASE):
+            legacy_daemon_procs.append((pid, ppid, cmd))
         kind, _ = _classify_process(cmd)
         if kind == "feishu-at":
             feishu_at_procs.append((pid, ppid, cmd))
@@ -1033,6 +1036,14 @@ def scan_local_receivers(
                     same_app_fail_entries.append(
                         f"feishu-at-bridge(PID={app_to_pids[target_aid]}) 与 {fw} 占用了同一 App ID（{target_aid}）"
                     )
+
+    if legacy_daemon_procs:
+        legacy_pids = [p[0] for p in legacy_daemon_procs]
+        detected_summary["legacy_custom_daemon"] = [{"pids": legacy_pids, "cmds": [p[2] for p in legacy_daemon_procs]}]
+        unsup_warnings.append(
+            f"检测到疑似旧版自定义宿主脚本（PID={legacy_pids}，如 muse_host_daemon.py），"
+            "feishu-at 升级不会自动作用于手写宿主，建议迁至 collab_probe.bridge_host.BridgeHostRuntime 以避免假升级"
+        )
 
     if feishu_at_procs:
         fat_trees = _collapse_process_trees(feishu_at_procs, all_ppids)
