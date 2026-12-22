@@ -787,7 +787,9 @@ from .unbound_peer import (  # noqa: E402
     DEFAULT_UNBOUND_PEER_COOLDOWN_SECONDS,
     UnboundPeerCooldown,
     build_unbound_peer_bind_card,
+    build_unbound_peer_decision_card_spec,
     format_unbound_peer_notice,
     parse_direct_peer_trust_command,
+    parse_direct_peer_trust_with_name,
 )
 from .bridge_backfill import coalesce_backfill_events  # noqa: E402

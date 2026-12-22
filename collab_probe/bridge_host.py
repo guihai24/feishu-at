@@ -38,6 +38,7 @@ from .l1_rules import (
     bot_welcome_idempotency_key,
     build_group_welcome_text,
     build_help_text,
+    build_unbound_peer_decision_card_spec,
     evaluate_inbound_event,
     extract_event_text,
     format_human_status_reply,
@@ -46,6 +47,7 @@ from .l1_rules import (
     is_group_trust_all_command,
     parse_bind_peer_command,
     parse_direct_peer_trust_command,
+    parse_direct_peer_trust_with_name,
     parse_trust_checkin_reply,
     truncate_head_tail,
     UnboundPeerCooldown,
@@ -386,6 +388,8 @@ class BridgeHostRuntime:
         self.unbound_peer_cooldown = UnboundPeerCooldown()
         self._trust_windows: dict[str, tuple[str, float]] = {}
         self._last_trust_sweep: dict[str, float] = {}
+        self._chat_names: dict[str, str] = {}
+        self._pending_unbound_events: dict[str, tuple[float, dict[str, Any], str | None]] = {}
         self.recent_decisions: deque[dict[str, Any]] = deque(maxlen=20)
         self.fallback_buffers: dict[str, deque[dict[str, Any]]] = {}
         self.bot_app_id: str | None = None
@@ -527,6 +531,93 @@ class BridgeHostRuntime:
             logger.debug("shutdown notice skipped: %s", exc)
             return False
 
+    def _resolve_chat_name(self, chat_id: str) -> str | None:
+        if not chat_id:
+            return None
+        cached = self._chat_names.get(chat_id)
+        if cached:
+            return cached
+        if not hasattr(self.client, "list_chats"):
+            return None
+        try:
+            st, data = self.client.list_chats(page_size=50)
+            if st < 400 and isinstance(data, dict):
+                items = data.get("items") or (data.get("data") or {}).get("items") or []
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    cid = str(it.get("chat_id") or "").strip()
+                    cname = str(it.get("name") or "").strip()
+                    if cid and cname:
+                        self._chat_names[cid] = cname
+        except Exception as exc:
+            logger.debug("resolve_chat_name failed (fail-open): %s", exc)
+        return self._chat_names.get(chat_id)
+
+    def _resolve_unbound_peer_name(self, ev: dict[str, Any], peer_oid: str) -> str | None:
+        direct = str(ev.get("sender_name") or "").strip() or self._peer_names.get(peer_oid)
+        if direct:
+            return direct
+        raw_msg = (((ev.get("raw") or {}).get("event") or {}).get("message") or {})
+        parent_id = str(ev.get("parent_id") or raw_msg.get("parent_id") or "").strip()
+        if parent_id and hasattr(self.client, "get_message"):
+            try:
+                ps, pdata = self.client.get_message(parent_id, timeout=2.0)
+                if ps < 400 and isinstance(pdata, dict):
+                    mobj = pdata.get("message") if isinstance(pdata.get("message"), dict) else pdata
+                    for m in (mobj.get("mentions") or []):
+                        if not isinstance(m, dict):
+                            continue
+                        m_oid = str(m.get("open_id") or (m.get("id") or {}).get("open_id") or "").strip()
+                        m_name = str(m.get("name") or "").strip()
+                        if not m_name or m_name in {"所有人", "All"}:
+                            continue
+                        if self.bot_open_id and m_oid == self.bot_open_id:
+                            continue
+                        if m_oid in self.owners:
+                            continue
+                        if m_name != self.name:
+                            return m_name
+            except Exception as exc:
+                logger.debug("resolve_unbound_peer_name(parent) failed (fail-open): %s", exc)
+        mid = str(ev.get("message_id") or "").strip()
+        if mid and self.peer_apps and hasattr(self.client, "get_message"):
+            try:
+                ms, mdata = self.client.get_message(mid, timeout=2.0)
+                if ms < 400 and isinstance(mdata, dict):
+                    mobj = mdata.get("message") if isinstance(mdata.get("message"), dict) else mdata
+                    sender = mobj.get("sender") if isinstance(mobj.get("sender"), dict) else {}
+                    if str(sender.get("sender_type") or "").lower() == "app":
+                        cli_id = str(sender.get("id") or "").strip()
+                        if cli_id in self.peer_apps:
+                            return self.peer_apps[cli_id]
+            except Exception as exc:
+                logger.debug("resolve_unbound_peer_name(mid) failed (fail-open): %s", exc)
+        return None
+
+    def _handle_unbound_peer_card_decision(self, chosen_value: str) -> str | None:
+        if not chosen_value.startswith("up:"):
+            return None
+        parts = chosen_value.split(":", 2)
+        if len(parts) != 3:
+            return None
+        _, code, peer_oid = parts
+        if not peer_oid.startswith("ou_"):
+            return None
+        pending = self._pending_unbound_events.pop(peer_oid, None)
+        if code in {"tr", "to"}:
+            self.peers.add(peer_oid)
+            if pending and pending[2]:
+                self._peer_names[peer_oid] = pending[2]
+            self.unbound_peer_cooldown.clear(peer_open_id=peer_oid)
+            self._save_trusted_peers()
+            if code == "tr" and pending and (time.monotonic() - pending[0]) <= 600.0:
+                self.process_event(pending[1])
+            return "unbound_peer_trusted"
+        if code == "ig":
+            return "unbound_peer_ignored"
+        return None
+
     def _refresh_identity(self) -> None:
         try:
             st, payload = self.client.health()
@@ -589,6 +680,10 @@ class BridgeHostRuntime:
                 card_payload = json.loads(str(raw_msg.get("content") or "{}"))
             except Exception:
                 card_payload = {}
+            chosen_value = str(card_payload.get("chosen_value") or "").strip()
+            unbound_outcome = self._handle_unbound_peer_card_decision(chosen_value)
+            if unbound_outcome is not None:
+                return unbound_outcome
             chosen_label = str(card_payload.get("chosen_label") or card_payload.get("text") or "").strip()
             verdict = {
                 "action": "card_decision",
@@ -650,11 +745,13 @@ class BridgeHostRuntime:
                 if ev.get("chat_type") == "p2p" and self.owner_dm_chat_id != chat_id:
                     self.owner_dm_chat_id = chat_id
                     self._write_heartbeat(clean_shutdown=False)
-                direct_trust = parse_direct_peer_trust_command(extract_event_text(ev))
+                direct_trust = parse_direct_peer_trust_with_name(extract_event_text(ev))
                 if direct_trust is not None:
-                    d_op, d_oid = direct_trust
+                    d_op, d_oid, d_alias = direct_trust
                     if d_op == "bind":
                         self.peers.add(d_oid)
+                        if d_alias:
+                            self._peer_names[d_oid] = d_alias
                         self.unbound_peer_cooldown.clear(peer_open_id=d_oid)
                     else:
                         self.peers.discard(d_oid)
@@ -765,28 +862,57 @@ class BridgeHostRuntime:
             if verdict["reason"] == "untrusted_peer_bot":
                 peer_oid = str(ev.get("sender_open_id") or "").strip()
                 if peer_oid and chat_id and self.unbound_peer_cooldown.should_notify(chat_id, peer_oid):
-                    peer_name = str(ev.get("sender_name") or "").strip() or None
-                    notice = format_unbound_peer_notice(
-                        peer_open_id=peer_oid,
-                        chat_id=chat_id,
-                        peer_name=peer_name,
-                        message_excerpt=str(verdict.get("text") or ""),
-                        self_name=self.owner_label,
-                        supports_card=False,
-                    )
+                    chat_name = self._resolve_chat_name(chat_id)
+                    peer_name = self._resolve_unbound_peer_name(ev, peer_oid)
+                    self._pending_unbound_events[peer_oid] = (time.monotonic(), dict(ev), peer_name)
                     dm_target = self.owner_dm_chat_id or (sorted(self.owners)[0] if self.owners else "")
                     dm_id_type = "chat_id" if self.owner_dm_chat_id else "open_id"
                     if dm_target:
-                        try:
-                            self.client.send(
-                                chat_id=dm_target,
-                                text=notice,
-                                receive_id_type=dm_id_type,
-                                idempotency_key=f"unbound-peer:{chat_id}:{peer_oid}:{mid or ev.get('seq', 0)}",
-                                owner=self.owner_label,
+                        card_sent = False
+                        if hasattr(self.client, "send_card") and self.owners:
+                            try:
+                                spec = build_unbound_peer_decision_card_spec(
+                                    self_name=self.name,
+                                    chat_id=chat_id,
+                                    chat_name=chat_name,
+                                    peer_open_id=peer_oid,
+                                    peer_name=peer_name,
+                                    message_excerpt=str(verdict.get("text") or ""),
+                                )
+                                cst, _ = self.client.send_card(
+                                    chat_id=dm_target,
+                                    title=spec["title"],
+                                    body=spec["body"],
+                                    options=spec["options"],
+                                    allowed_users=sorted(self.owners),
+                                    template=spec["template"],
+                                    receive_id_type=dm_id_type,
+                                    idempotency_key=f"unbound-peer-card:{chat_id}:{peer_oid}:{mid or ev.get('seq', 0)}",
+                                    owner=self.owner_label,
+                                )
+                                card_sent = cst < 400
+                            except Exception as exc:
+                                logger.warning("unbound_peer_card_failed peer=%s err=%s", peer_oid, exc)
+                        if not card_sent:
+                            notice = format_unbound_peer_notice(
+                                peer_open_id=peer_oid,
+                                chat_id=chat_id,
+                                chat_name=chat_name,
+                                peer_name=peer_name,
+                                message_excerpt=str(verdict.get("text") or ""),
+                                self_name=self.name,
+                                supports_card=False,
                             )
-                        except Exception as exc:
-                            logger.warning("unbound_peer_owner_dm_failed peer=%s err=%s", peer_oid, exc)
+                            try:
+                                self.client.send(
+                                    chat_id=dm_target,
+                                    text=notice,
+                                    receive_id_type=dm_id_type,
+                                    idempotency_key=f"unbound-peer:{chat_id}:{peer_oid}:{mid or ev.get('seq', 0)}",
+                                    owner=self.owner_label,
+                                )
+                            except Exception as exc:
+                                logger.warning("unbound_peer_owner_dm_failed peer=%s err=%s", peer_oid, exc)
             return "ignore"
 
         if act == "status" and mid and chat_id:

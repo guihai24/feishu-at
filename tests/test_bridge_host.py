@@ -753,3 +753,130 @@ def test_no_reply_marker_posts_checkmark_and_protects_action_requests(tmp_path):
     assert turns == []
     assert client.reactions == [("om_nr_1", "CheckMark")]
     assert client.sent == []
+
+
+def test_unbound_peer_card_name_lookup_three_buttons_and_fallback(tmp_path):
+    class CardClient:
+        def __init__(self, fail_card: bool = False):
+            self.fail_card = fail_card
+            self.cards: list[dict] = []
+            self.sent: list[dict] = []
+            self.claims: list[dict] = []
+            self.reactions: list[tuple[str, str]] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_shiyu", "bot_open_id": "ou_self"}
+
+        def list_chats(self, **kw):
+            return 200, {"items": [{"chat_id": "oc_agent_team", "name": "Agent Team"}]}
+
+        def get_message(self, message_id: str, **kw):
+            if message_id == "om_parent_shiyu":
+                return 200, {
+                    "message": {
+                        "message_id": "om_parent_shiyu",
+                        "mentions": [{"key": "@_user_1", "open_id": "ou_muse_in_shiyu", "name": "Muse"}],
+                    }
+                }
+            return 404, {}
+
+        def send_card(self, **kw):
+            if self.fail_card:
+                return 500, {"error": "card_unavailable"}
+            self.cards.append(kw)
+            return 200, {"ok": True, "card_id": "card_1"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_s_{len(self.sent)}"}
+
+        def claim(self, **kw):
+            self.claims.append(kw)
+            return 201, {"ok": True}
+
+        def react(self, *, message_id: str, emoji_type: str):
+            self.reactions.append((message_id, emoji_type))
+            return 200, {"ok": True}
+
+    def _unbound_ev(mid: str, peer_oid: str, seq: int) -> dict:
+        return {
+            "seq": seq,
+            "event_type": "im.message.receive_v1",
+            "chat_id": "oc_agent_team",
+            "chat_type": "group",
+            "message_id": mid,
+            "parent_id": "om_parent_shiyu",
+            "sender_type": "app",
+            "sender_open_id": peer_oid,
+            "message_type": "text",
+            "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True}],
+            "raw": {"event": {"message": {"message_type": "text", "parent_id": "om_parent_shiyu", "content": json.dumps({"text": "@_user_1 收到，谢谢分享！"}, ensure_ascii=False)}}},
+        }
+
+    def _card_click(value: str, seq: int) -> dict:
+        return {
+            "seq": seq,
+            "event_type": "card.action.trigger",
+            "chat_id": "oc_dm_owner",
+            "chat_type": "p2p",
+            "sender_type": "user",
+            "sender_open_id": "ou_owner",
+            "raw": {"event": {"message": {"content": json.dumps({"chosen_value": value, "chosen_label": "click"})}}},
+        }
+
+    # 1. Card sent with real self.name ("诗羽"), group name ("Agent Team"), parent-resolved peer ("Muse"), 3 buttons
+    c1 = CardClient()
+    turns1: list[dict] = []
+    rt1 = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=tmp_path / "c1",
+        owner_open_ids={"ou_owner"},
+        owner_dm_chat_id="oc_dm_owner",
+        on_turn=lambda c, ev, v, ctx: turns1.append(ev),
+        client=c1,
+    )
+    assert rt1.process_event(_unbound_ev("om_u1", "ou_muse_peer1", 1)) == "ignore"
+    assert len(c1.cards) == 1
+    card = c1.cards[0]
+    assert card["title"] == "未绑定同伴拦截 · 诗羽"
+    assert "bridge-host" not in card["title"] and "bridge-host" not in card["body"]
+    assert "Agent Team" in card["body"]
+    assert "Muse" in card["body"]
+    assert [o["label"] for o in card["options"]] == ["信任并回复", "仅信任", "忽略"]
+    assert turns1 == []
+
+    # 2. Clicking "信任并回复" binds peer, saves name "Muse", AND replays intercepted event
+    assert rt1.process_event(_card_click("up:tr:ou_muse_peer1", 2)) == "unbound_peer_trusted"
+    assert "ou_muse_peer1" in rt1.peers
+    assert rt1._peer_names["ou_muse_peer1"] == "Muse"
+    assert len(turns1) == 1
+    assert turns1[0]["message_id"] == "om_u1"
+
+    # 3. Clicking "仅信任" binds peer WITHOUT replaying
+    assert rt1.process_event(_unbound_ev("om_u2", "ou_muse_peer2", 3)) == "ignore"
+    assert rt1.process_event(_card_click("up:to:ou_muse_peer2", 4)) == "unbound_peer_trusted"
+    assert "ou_muse_peer2" in rt1.peers
+    assert len(turns1) == 1
+
+    # 4. Clicking "忽略" neither binds nor replays
+    assert rt1.process_event(_unbound_ev("om_u3", "ou_muse_peer3", 5)) == "ignore"
+    assert rt1.process_event(_card_click("up:ig:ou_muse_peer3", 6)) == "unbound_peer_ignored"
+    assert "ou_muse_peer3" not in rt1.peers
+    assert len(turns1) == 1
+
+    # 5. Fallback to improved plain text when send_card fails (no "bridge-host", includes "Agent Team" & "诗羽")
+    c2 = CardClient(fail_card=True)
+    rt2 = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=tmp_path / "c2",
+        owner_open_ids={"ou_owner"},
+        owner_dm_chat_id="oc_dm_owner",
+        on_turn=lambda c, ev, v, ctx: None,
+        client=c2,
+    )
+    assert rt2.process_event(_unbound_ev("om_u4", "ou_muse_peer4", 1)) == "ignore"
+    assert len(c2.sent) == 1
+    assert "诗羽" in c2.sent[0]["text"]
+    assert "Agent Team" in c2.sent[0]["text"]
+    assert "Muse" in c2.sent[0]["text"]
+    assert "bridge-host" not in c2.sent[0]["text"]
