@@ -680,3 +680,76 @@ def test_owner_group_mention_all_admitted_and_non_owner_or_bot_rejected(tmp_path
     assert rt.process_event(ev_stranger_all) == "ignore"
     assert rt.process_event(ev_bot_all) == "ignore"
     assert len(turns) == 1
+
+
+def test_no_reply_marker_posts_checkmark_and_protects_action_requests(tmp_path):
+    class ReactClient:
+        def __init__(self):
+            self.sent: list[dict] = []
+            self.reactions: list[tuple[str, str]] = []
+            self.claims: list[dict] = []
+
+        def health(self):
+            return 200, {"connected": True, "app_id": "cli_self", "bot_open_id": "ou_self"}
+
+        def send(self, **kw):
+            self.sent.append(kw)
+            return 200, {"ok": True, "message_id": f"om_s_{len(self.sent)}"}
+
+        def claim(self, **kw):
+            self.claims.append(kw)
+            return 201, {"ok": True}
+
+        def react(self, *, message_id: str, emoji_type: str):
+            self.reactions.append((message_id, emoji_type))
+            return 200, {"ok": True}
+
+    def _peer_ev(mid: str, text: str, seq: int) -> dict:
+        return {
+            "seq": seq,
+            "event_type": "im.message.receive_v1",
+            "chat_id": "oc_group_1",
+            "chat_type": "group",
+            "message_id": mid,
+            "sender_type": "app",
+            "sender_open_id": "ou_bot",
+            "message_type": "text",
+            "mentions": [{"key": "@_user_1", "open_id": "ou_self", "name": "诗羽", "is_self": True}],
+            "raw": {"event": {"message": {"message_type": "text", "content": json.dumps({"text": f"@_user_1 {text}"}, ensure_ascii=False)}}},
+        }
+
+    # 1. Pure `[NO_REPLY]` peer closing ack -> silent + CheckMark reaction, NO on_turn
+    v_silent = evaluate_inbound_event(_peer_ev("om_nr_1", "好，我待命 [NO_REPLY]", 1), owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_silent["action"] == "silent"
+    assert v_silent["reason"] == "closing_ack"
+    assert v_silent["should_react_ok"] is False
+
+    # 2. `[NO_REPLY]` combined with explicit action request -> still accepted!
+    v_task = evaluate_inbound_event(_peer_ev("om_nr_2", "我待命中，请帮我查下日志 [NO_REPLY]", 2), owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_task["action"] == "accept"
+    assert v_task["should_react_ok"] is True
+
+    # 3. Owner message containing `[NO_REPLY]` is NOT silenced by default
+    ev_owner_nr = {
+        **_peer_ev("om_nr_3", "好，我待命 [NO_REPLY]", 3),
+        "sender_type": "user",
+        "sender_open_id": "ou_owner",
+    }
+    v_owner_nr = evaluate_inbound_event(ev_owner_nr, owner_open_ids={"ou_owner"}, trusted_peer_open_ids={"ou_bot"})
+    assert v_owner_nr["action"] == "accept"
+
+    # 4. BridgeHostRuntime reacts with `CheckMark` (never `OK`) on `[NO_REPLY]` silent ack
+    client = ReactClient()
+    turns: list[dict] = []
+    rt = BridgeHostRuntime(
+        name="诗羽",
+        host_state_dir=tmp_path / "nr_st",
+        owner_open_ids={"ou_owner"},
+        trusted_peer_open_ids={"ou_bot"},
+        on_turn=lambda c, ev, v, ctx: turns.append(ev),
+        client=client,
+    )
+    assert rt.process_event(_peer_ev("om_nr_1", "好，我待命 [NO_REPLY]", 1)) == "silent"
+    assert turns == []
+    assert client.reactions == [("om_nr_1", "CheckMark")]
+    assert client.sent == []

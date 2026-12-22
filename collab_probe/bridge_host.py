@@ -33,6 +33,7 @@ from .bridge_backfill import coalesce_backfill_events
 from .l1_rules import (
     DEFAULT_RELAY_LIMIT,
     DEFAULT_ROLE_AUTONOMOUS_HOST,
+    SILENT_ACK_EMOJI,
     DEFAULT_TRUST_WINDOW_SECONDS,
     bot_welcome_idempotency_key,
     build_group_welcome_text,
@@ -874,6 +875,8 @@ class BridgeHostRuntime:
                 reason=verdict["reason"],
                 extra=verdict["extra"],
             )
+            if act == "silent":
+                self._try_react(mid, SILENT_ACK_EMOJI)
             if act == "blocked" and chat_id and not self.relay_notified.get(chat_id):
                 self.relay_notified[chat_id] = True
                 self.client.send(

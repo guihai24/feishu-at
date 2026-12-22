@@ -17,12 +17,13 @@ from typing import Any, Iterable
 
 DEFAULT_RELAY_LIMIT = 10
 DEFAULT_WELCOME_COOLDOWN_SECONDS = 1800
+SILENT_ACK_EMOJI = "CheckMark"
 
 BOT_HANDSHAKE_RE = re.compile(r"^大家好，我是\s*([^\s（）()]{1,48})（已就绪，无需回复）")
 
 _EXPLICIT_NO_REPLY_MARKER_RE = re.compile(
-    r"(?:（[^）]{0,24}(?:无需回复|不用回复|不需要回复|无需开展额外任务|no reply needed)[^）]{0,12}）"
-    r"|\[[^\]]{0,24}(?:无需回复|不用回复|不需要回复|no reply needed)[^\]]{0,12}\])",
+    r"(?:（[^）]{0,24}(?:无需回复|不用回复|不需要回复|无需开展额外任务|no[ _-]reply(?: needed)?)[^）]{0,12}）"
+    r"|\[[^\]]{0,24}(?:无需回复|不用回复|不需要回复|no[ _-]reply(?: needed)?)[^\]]{0,12}\])",
     re.IGNORECASE,
 )
 _STANDALONE_NO_REPLY_RE = re.compile(
