@@ -275,6 +275,18 @@ class BridgeClient:
             timeout=15.0,
         )
 
+    def merge_claim_extra(
+        self,
+        message_id: str,
+        extra: dict[str, Any],
+    ) -> tuple[int, dict[str, Any]]:
+        return self.request_json(
+            "POST",
+            f"/claims/{quote(message_id, safe='')}/extra",
+            json_body={"extra": extra},
+            timeout=15.0,
+        )
+
     def send(
         self,
         *,

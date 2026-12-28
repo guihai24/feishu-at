@@ -4,6 +4,18 @@
 
 ---
 
+## v0.2.10
+
+- **Bridge 自主宿主高可用与防滞留（[collab_probe/host_reliability.py](collab_probe/host_reliability.py) + `bridge_host.py` + `bridge.py`）**：
+  - **Inflight 三态与分级 Watchdog（`15s` 巡检）**：新增原子 `0600` `InflightTracker`（`dispatched` / `running` / `stalled` 三态、`ack_worker_start()` 与 `heartbeat_worker()`）；`open/escalated` claim 按 45 秒未启动（或 60 秒心跳超时）自动重派（硬上限 2 次，复用同一 `message_id` 幂等，绝不触碰 `waiting` claim）、90 秒原会话幂等进度提示（严守 `origin-return`，不完成 claim、不贴 `DONE`）、180 秒主人私聊告警（若原会话本身为主人私聊则与 90 秒提示自动去重），并支持自定义 `on_stale_claim(claim, stage, info)` 回调。
+  - **同 chat 单飞队列 + 待发合并**：新增 `ChatSerialQueue`（同 `chat_id` 串行、跨 `chat_id` 并行，默认上限 8 条 / TTL 600s，超限明确提示）；活跃回合期间的连续追问自动排队并在回合结束后合并为一轮（完整保留每条追问的 `parent_id` 与 `message_id`，被合并 claim 置 `silent` 终态不留 `open`）；`/stop`、`/help` 等控制指令绕过队列立即执行并清理队列。
+  - **确定性 ACK 与失败可观测**：修复 `@所有人互信` 提前返回漏贴 `OK` 的缺陷；Bridge 侧新增 `bridge_reaction_errors` 表，`GET /audit` 输出 `reaction_failures` 便于直接排查贴表情失败原因。
+  - **4 段延迟审计（不破坏 Bridge 纯传输边界）**：新增 `POST /claims/{message_id}/extra`（`merge_claim_extra`，只合并 `timings` 并打 `schema_version=1`，绝不覆盖已有 `extra` 字段）；`GET /audit` 输出 `stage_latencies`（`event_to_claim` / `claim_to_dispatch` / `dispatch_to_worker_start` / `worker_start_to_send` / `end_to_end` 的 `p50`/`p95`/`max`/`missing_count`/`slow`），缺失样本单独计数绝不按 0 拉低 p50。
+  - 验收新增：`ONBOARDING.md` Step 4.1 第 3.8 项。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.7
 
 - **全栈同伴权限模型（“95% 日常协作全自动 + 4 类核按钮强制人工 + 守卫策略自身严格拒绝同伴转述”）**：

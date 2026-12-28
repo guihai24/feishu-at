@@ -31,6 +31,18 @@ from uuid import uuid4
 
 from .bridge_client import BridgeClient
 from .bridge_backfill import coalesce_backfill_events
+from .host_reliability import (
+    ChatSerialQueue,
+    DEFAULT_CHAT_QUEUE_MAX_PENDING,
+    DEFAULT_CHAT_QUEUE_TTL_SECONDS,
+    DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+    DEFAULT_MAX_REDISPATCH_ATTEMPTS,
+    DEFAULT_PROGRESS_NOTICE_SECONDS,
+    DEFAULT_REDISPATCH_SECONDS,
+    DEFAULT_STALE_ALERT_SECONDS,
+    InflightTracker,
+    TIMINGS_SCHEMA_VERSION,
+)
 from .l1_rules import (
     DEFAULT_RELAY_LIMIT,
     DEFAULT_ROLE_AUTONOMOUS_HOST,
@@ -371,6 +383,16 @@ class BridgeHostRuntime:
         lifecycle_min_downtime_seconds: float = DEFAULT_LIFECYCLE_MIN_DOWNTIME_SECONDS,
         enable_waiting_notice: bool = True,
         waiting_notice_seconds: float = DEFAULT_WAITING_NOTICE_SECONDS,
+        stale_redispatch_seconds: float = DEFAULT_REDISPATCH_SECONDS,
+        worker_heartbeat_timeout_seconds: float = DEFAULT_HEARTBEAT_TIMEOUT_SECONDS,
+        escalated_notice_seconds: float = DEFAULT_PROGRESS_NOTICE_SECONDS,
+        stale_alert_seconds: float = DEFAULT_STALE_ALERT_SECONDS,
+        max_redispatch_attempts: int = DEFAULT_MAX_REDISPATCH_ATTEMPTS,
+        on_stale_claim: Callable[[dict[str, Any], str, dict[str, Any]], Any] | None = None,
+        enable_chat_serial_queue: bool = True,
+        chat_queue_max_pending: int = DEFAULT_CHAT_QUEUE_MAX_PENDING,
+        chat_queue_ttl_seconds: float = DEFAULT_CHAT_QUEUE_TTL_SECONDS,
+        clock: Callable[[], float] | None = None,
         client: Any | None = None,
         owner_label: str = "bridge-host",
     ) -> None:
@@ -422,6 +444,25 @@ class BridgeHostRuntime:
         self.enable_waiting_notice = bool(enable_waiting_notice)
         self.waiting_notice_seconds = max(10.0, float(waiting_notice_seconds))
         self._waiting_notified: set[str] = set()
+
+        self.stale_redispatch_seconds = max(5.0, float(stale_redispatch_seconds))
+        self.worker_heartbeat_timeout_seconds = max(5.0, float(worker_heartbeat_timeout_seconds))
+        self.escalated_notice_seconds = max(10.0, float(escalated_notice_seconds))
+        self.stale_alert_seconds = max(15.0, float(stale_alert_seconds))
+        self.max_redispatch_attempts = max(0, int(max_redispatch_attempts))
+        self.on_stale_claim = on_stale_claim
+        self._clock = clock or time.time
+        self.inflight_tracker = InflightTracker(self.inflight_dir)
+        self.enable_chat_serial_queue = bool(enable_chat_serial_queue)
+        self.chat_queue = ChatSerialQueue(
+            max_pending=chat_queue_max_pending,
+            ttl_seconds=chat_queue_ttl_seconds,
+        )
+        self._active_chat_claim: dict[str, str] = {}
+        self._chat_queued_notified: set[str] = set()
+        self._dispatched_turns: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
+        self._escalated_notified: set[str] = set()
+        self._stale_alerted: set[str] = set()
 
         self.client = client if client is not None else BridgeClient(state_dir=bridge_state_dir)
         self._owns_client = client is None
@@ -936,11 +977,115 @@ class BridgeHostRuntime:
         except Exception:
             pass
 
-    def _try_react(self, message_id: str, emoji_type: str) -> None:
+    def _try_react(self, message_id: str, emoji_type: str) -> bool:
         try:
-            self.client.react(message_id=message_id, emoji_type=emoji_type)
+            res = self.client.react(message_id=message_id, emoji_type=emoji_type)
+            if isinstance(res, tuple) and len(res) == 2:
+                st, data = res
+                if int(st) >= 400 or (isinstance(data, dict) and data.get("ok") is False):
+                    logger.warning("reaction failed mid=%s emoji=%s status=%s data=%s", message_id, emoji_type, st, data)
+                    return False
+            return True
         except Exception as exc:
-            logger.debug("%s reaction skipped: %s", emoji_type, exc)
+            logger.warning("reaction error mid=%s emoji=%s err=%s", message_id, emoji_type, exc)
+            return False
+
+    def _merge_timings(self, message_id: str, timings_patch: dict[str, Any]) -> None:
+        if not message_id or not hasattr(self.client, "merge_claim_extra"):
+            return
+        payload = {"schema_version": TIMINGS_SCHEMA_VERSION, **timings_patch}
+        try:
+            self.client.merge_claim_extra(message_id, {"timings": payload})
+        except Exception as exc:
+            logger.debug("merge_claim_extra timings skipped mid=%s err=%s", message_id, exc)
+
+    def ack_worker_start(self, message_id: str, *, worker_id: str = "", now: float | None = None) -> dict[str, Any] | None:
+        ts = self._clock() if now is None else float(now)
+        rec = self.inflight_tracker.ack_worker_start(message_id, worker_id=worker_id, now=ts)
+        self._merge_timings(message_id, {"worker_start_at": ts})
+        return rec
+
+    def heartbeat_worker(self, message_id: str, *, worker_id: str = "", now: float | None = None) -> dict[str, Any] | None:
+        ts = self._clock() if now is None else float(now)
+        return self.inflight_tracker.update_heartbeat(message_id, worker_id=worker_id, now=ts)
+
+    def _is_chat_busy(self, chat_id: str) -> bool:
+        if not self.enable_chat_serial_queue or not chat_id:
+            return False
+        active_mid = self._active_chat_claim.get(chat_id)
+        if not active_mid:
+            return False
+        if not hasattr(self.client, "get_claim"):
+            return False
+        try:
+            st, data = self.client.get_claim(active_mid)
+            if st == 200 and isinstance(data, dict):
+                cl = data.get("claim") if isinstance(data.get("claim"), dict) else data
+                if cl.get("state") in {"completed", "cancelled"}:
+                    self._release_active_chat_claim(chat_id, active_mid)
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _release_active_chat_claim(self, chat_id: str, message_id: str | None = None) -> None:
+        cur = self._active_chat_claim.get(chat_id)
+        if message_id is None or cur == message_id:
+            self._active_chat_claim.pop(chat_id, None)
+        if message_id:
+            self.inflight_tracker.clear(message_id)
+            self._dispatched_turns.pop(message_id, None)
+            self._chat_queued_notified.discard(message_id)
+
+    def complete_chat_turn(self, chat_id: str, *, message_id: str | None = None, now: float | None = None) -> list[str]:
+        """Release active turn for `chat_id` and drain/coalesce any queued follow-ups into one turn."""
+        self._release_active_chat_claim(chat_id, message_id)
+        queued = self.chat_queue.drain(chat_id, now=now)
+        if not queued:
+            return []
+        return self._dispatch_queued_followups(chat_id, queued)
+
+    def _dispatch_queued_followups(self, chat_id: str, queued: list[dict[str, Any]]) -> list[str]:
+        if len(queued) == 1:
+            return [self.process_event(queued[0])]
+        anchor = queued[-1]
+        anchor_mid = str(anchor.get("message_id") or "")
+        superseded_mids: list[str] = []
+        followup_items: list[dict[str, Any]] = []
+        for idx, qev in enumerate(queued):
+            qmid = str(qev.get("message_id") or "")
+            qraw_msg = (((qev.get("raw") or {}).get("event") or {}).get("message") or {})
+            parent_id = qev.get("parent_id") or qraw_msg.get("parent_id")
+            followup_items.append({
+                "message_id": qmid,
+                "parent_id": parent_id,
+                "text": extract_event_text(qev),
+            })
+            if idx < len(queued) - 1 and qmid:
+                superseded_mids.append(qmid)
+                try:
+                    self.client.claim(
+                        message_id=qmid,
+                        decision="silent",
+                        owner=self.owner_label,
+                        reason=f"followup_coalesced_into:{anchor_mid}",
+                    )
+                except Exception as exc:
+                    logger.debug("queued followup silent claim skipped for %s: %s", qmid, exc)
+        lines = [f"{i + 1}. {it['text']}" for i, it in enumerate(followup_items) if it["text"]]
+        summary = "上一轮处理期间收到以下多条追问（请合并回复一次）：\n" + "\n".join(lines)
+        outcome = self.process_event(
+            anchor,
+            coalesced_backfill={
+                "count": len(queued),
+                "source": "chat_serial_queue",
+                "superseded_message_ids": superseded_mids,
+                "anchor_message_id": anchor_mid,
+                "items": followup_items,
+                "summary": summary,
+            },
+        )
+        return ["followup_coalesced"] * (len(queued) - 1) + [outcome]
 
     def process_event(
         self,
@@ -1045,6 +1190,7 @@ class BridgeHostRuntime:
                             return "trust_checkin_learned"
             if stype == "user" and soid in self.owners:
                 if ev.get("chat_type") == "group" and mid and is_group_trust_all_command(ev):
+                    self._try_react(mid, "OK")
                     self._trust_windows[chat_id] = (mid, time.monotonic() + DEFAULT_TRUST_WINDOW_SECONDS)
                     self.client.send(
                         chat_id=chat_id,
@@ -1245,6 +1391,23 @@ class BridgeHostRuntime:
             return "status"
 
         if act == "stop" and chat_id:
+            dropped_queued = self.chat_queue.clear(chat_id)
+            for qev in dropped_queued:
+                qmid = str(qev.get("message_id") or "")
+                if qmid:
+                    try:
+                        self.client.claim(
+                            message_id=qmid,
+                            decision="silent",
+                            owner=self.owner_label,
+                            reason="cancelled_by_human_stop",
+                        )
+                    except Exception:
+                        pass
+            active_mid = self._active_chat_claim.pop(chat_id, None)
+            if active_mid:
+                self.inflight_tracker.clear(active_mid)
+                self._dispatched_turns.pop(active_mid, None)
             _, cancel_res = self.client.cancel_claims(chat_id=chat_id, owner=self.owner_label, reason="human_stop")
             cnt = int((cancel_res or {}).get("cancelled_count") or 0)
             done = (
@@ -1339,10 +1502,50 @@ class BridgeHostRuntime:
                     rt_res = self._start_roundtable_proposal(ev, rt_topic)
                     if rt_res is not None:
                         return rt_res
+            # Per-chat single-flight queue: if this chat already has an active open turn,
+            # queue follow-ups cleanly instead of spawning competing stale claims (cross-chat stays parallel).
+            if self._is_chat_busy(chat_id):
+                ok_q, qlen = self.chat_queue.enqueue(chat_id, ev)
+                if not ok_q:
+                    try:
+                        self.client.claim(
+                            message_id=mid,
+                            decision="silent",
+                            owner=self.owner_label,
+                            reason="chat_queue_overflow",
+                        )
+                    except Exception:
+                        pass
+                    self.client.send(
+                        chat_id=chat_id,
+                        text=f"当前会话待处理追问已达队列上限（{self.chat_queue.max_pending} 条），请等当前任务完成后再发，或发送「停止」取消。",
+                        reply_to_message_id=mid,
+                        idempotency_key=f"queue-overflow:{mid}",
+                        owner=self.owner_label,
+                    )
+                    return "queue_overflow"
+                if verdict.get("should_react_ok"):
+                    self._try_react(mid, "OK")
+                active_mid = self._active_chat_claim.get(chat_id) or ""
+                if active_mid and active_mid not in self._chat_queued_notified:
+                    self._chat_queued_notified.add(active_mid)
+                    try:
+                        self.client.send(
+                            chat_id=chat_id,
+                            text="上一条还在处理中，这条追问已排在后面，处理完后会自动合并回复。（无需回复）",
+                            reply_to_message_id=mid,
+                            idempotency_key=f"queued-notice:{active_mid}",
+                            owner=self.owner_label,
+                        )
+                    except Exception as exc:
+                        logger.debug("queued notice skipped: %s", exc)
+                return "queued"
+
             # Single-channel default: unless `on_fast_turn` was explicitly opted in, route ALL
-            # accepted turns to `on_turn` (with claim decision `escalated` so 180s watchdog covers it).
+            # accepted turns to `on_turn` (with claim decision `escalated` so watchdog covers it).
             dual_path_enabled = callable(self.on_fast_turn)
             initial_decision = str(verdict.get("claim_decision") or "escalated") if dual_path_enabled else "escalated"
+            claim_ts = self._clock()
             c_code, _ = self.client.claim(
                 message_id=mid,
                 decision=initial_decision,
@@ -1381,9 +1584,38 @@ class BridgeHostRuntime:
             })
 
             if not dual_path_enabled:
+                dispatch_ts = self._clock()
+                self.inflight_tracker.mark_dispatched(
+                    mid,
+                    chat_id=chat_id,
+                    chat_type=str(ev.get("chat_type") or "p2p"),
+                    attempt=1,
+                    now=dispatch_ts,
+                )
+                self._merge_timings(
+                    mid,
+                    {
+                        "event_at": ev.get("received_at"),
+                        "claim_at": claim_ts,
+                        "dispatch_at": dispatch_ts,
+                    },
+                )
+                self._dispatched_turns[mid] = (ev, verdict, turn_ctx)
+                if self.enable_chat_serial_queue and chat_id:
+                    self._active_chat_claim[chat_id] = mid
                 self.on_turn(self.client, ev, verdict, turn_ctx)
                 if self.auto_done:
                     self._try_react(mid, "DONE")
+                # If on_turn finished synchronously (claim already completed/cancelled), release slot immediately.
+                if self.enable_chat_serial_queue and chat_id and hasattr(self.client, "get_claim"):
+                    try:
+                        gst, gdata = self.client.get_claim(mid)
+                        if gst == 200 and isinstance(gdata, dict):
+                            gcl = gdata.get("claim") if isinstance(gdata.get("claim"), dict) else gdata
+                            if gcl.get("state") in {"completed", "cancelled"}:
+                                self.complete_chat_turn(chat_id, message_id=mid)
+                    except Exception:
+                        pass
                 return "accept"
 
             route = initial_decision
@@ -1418,7 +1650,7 @@ class BridgeHostRuntime:
         return act
 
     def run_watchdog_once(self, *, now: float | None = None) -> None:
-        ts = time.time() if now is None else float(now)
+        ts = self._clock() if now is None else float(now)
         self._write_heartbeat(clean_shutdown=False, now=ts)
         now_mono = time.monotonic()
         for cid, win in list(self._trust_windows.items()):
@@ -1429,12 +1661,119 @@ class BridgeHostRuntime:
             if now_mono - self._last_trust_sweep.get(cid, 0.0) >= 8.0:
                 self._last_trust_sweep[cid] = now_mono
                 self.sweep_trust_window(cid)
-        sc, sd = self.client.list_claims(state="open", decision="escalated", stale_seconds=180)
+        # Reconcile active per-chat claims: if completed/cancelled on Bridge, drain queued follow-ups.
+        if self.enable_chat_serial_queue and hasattr(self.client, "get_claim"):
+            for cid, active_mid in list(self._active_chat_claim.items()):
+                try:
+                    gst, gdata = self.client.get_claim(active_mid)
+                    if gst == 200 and isinstance(gdata, dict):
+                        gcl = gdata.get("claim") if isinstance(gdata.get("claim"), dict) else gdata
+                        if gcl.get("state") in {"completed", "cancelled"}:
+                            self.complete_chat_turn(cid, message_id=active_mid, now=ts)
+                except Exception:
+                    pass
+
+        # Tiered watchdog for `open/escalated` claims ONLY (NEVER touches `waiting` claims!).
+        sc, sd = self.client.list_claims(state="open", decision="escalated")
         if sc == 200:
             for cl in sd.get("claims") or []:
-                cmid = cl["message_id"]
-                if not (self.inflight_dir / f"{cmid}.json").exists():
-                    logger.warning("stale escalated claim detected (no inflight worker): %s", cmid)
+                cmid = str(cl.get("message_id") or "")
+                if not cmid:
+                    continue
+                created_at = cl.get("created_at")
+                age = max(0.0, ts - float(created_at)) if isinstance(created_at, (int, float)) else 0.0
+                extra = cl.get("extra") if isinstance(cl.get("extra"), dict) else {}
+                origin_chat = str(extra.get("chat_id") or "").strip()
+                origin_chat_type = str(extra.get("chat_type") or "").strip()
+
+                ev_info = self.inflight_tracker.evaluate(
+                    cmid,
+                    now=ts,
+                    redispatch_seconds=self.stale_redispatch_seconds,
+                    heartbeat_timeout=self.worker_heartbeat_timeout_seconds,
+                )
+
+                # Tier 1: Auto-redispatch (default 45s unstarted OR 60s heartbeat timeout), capped at max_redispatch_attempts.
+                should_redispatch = (
+                    ev_info["needs_redispatch"]
+                    and (
+                        ev_info["reason"] == "worker_heartbeat_timeout"
+                        or age >= self.stale_redispatch_seconds
+                    )
+                    and int(ev_info["attempt"]) < self.max_redispatch_attempts
+                )
+                if should_redispatch:
+                    next_attempt = int(ev_info["attempt"]) + 1
+                    self.inflight_tracker.mark_dispatched(
+                        cmid,
+                        chat_id=origin_chat,
+                        chat_type=origin_chat_type or "p2p",
+                        attempt=next_attempt,
+                        now=ts,
+                        meta={"redispatch_reason": ev_info["reason"]},
+                    )
+                    logger.warning(
+                        "auto-redispatching stale claim mid=%s attempt=%s/%s reason=%s",
+                        cmid, next_attempt, self.max_redispatch_attempts, ev_info["reason"],
+                    )
+                    if callable(self.on_stale_claim):
+                        try:
+                            self.on_stale_claim(cl, "redispatch", ev_info)
+                        except Exception as exc:
+                            logger.warning("on_stale_claim(redispatch) failed for %s: %s", cmid, exc)
+                    elif cmid in self._dispatched_turns:
+                        try:
+                            self.on_turn(self.client, *self._dispatched_turns[cmid])
+                        except Exception as exc:
+                            logger.warning("default auto-redispatch failed for %s: %s", cmid, exc)
+
+                # Tier 2: 90s progress notice strictly in originating chat (origin-return, idempotent, no claim completion).
+                if age >= self.escalated_notice_seconds and cmid not in self._escalated_notified and origin_chat:
+                    self._escalated_notified.add(cmid)
+                    wait_sec = int(age)
+                    try:
+                        self.client.send(
+                            chat_id=origin_chat,
+                            text=f"这条消息还在排队/处理中（已等待约 {wait_sec} 秒），请不用重复发；如需取消直接回「停止」即可。（无需回复）",
+                            reply_to_message_id=cmid,
+                            idempotency_key=f"escalated-progress:{cmid}",
+                            owner=self.owner_label,
+                        )
+                    except Exception as exc:
+                        logger.debug("escalated progress notice skipped for %s: %s", cmid, exc)
+
+                # Tier 3: 180s stale alert (deduped if origin_chat IS already the owner DM and 90s notice was sent).
+                if age >= self.stale_alert_seconds and cmid not in self._stale_alerted:
+                    self._stale_alerted.add(cmid)
+                    self.inflight_tracker.mark_stalled(cmid, reason=ev_info["reason"] or "stale_timeout", now=ts)
+                    logger.warning("stale escalated claim alert mid=%s age=%ss reason=%s", cmid, int(age), ev_info["reason"])
+                    if callable(self.on_stale_claim):
+                        try:
+                            self.on_stale_claim(cl, "alert", ev_info)
+                        except Exception as exc:
+                            logger.warning("on_stale_claim(alert) failed for %s: %s", cmid, exc)
+                    origin_is_owner_dm = (
+                        origin_chat_type == "p2p"
+                        or (bool(self.owner_dm_chat_id) and origin_chat == self.owner_dm_chat_id)
+                    )
+                    if not (origin_is_owner_dm and cmid in self._escalated_notified):
+                        dm_target = self.owner_dm_chat_id or (sorted(self.owners)[0] if self.owners else "")
+                        dm_id_type = "chat_id" if self.owner_dm_chat_id else "open_id"
+                        if dm_target:
+                            try:
+                                self.client.send(
+                                    chat_id=dm_target,
+                                    text=(
+                                        f"告警：{self.name} 有一条已接单消息滞留超过 {int(age)} 秒仍未回复"
+                                        f"（会话：{origin_chat or '未知'}，消息：{cmid}，原因：{ev_info['reason'] or 'worker_stalled'}），"
+                                        "请检查本机 worker 唤醒通道。"
+                                    ),
+                                    receive_id_type=dm_id_type,
+                                    idempotency_key=f"stale-alert:{cmid}",
+                                    owner=self.owner_label,
+                                )
+                            except Exception as exc:
+                                logger.warning("stale alert owner DM failed mid=%s err=%s", cmid, exc)
         if self.enable_waiting_notice:
             ac, ad = self.client.list_claims(state="waiting")
             if ac == 200:
@@ -1550,7 +1889,7 @@ class BridgeHostRuntime:
         try:
             while not stopping:
                 try:
-                    status, page = self.client.events(since_id=self.last_seq, limit=50, wait_seconds=25.0)
+                    status, page = self.client.events(since_id=self.last_seq, limit=50, wait_seconds=15.0)
                 except Exception as exc:
                     logger.warning("long-poll error: %s (retrying in 3s)", exc)
                     time.sleep(3.0)
@@ -1569,7 +1908,7 @@ class BridgeHostRuntime:
                     save_last_seq(self.seq_file, self.last_seq)
 
                 now = time.monotonic()
-                if now - last_watchdog_at >= 60.0:
+                if now - last_watchdog_at >= 15.0:
                     last_watchdog_at = now
                     self.run_watchdog_once()
         finally:

@@ -71,7 +71,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.9"
+BRIDGE_VERSION = "0.2.10"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -537,6 +537,17 @@ class BridgeStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_bridge_reactions_created
                     ON bridge_reactions(created_at);
+
+                CREATE TABLE IF NOT EXISTS bridge_reaction_errors (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL,
+                    emoji_type TEXT NOT NULL,
+                    error_code TEXT,
+                    error_msg TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_bridge_reaction_errors_created
+                    ON bridge_reaction_errors(created_at);
 
                 CREATE TABLE IF NOT EXISTS bridge_sends (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1285,6 +1296,83 @@ class BridgeStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
+    def merge_claim_extra(
+        self,
+        message_id: str,
+        extra_patch: dict[str, Any],
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Merge keys into `bridge_claims.extra_json` without overwriting existing keys.
+
+        Nested `timings` dicts are merged key-by-key and stamped with `schema_version = 1`.
+        """
+        from .host_reliability import TIMINGS_SCHEMA_VERSION
+
+        mid = validate_path_token(message_id, field_name="message_id")
+        if not isinstance(extra_patch, dict):
+            raise ValueError("extra must be a JSON object")
+        ts = self._clock() if now is None else float(now)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                if existing is None:
+                    self._conn.execute("COMMIT")
+                    return None
+                cur_extra = json.loads(existing["extra_json"] or "{}")
+                if not isinstance(cur_extra, dict):
+                    cur_extra = {}
+                for k, v in extra_patch.items():
+                    if k == "timings" and isinstance(v, dict):
+                        cur_t = cur_extra.get("timings") if isinstance(cur_extra.get("timings"), dict) else {}
+                        merged_t = dict(cur_t)
+                        for tk, tv in v.items():
+                            if tv is not None:
+                                merged_t[tk] = tv
+                        merged_t["schema_version"] = int(merged_t.get("schema_version") or TIMINGS_SCHEMA_VERSION)
+                        cur_extra["timings"] = merged_t
+                    else:
+                        cur_extra[k] = v
+                extra_json = json.dumps(cur_extra, ensure_ascii=False)
+                if len(extra_json.encode("utf-8")) > MAX_EXTRA_BYTES:
+                    raise ValueError(f"claim extra exceeds {MAX_EXTRA_BYTES} bytes")
+                self._conn.execute(
+                    "UPDATE bridge_claims SET extra_json = ?, updated_at = ? WHERE message_id = ?",
+                    (extra_json, ts, mid),
+                )
+                row = self._conn.execute(
+                    "SELECT * FROM bridge_claims WHERE message_id = ?",
+                    (mid,),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return self._row_to_claim(row)
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def record_reaction_error(
+        self,
+        message_id: str,
+        emoji_type: str,
+        *,
+        error_code: Any = None,
+        error_msg: str,
+        now: float | None = None,
+    ) -> None:
+        ts = self._clock() if now is None else float(now)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bridge_reaction_errors (message_id, emoji_type, error_code, error_msg, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (str(message_id), str(emoji_type), str(error_code) if error_code is not None else None, str(error_msg)[:500], ts),
+            )
+
     def complete_claim(
         self,
         message_id: str,
@@ -1641,6 +1729,10 @@ class BridgeStore:
                 "SELECT message_id, emoji_type, created_at FROM bridge_reactions WHERE created_at >= ? ORDER BY created_at ASC",
                 (cutoff,),
             ).fetchall()
+            rx_err_rows = self._conn.execute(
+                "SELECT message_id, emoji_type, error_code, error_msg, created_at FROM bridge_reaction_errors WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
+                (cutoff, capped_limit),
+            ).fetchall()
             send_rows = self._conn.execute(
                 "SELECT * FROM bridge_sends WHERE created_at >= ? ORDER BY id DESC LIMIT ?",
                 (cutoff, capped_limit),
@@ -1718,15 +1810,48 @@ class BridgeStore:
             for r in send_rows
         ]
 
+        from .host_reliability import compute_stage_latency_stats
+
+        events_by_mid = {str(ev["message_id"]): ev for ev in events if ev.get("message_id")}
+        timing_samples: list[dict[str, Any]] = []
+        for cl in claims:
+            if cl.get("decision") in {"silent", "blocked"}:
+                continue
+            mid = str(cl.get("message_id") or "")
+            ev = events_by_mid.get(mid)
+            extra = cl.get("extra") if isinstance(cl.get("extra"), dict) else {}
+            t_obj = extra.get("timings") if isinstance(extra.get("timings"), dict) else {}
+            timing_samples.append({
+                "event_at": t_obj.get("event_at") if t_obj.get("event_at") is not None else (ev.get("received_at") if ev else None),
+                "claim_at": t_obj.get("claim_at") if t_obj.get("claim_at") is not None else cl.get("created_at"),
+                "dispatch_at": t_obj.get("dispatch_at"),
+                "worker_start_at": t_obj.get("worker_start_at"),
+                "send_at": t_obj.get("send_at") if t_obj.get("send_at") is not None else cl.get("completed_at"),
+            })
+        stage_latencies = compute_stage_latency_stats(timing_samples)
+        reaction_failures = [
+            {
+                "message_id": r["message_id"],
+                "emoji_type": r["emoji_type"],
+                "error_code": r["error_code"],
+                "error_msg": r["error_msg"],
+                "created_at": float(r["created_at"]),
+            }
+            for r in rx_err_rows
+        ]
+
         return {
             "ok": True,
             "window_minutes": window_min,
             "events_count": len(events),
             "claims_count": len(claims),
             "reactions_count": len(rx_rows),
+            "reaction_failures_count": len(reaction_failures),
+            "reaction_failures": reaction_failures,
             "sends_count": len(recent_sends),
             "claims_by_state": claims_by_state,
             "claims_by_decision": claims_by_decision,
+            "stage_latencies": stage_latencies,
             "relay_budgets": relay_budgets,
             "recent_items": recent_items,
             "recent_sends": recent_sends,
@@ -3068,7 +3193,14 @@ class BridgeService:
                 "reaction_id": cached.get("reaction_id"),
                 "deduped": True,
             }
-        res = self.api.add_reaction(mid, emoji)
+        try:
+            res = self.api.add_reaction(mid, emoji)
+        except BridgeFeishuError as exc:
+            self.store.record_reaction_error(mid, emoji, error_code=exc.code, error_msg=exc.msg)
+            raise
+        except Exception as exc:
+            self.store.record_reaction_error(mid, emoji, error_msg=str(exc))
+            raise
         self.store.record_reaction(mid, emoji, reaction_id=res.get("reaction_id"))
         return 200, {
             "ok": True,
@@ -3491,6 +3623,14 @@ class _BridgeRequestHandler(BaseHTTPRequestHandler):
                         extra=body.get("extra"),
                     )
                     self._send_json(status, res)
+                    return
+                if len(parts) == 3 and parts[2] == "extra":
+                    patch = body.get("extra") if isinstance(body.get("extra"), dict) else body
+                    updated = svc.store.merge_claim_extra(parts[1], patch)
+                    if updated is None:
+                        self._send_json(404, {"ok": False, "error": "claim_not_found"})
+                        return
+                    self._send_json(200, {"ok": True, "claim": updated})
                     return
 
             if path == "/send":
