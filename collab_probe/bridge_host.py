@@ -1698,7 +1698,7 @@ class BridgeHostRuntime:
                     heartbeat_timeout=self.worker_heartbeat_timeout_seconds,
                 )
 
-                # Tier 1: Auto-redispatch (default 45s unstarted OR 60s heartbeat timeout), capped at max_redispatch_attempts.
+                # Tier 1: Auto-redispatch (default 120s unstarted OR 60s heartbeat timeout), capped at max_redispatch_attempts.
                 redispatch_count = int(ev_info.get("redispatch_count", max(0, int(ev_info.get("attempt", 1)) - 1)))
                 should_redispatch = (
                     ev_info["needs_redispatch"]
@@ -1723,7 +1723,13 @@ class BridgeHostRuntime:
                             "redispatch_count": next_redispatch_count,
                         },
                     )
-                    self._merge_timings(cmid, {"dispatch_at": ts})
+                    self._merge_timings(
+                        cmid,
+                        {
+                            "last_redispatch_at": ts,
+                            "redispatch_count": next_redispatch_count,
+                        },
+                    )
                     callback_info = {
                         **ev_info,
                         "attempt": next_attempt,
@@ -1750,7 +1756,7 @@ class BridgeHostRuntime:
                         except Exception as exc:
                             logger.warning("default auto-redispatch failed for %s: %s", cmid, exc)
 
-                # Tier 2: 90s progress notice strictly in originating chat (origin-return, idempotent, no claim completion).
+                # Tier 2: 30s (default) progress notice strictly in originating chat (origin-return, idempotent, no claim completion).
                 if age >= self.escalated_notice_seconds and cmid not in self._escalated_notified and origin_chat:
                     self._escalated_notified.add(cmid)
                     wait_sec = int(age)

@@ -452,3 +452,49 @@ def test_host_dedup_must_allow_redispatch_wake_and_single_formal_reply(tmp_path:
     assert len(formal_replies) == 1
     assert store.get_claim("om_wake_1")["state"] == "completed"
     store.close()
+
+
+def test_v02102_defaults_and_redispatch_preserves_first_dispatch_at(tmp_path: Path):
+    """v0.2.10.2: default progress notice 30s, redispatch 120s (max 1), and redispatch preserves first dispatch_at."""
+    now = [1000.0]
+    store = BridgeStore(tmp_path / "bridge.db", clock=lambda: now[0])
+    client = _InMemoryBridgeClient(store)
+    dispatches: list[str] = []
+
+    rt = BridgeHostRuntime(
+        name="Shiyu",
+        client=client,
+        host_state_dir=tmp_path / "host",
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: dispatches.append(ev["message_id"]),
+        clock=lambda: now[0],
+    )
+    assert rt.escalated_notice_seconds == 30.0
+    assert rt.stale_redispatch_seconds == 120.0
+    assert rt.max_redispatch_attempts == 1
+
+    assert rt.process_event(_make_ev(1, "om_def_1", "测试默认值", chat_id="oc_group1", chat_type="group")) == "accept"
+    assert len(dispatches) == 1
+    first_dispatch_at = store.get_claim("om_def_1")["extra"]["timings"]["dispatch_at"]
+    assert first_dispatch_at == 1000.0
+
+    # At t+35s -> 30s progress notice fires, NO redispatch yet (< 120s)
+    now[0] = 1035.0
+    rt.run_watchdog_once(now=now[0])
+    assert len(dispatches) == 1
+    assert any(s.get("idempotency_key") == "escalated-progress:om_def_1" for s in client.sent)
+
+    # At t+125s -> 1st (and only) redispatch fires; dispatch_at preserved, last_redispatch_at recorded
+    now[0] = 1125.0
+    rt.run_watchdog_once(now=now[0])
+    assert len(dispatches) == 2
+    timings = store.get_claim("om_def_1")["extra"]["timings"]
+    assert timings["dispatch_at"] == first_dispatch_at
+    assert timings["last_redispatch_at"] == 1125.0
+    assert timings["redispatch_count"] == 1
+
+    # At t+250s -> capped at max_redispatch_attempts=1, NO 2nd redispatch
+    now[0] = 1250.0
+    rt.run_watchdog_once(now=now[0])
+    assert len(dispatches) == 2
+    store.close()

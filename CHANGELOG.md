@@ -4,6 +4,16 @@
 
 ---
 
+## v0.2.10.2
+
+- **Bridge 自主宿主防排队雪崩与更快进度提示（`host_reliability.py` + `bridge_host.py`）**：
+  - **进度提示阈值提前**：`DEFAULT_PROGRESS_NOTICE_SECONDS` / `escalated_notice_seconds` 默认值由 `90s` 调整为 **`30s`**，正常消息（~18s）不打扰，一旦发生平台排队超过 30 秒立即在原会话告知进度。
+  - **防串行队列重派雪崩**：`DEFAULT_REDISPATCH_SECONDS` / `stale_redispatch_seconds` 默认值由 `45s` 调整为 **`120s`**，`DEFAULT_MAX_REDISPATCH_ATTEMPTS` / `max_redispatch_attempts` 默认值由 `2` 调整为 **`1`**，避免平台正常排队期间盲目重派向同一串行会话灌入冗余 worker。
+  - **保留首次派发时间**：重派时不再覆盖 `claim.extra.timings.dispatch_at`，改为记录 `last_redispatch_at` 与 `redispatch_count`，保证 4 段延迟审计真实反映首次派发到 worker 启动的总耗时。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.10.1
 
 - **Bridge 自主宿主重派计数修正与进度提示可观测性增强（`host_reliability.py` + `bridge_host.py` + `bridge.py`）**：
