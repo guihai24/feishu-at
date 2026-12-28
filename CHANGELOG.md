@@ -4,6 +4,16 @@
 
 ---
 
+## v0.2.10.1
+
+- **Bridge 自主宿主重派计数修正与进度提示可观测性增强（`host_reliability.py` + `bridge_host.py` + `bridge.py`）**：
+  - **重派计数 off-by-one 修正**：`InflightTracker.evaluate()` 新增 `redispatch_count = max(0, attempt - 1)`，`BridgeHostRuntime.run_watchdog_once()` 改为按 `redispatch_count < max_redispatch_attempts` 判断，使 `max_redispatch_attempts=2` 真正提供 **2 次重派机会**（首次派发 `attempt=1` → 第 1 次重派 `redispatch=1/2 remaining=1` → 第 2 次重派 `redispatch=2/2 remaining=0`）；重派时同步刷新 `extra.timings.dispatch_at`。
+  - **90 秒进度提示可观测性**：`escalated-progress` 与 `waiting-notice` 发送成功记录 `INFO` 日志并写入 `claim.extra.progress_notice`（不完成 claim），失败（HTTP >= 400 或异常）提升为 `WARNING` 日志并记录失败原因；`GET /audit` 新增 `progress_notices`（`sent_count` / `failed_count` / `failures`）及 `recent_items[].progress_notice_sent`，避免仅看 `sent_count`（只计正式回复）产生“进度提示未发”误判。
+  - **宿主重派与唤醒去重联动说明**：在 `docs/ONBOARDING.md` Step 4.1 第 3.8 项补充宿主侧 `on_turn` 重派须覆盖/刷新事件文件 `mtime` 且唤醒去重 hook 须感知 `mtime` 变化，并补齐离线回归单测。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.10
 
 - **Bridge 自主宿主高可用与防滞留（[collab_probe/host_reliability.py](collab_probe/host_reliability.py) + `bridge_host.py` + `bridge.py`）**：

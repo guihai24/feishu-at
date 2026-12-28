@@ -230,6 +230,7 @@ class InflightTracker:
                 "needs_redispatch": True,
                 "reason": "no_inflight_record",
                 "attempt": 0,
+                "redispatch_count": 0,
                 "record": None,
             }
 
@@ -239,6 +240,7 @@ class InflightTracker:
             attempt = int(attempt)
         except (TypeError, ValueError):
             attempt = 1
+        redispatch_count = max(0, attempt - 1)
 
         if state == "dispatched":
             dispatched_at = _valid_number(record.get("dispatched_at"))
@@ -248,6 +250,7 @@ class InflightTracker:
                     "needs_redispatch": True,
                     "reason": "worker_start_timeout",
                     "attempt": attempt,
+                    "redispatch_count": redispatch_count,
                     "record": record,
                 }
             return {
@@ -255,6 +258,7 @@ class InflightTracker:
                 "needs_redispatch": False,
                 "reason": "",
                 "attempt": attempt,
+                "redispatch_count": redispatch_count,
                 "record": record,
             }
 
@@ -268,6 +272,7 @@ class InflightTracker:
                     "needs_redispatch": True,
                     "reason": "worker_heartbeat_timeout",
                     "attempt": attempt,
+                    "redispatch_count": redispatch_count,
                     "record": record,
                 }
             return {
@@ -275,6 +280,7 @@ class InflightTracker:
                 "needs_redispatch": False,
                 "reason": "",
                 "attempt": attempt,
+                "redispatch_count": redispatch_count,
                 "record": record,
             }
 
@@ -285,6 +291,7 @@ class InflightTracker:
                 "needs_redispatch": True,
                 "reason": reason,
                 "attempt": attempt,
+                "redispatch_count": redispatch_count,
                 "record": record,
             }
 
@@ -293,6 +300,7 @@ class InflightTracker:
             "needs_redispatch": False,
             "reason": "",
             "attempt": attempt,
+            "redispatch_count": redispatch_count,
             "record": record,
         }
 

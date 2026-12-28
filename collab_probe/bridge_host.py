@@ -990,14 +990,19 @@ class BridgeHostRuntime:
             logger.warning("reaction error mid=%s emoji=%s err=%s", message_id, emoji_type, exc)
             return False
 
+    def _merge_claim_extra(self, message_id: str, extra_patch: dict[str, Any]) -> None:
+        if not message_id or not hasattr(self.client, "merge_claim_extra"):
+            return
+        try:
+            self.client.merge_claim_extra(message_id, extra_patch)
+        except Exception as exc:
+            logger.debug("merge_claim_extra skipped mid=%s err=%s", message_id, exc)
+
     def _merge_timings(self, message_id: str, timings_patch: dict[str, Any]) -> None:
         if not message_id or not hasattr(self.client, "merge_claim_extra"):
             return
         payload = {"schema_version": TIMINGS_SCHEMA_VERSION, **timings_patch}
-        try:
-            self.client.merge_claim_extra(message_id, {"timings": payload})
-        except Exception as exc:
-            logger.debug("merge_claim_extra timings skipped mid=%s err=%s", message_id, exc)
+        self._merge_claim_extra(message_id, {"timings": payload})
 
     def ack_worker_start(self, message_id: str, *, worker_id: str = "", now: float | None = None) -> dict[str, Any] | None:
         ts = self._clock() if now is None else float(now)
@@ -1694,31 +1699,49 @@ class BridgeHostRuntime:
                 )
 
                 # Tier 1: Auto-redispatch (default 45s unstarted OR 60s heartbeat timeout), capped at max_redispatch_attempts.
+                redispatch_count = int(ev_info.get("redispatch_count", max(0, int(ev_info.get("attempt", 1)) - 1)))
                 should_redispatch = (
                     ev_info["needs_redispatch"]
                     and (
                         ev_info["reason"] == "worker_heartbeat_timeout"
                         or age >= self.stale_redispatch_seconds
                     )
-                    and int(ev_info["attempt"]) < self.max_redispatch_attempts
+                    and redispatch_count < self.max_redispatch_attempts
                 )
                 if should_redispatch:
-                    next_attempt = int(ev_info["attempt"]) + 1
+                    next_attempt = max(1, int(ev_info.get("attempt", 1))) + 1
+                    next_redispatch_count = redispatch_count + 1
+                    remaining_redispatches = max(0, self.max_redispatch_attempts - next_redispatch_count)
                     self.inflight_tracker.mark_dispatched(
                         cmid,
                         chat_id=origin_chat,
                         chat_type=origin_chat_type or "p2p",
                         attempt=next_attempt,
                         now=ts,
-                        meta={"redispatch_reason": ev_info["reason"]},
+                        meta={
+                            "redispatch_reason": ev_info["reason"],
+                            "redispatch_count": next_redispatch_count,
+                        },
                     )
+                    self._merge_timings(cmid, {"dispatch_at": ts})
+                    callback_info = {
+                        **ev_info,
+                        "attempt": next_attempt,
+                        "redispatch_count": next_redispatch_count,
+                        "remaining_redispatches": remaining_redispatches,
+                    }
                     logger.warning(
-                        "auto-redispatching stale claim mid=%s attempt=%s/%s reason=%s",
-                        cmid, next_attempt, self.max_redispatch_attempts, ev_info["reason"],
+                        "auto-redispatching stale claim mid=%s redispatch=%s/%s remaining=%s attempt=%s reason=%s",
+                        cmid,
+                        next_redispatch_count,
+                        self.max_redispatch_attempts,
+                        remaining_redispatches,
+                        next_attempt,
+                        ev_info["reason"],
                     )
                     if callable(self.on_stale_claim):
                         try:
-                            self.on_stale_claim(cl, "redispatch", ev_info)
+                            self.on_stale_claim(cl, "redispatch", callback_info)
                         except Exception as exc:
                             logger.warning("on_stale_claim(redispatch) failed for %s: %s", cmid, exc)
                     elif cmid in self._dispatched_turns:
@@ -1732,15 +1755,74 @@ class BridgeHostRuntime:
                     self._escalated_notified.add(cmid)
                     wait_sec = int(age)
                     try:
-                        self.client.send(
+                        send_res = self.client.send(
                             chat_id=origin_chat,
                             text=f"这条消息还在排队/处理中（已等待约 {wait_sec} 秒），请不用重复发；如需取消直接回「停止」即可。（无需回复）",
                             reply_to_message_id=cmid,
                             idempotency_key=f"escalated-progress:{cmid}",
                             owner=self.owner_label,
                         )
+                        send_st, send_data = (
+                            send_res if isinstance(send_res, tuple) and len(send_res) == 2 else (200, send_res)
+                        )
+                        if int(send_st) < 400 and (not isinstance(send_data, dict) or send_data.get("ok", True) is not False):
+                            logger.info(
+                                "escalated progress notice sent mid=%s chat_id=%s wait_sec=%s",
+                                cmid, origin_chat, wait_sec,
+                            )
+                            self._merge_claim_extra(
+                                cmid,
+                                {
+                                    "progress_notice": {
+                                        "sent": True,
+                                        "kind": "escalated",
+                                        "sent_at": ts,
+                                        "wait_sec": wait_sec,
+                                        "chat_id": origin_chat,
+                                        "message_ids": list(send_data.get("message_ids") or [])
+                                        if isinstance(send_data, dict)
+                                        else [],
+                                    }
+                                },
+                            )
+                        else:
+                            err_msg = f"HTTP {send_st}: {send_data}"[:300]
+                            logger.warning(
+                                "escalated progress notice failed mid=%s chat_id=%s err=%s",
+                                cmid, origin_chat, err_msg,
+                            )
+                            self._merge_claim_extra(
+                                cmid,
+                                {
+                                    "progress_notice": {
+                                        "sent": False,
+                                        "kind": "escalated",
+                                        "failed_at": ts,
+                                        "wait_sec": wait_sec,
+                                        "chat_id": origin_chat,
+                                        "error": err_msg,
+                                    }
+                                },
+                            )
                     except Exception as exc:
-                        logger.debug("escalated progress notice skipped for %s: %s", cmid, exc)
+                        err_msg = str(exc)[:300]
+                        logger.warning(
+                            "escalated progress notice error mid=%s chat_id=%s err=%s",
+                            cmid, origin_chat, err_msg,
+                        )
+                        self._merge_claim_extra(
+                            cmid,
+                            {
+                                "progress_notice": {
+                                    "sent": False,
+                                    "kind": "escalated",
+                                    "failed_at": ts,
+                                    "wait_sec": wait_sec,
+                                    "chat_id": origin_chat,
+                                    "error": err_msg,
+                                }
+                            },
+                        )
 
                 # Tier 3: 180s stale alert (deduped if origin_chat IS already the owner DM and 90s notice was sent).
                 if age >= self.stale_alert_seconds and cmid not in self._stale_alerted:
@@ -1792,15 +1874,74 @@ class BridgeHostRuntime:
                     self._waiting_notified.add(cmid)
                     wait_sec = int(ts - float(since))
                     try:
-                        self.client.send(
+                        send_res = self.client.send(
                             chat_id=origin_chat,
                             text=f"还在等同伴回复（已等待约 {wait_sec} 秒），请不用重复发；如需取消直接回「停止」即可。（无需回复）",
                             reply_to_message_id=cmid,
                             idempotency_key=f"waiting-notice:{cmid}",
                             owner=self.owner_label,
                         )
+                        send_st, send_data = (
+                            send_res if isinstance(send_res, tuple) and len(send_res) == 2 else (200, send_res)
+                        )
+                        if int(send_st) < 400 and (not isinstance(send_data, dict) or send_data.get("ok", True) is not False):
+                            logger.info(
+                                "waiting progress notice sent mid=%s chat_id=%s wait_sec=%s",
+                                cmid, origin_chat, wait_sec,
+                            )
+                            self._merge_claim_extra(
+                                cmid,
+                                {
+                                    "progress_notice": {
+                                        "sent": True,
+                                        "kind": "waiting",
+                                        "sent_at": ts,
+                                        "wait_sec": wait_sec,
+                                        "chat_id": origin_chat,
+                                        "message_ids": list(send_data.get("message_ids") or [])
+                                        if isinstance(send_data, dict)
+                                        else [],
+                                    }
+                                },
+                            )
+                        else:
+                            err_msg = f"HTTP {send_st}: {send_data}"[:300]
+                            logger.warning(
+                                "waiting progress notice failed mid=%s chat_id=%s err=%s",
+                                cmid, origin_chat, err_msg,
+                            )
+                            self._merge_claim_extra(
+                                cmid,
+                                {
+                                    "progress_notice": {
+                                        "sent": False,
+                                        "kind": "waiting",
+                                        "failed_at": ts,
+                                        "wait_sec": wait_sec,
+                                        "chat_id": origin_chat,
+                                        "error": err_msg,
+                                    }
+                                },
+                            )
                     except Exception as exc:
-                        logger.debug("waiting progress notice skipped for %s: %s", cmid, exc)
+                        err_msg = str(exc)[:300]
+                        logger.warning(
+                            "waiting progress notice error mid=%s chat_id=%s err=%s",
+                            cmid, origin_chat, err_msg,
+                        )
+                        self._merge_claim_extra(
+                            cmid,
+                            {
+                                "progress_notice": {
+                                    "sent": False,
+                                    "kind": "waiting",
+                                    "failed_at": ts,
+                                    "wait_sec": wait_sec,
+                                    "chat_id": origin_chat,
+                                    "error": err_msg,
+                                }
+                            },
+                        )
         wc, wd = self.client.list_claims(state="waiting", expired=True)
         if wc == 200:
             for cl in wd.get("claims") or []:

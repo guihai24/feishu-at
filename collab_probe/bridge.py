@@ -71,7 +71,7 @@ from .feishu_format import (
 
 logger = logging.getLogger("collab_probe.bridge")
 
-BRIDGE_VERSION = "0.2.10"
+BRIDGE_VERSION = "0.2.10.1"
 DEFAULT_RETENTION_HOURS = 24.0
 DEFAULT_STALE_SECONDS = 1800.0
 DEFAULT_MAX_DISCONNECT_SECONDS = 300.0
@@ -1772,6 +1772,7 @@ class BridgeStore:
             latency_s: float | None = None
             if cl and cl.get("completed_at") is not None and cl.get("created_at") is not None:
                 latency_s = round(max(0.0, float(cl["completed_at"]) - float(cl["created_at"])), 2)
+            pn_obj = (cl.get("extra") or {}).get("progress_notice") if cl and isinstance(cl.get("extra"), dict) else None
             recent_items.append({
                 "seq": ev["seq"],
                 "message_id": mid,
@@ -1786,6 +1787,7 @@ class BridgeStore:
                 "waiting_for": cl.get("waiting_for") if cl else None,
                 "reactions": reactions_by_mid.get(str(mid), []) if mid else [],
                 "sent_count": len(cl.get("sent_message_ids") or []) if cl else 0,
+                "progress_notice_sent": bool(isinstance(pn_obj, dict) and pn_obj.get("sent") is True),
                 "latency_seconds": latency_s,
             })
             if len(recent_items) >= capped_limit:
@@ -1814,12 +1816,26 @@ class BridgeStore:
 
         events_by_mid = {str(ev["message_id"]): ev for ev in events if ev.get("message_id")}
         timing_samples: list[dict[str, Any]] = []
+        pn_sent_count = 0
+        pn_failures: list[dict[str, Any]] = []
         for cl in claims:
+            extra = cl.get("extra") if isinstance(cl.get("extra"), dict) else {}
+            pn = extra.get("progress_notice")
+            if isinstance(pn, dict):
+                if pn.get("sent") is True:
+                    pn_sent_count += 1
+                elif pn.get("sent") is False:
+                    pn_failures.append({
+                        "message_id": cl.get("message_id"),
+                        "chat_id": pn.get("chat_id"),
+                        "kind": pn.get("kind") or "escalated",
+                        "error": pn.get("error") or "unknown",
+                        "failed_at": pn.get("failed_at"),
+                    })
             if cl.get("decision") in {"silent", "blocked"}:
                 continue
             mid = str(cl.get("message_id") or "")
             ev = events_by_mid.get(mid)
-            extra = cl.get("extra") if isinstance(cl.get("extra"), dict) else {}
             t_obj = extra.get("timings") if isinstance(extra.get("timings"), dict) else {}
             timing_samples.append({
                 "event_at": t_obj.get("event_at") if t_obj.get("event_at") is not None else (ev.get("received_at") if ev else None),
@@ -1829,6 +1845,11 @@ class BridgeStore:
                 "send_at": t_obj.get("send_at") if t_obj.get("send_at") is not None else cl.get("completed_at"),
             })
         stage_latencies = compute_stage_latency_stats(timing_samples)
+        progress_notices = {
+            "sent_count": pn_sent_count,
+            "failed_count": len(pn_failures),
+            "failures": pn_failures[:capped_limit],
+        }
         reaction_failures = [
             {
                 "message_id": r["message_id"],
@@ -1848,6 +1869,7 @@ class BridgeStore:
             "reactions_count": len(rx_rows),
             "reaction_failures_count": len(reaction_failures),
             "reaction_failures": reaction_failures,
+            "progress_notices": progress_notices,
             "sends_count": len(recent_sends),
             "claims_by_state": claims_by_state,
             "claims_by_decision": claims_by_decision,

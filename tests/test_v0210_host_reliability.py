@@ -159,27 +159,39 @@ def test_watchdog_worker_never_starts_redispatch_90s_notice_and_180s_dm_dedup(tm
     assert ("om_grp_1", "OK") in client.reactions
     assert dispatches == ["om_grp_1"]
 
-    # At t+46s -> Tier 1 redispatch fires (attempt 1 -> 2)
+    # At t+46s -> Tier 1 1st redispatch fires (redispatch 1/2, remaining 1)
     now[0] = 1046.0
     rt.run_watchdog_once(now=now[0])
-    assert ("om_grp_1", "redispatch") in stale_callbacks
+    assert sum(1 for m, s in stale_callbacks if m == "om_grp_1" and s == "redispatch") == 1
 
-    # At t+95s -> Tier 2 90s progress notice sent strictly to oc_group1 (origin-return), claim stays open, NO second redispatch (capped at 2!)
+    # At t+95s -> Tier 1 2nd redispatch fires (redispatch 2/2, remaining 0) AND Tier 2 90s progress notice sent strictly to oc_group1
     now[0] = 1095.0
     rt.run_watchdog_once(now=now[0])
-    assert sum(1 for m, s in stale_callbacks if m == "om_grp_1" and s == "redispatch") == 1
+    assert sum(1 for m, s in stale_callbacks if m == "om_grp_1" and s == "redispatch") == 2
     prog_msgs = [s for s in client.sent if str(s.get("idempotency_key") or "").startswith("escalated-progress:")]
     assert len(prog_msgs) == 1
     assert prog_msgs[0]["chat_id"] == "oc_group1"
     assert prog_msgs[0].get("origin_message_id") is None
-    assert store.get_claim("om_grp_1")["state"] == "open"
+    cl_after_prog = store.get_claim("om_grp_1")
+    assert cl_after_prog["state"] == "open"
+    assert cl_after_prog["extra"]["progress_notice"]["sent"] is True
+
+    # At t+145s -> capped at max_redispatch_attempts=2, NO 3rd redispatch!
+    now[0] = 1145.0
+    rt.run_watchdog_once(now=now[0])
+    assert sum(1 for m, s in stale_callbacks if m == "om_grp_1" and s == "redispatch") == 2
 
     # At t+185s -> Tier 3 180s alert fires AND sends owner DM (because origin was a group, NOT owner DM)
     now[0] = 1185.0
     rt.run_watchdog_once(now=now[0])
+    assert sum(1 for m, s in stale_callbacks if m == "om_grp_1" and s == "redispatch") == 2
     assert ("om_grp_1", "alert") in stale_callbacks
     alert_msgs = [s for s in client.sent if str(s.get("idempotency_key") or "").startswith("stale-alert:om_grp_1")]
     assert len(alert_msgs) == 1 and alert_msgs[0]["chat_id"] == "oc_owner_dm"
+
+    audit = store.audit_summary(now=now[0])
+    assert audit["progress_notices"]["sent_count"] == 1
+    assert audit["progress_notices"]["failed_count"] == 0
 
     # 2. Owner DM message arrives; worker never starts -> 90s notice goes to oc_owner_dm, 180s alert is DEDUPED (no second DM!)
     now[0] = 2000.0
@@ -352,4 +364,91 @@ def test_trust_all_ok_ack_reaction_error_audit_and_4stage_latency_stats(tmp_path
     ev_trust_all = _make_ev(10, "om_all_1", "@_all 互信", chat_id="oc_group1", chat_type="group", mentions_all=True)
     assert rt.process_event(ev_trust_all) == "trust_all_checkin"
     assert ("om_all_1", "OK") in client.reactions
+    store.close()
+
+
+def test_progress_notice_failure_observable_in_audit_and_warning_log(tmp_path: Path, caplog):
+    now = [1000.0]
+    store = BridgeStore(tmp_path / "bridge.db", clock=lambda: now[0])
+
+    class _FailProgressClient(_InMemoryBridgeClient):
+        def send(self, **kwargs):
+            if str(kwargs.get("idempotency_key") or "").startswith("escalated-progress:"):
+                return 500, {"ok": False, "error": "upstream_timeout"}
+            return super().send(**kwargs)
+
+    client = _FailProgressClient(store)
+    rt = BridgeHostRuntime(
+        name="Shiyu",
+        client=client,
+        host_state_dir=tmp_path / "host",
+        owner_open_ids={"ou_owner"},
+        on_turn=lambda c, ev, v, ctx: None,
+        stale_redispatch_seconds=45.0,
+        escalated_notice_seconds=90.0,
+        clock=lambda: now[0],
+    )
+    assert rt.process_event(_make_ev(1, "om_fail_pn", "任务", chat_id="oc_group1", chat_type="group")) == "accept"
+
+    now[0] = 1095.0
+    with caplog.at_level("WARNING"):
+        rt.run_watchdog_once(now=now[0])
+    assert any("escalated progress notice failed" in rec.message and "upstream_timeout" in rec.message for rec in caplog.records)
+
+    audit = store.audit_summary(now=now[0])
+    assert audit["progress_notices"]["sent_count"] == 0
+    assert audit["progress_notices"]["failed_count"] == 1
+    assert audit["progress_notices"]["failures"][0]["message_id"] == "om_fail_pn"
+    assert "upstream_timeout" in audit["progress_notices"]["failures"][0]["error"]
+    store.close()
+
+
+def test_host_dedup_must_allow_redispatch_wake_and_single_formal_reply(tmp_path: Path):
+    """Regression: host event-file write + wake-dedup hook must re-wake worker on redispatch and still send 1 formal reply."""
+    now = [1000.0]
+    store = BridgeStore(tmp_path / "bridge.db", clock=lambda: now[0])
+    client = _InMemoryBridgeClient(store)
+    events_dir = tmp_path / "events"
+    events_dir.mkdir(parents=True, exist_ok=True)
+    last_wake_mtime: dict[str, float] = {}
+    wake_count = [0]
+
+    def host_on_turn(c, ev, verdict, ctx):
+        mid = ev["message_id"]
+        ev_file = events_dir / f"{mid}.json"
+        # Overwrite event file on initial dispatch AND on redispatch, bumping mtime to current logical time
+        ev_file.write_text(f'{{"message_id": "{mid}", "dispatched_at": {now[0]}}}', encoding="utf-8")
+        os.utime(ev_file, (now[0], now[0]))
+        mtime = ev_file.stat().st_mtime
+        if mtime > last_wake_mtime.get(mid, -1.0):
+            last_wake_mtime[mid] = mtime
+            wake_count[0] += 1
+
+    import os
+    rt = BridgeHostRuntime(
+        name="Shiyu",
+        client=client,
+        host_state_dir=tmp_path / "host",
+        owner_open_ids={"ou_owner"},
+        on_turn=host_on_turn,
+        stale_redispatch_seconds=45.0,
+        max_redispatch_attempts=2,
+        clock=lambda: now[0],
+    )
+
+    # Initial dispatch -> wake #1 (simulate dropped wake, worker doesn't start)
+    assert rt.process_event(_make_ev(1, "om_wake_1", "检查任务", chat_id="oc_group1", chat_type="group")) == "accept"
+    assert wake_count[0] == 1
+
+    # At t+46s -> 1st redispatch rewrites event file with newer mtime -> wake #2 succeeds!
+    now[0] = 1046.0
+    rt.run_watchdog_once(now=now[0])
+    assert wake_count[0] == 2
+
+    # Worker now starts and sends formal reply (idempotent)
+    rt.ack_worker_start("om_wake_1", worker_id="w-2", now=1048.0)
+    client.send(chat_id="oc_group1", text="结果：已完成", origin_message_id="om_wake_1")
+    formal_replies = [s for s in client.sent if s.get("origin_message_id") == "om_wake_1"]
+    assert len(formal_replies) == 1
+    assert store.get_claim("om_wake_1")["state"] == "completed"
     store.close()
