@@ -91,11 +91,46 @@ def _normalize_excerpt(message_excerpt: str, max_chars: int = 140) -> str:
     return collapsed[:max_chars]
 
 
-def _display_peer_label(peer_open_id: str, peer_name: str | None = None) -> str:
+_SELF_HINT_PATTERNS = (
+    re.compile(r"原生\s*@\s*([A-Za-z0-9_\u4e00-\u9fff-]{2,24})\s*回复"),
+    re.compile(r"收到\s*([A-Za-z0-9_\u4e00-\u9fff-]{2,24})\s*的消息"),
+    re.compile(r"(?:我是|我叫)\s*([A-Za-z0-9_\u4e00-\u9fff-]{2,24})"),
+)
+_IGNORED_HINTS = {"我", "你", "他", "她", "所有人", "All", "all", "机器人", "同伴", "助手"}
+
+
+def _infer_peer_name_hint(message_excerpt: str, self_name: str | None = None) -> str | None:
+    text = (message_excerpt or "").strip()
+    if not text:
+        return None
+    self_low = (self_name or "").strip().lower()
+    for pat in _SELF_HINT_PATTERNS:
+        m = pat.search(text)
+        if not m:
+            continue
+        cand = m.group(1).strip()
+        if not cand or cand in _IGNORED_HINTS:
+            continue
+        if self_low and cand.lower() == self_low:
+            continue
+        return cand
+    return None
+
+
+def _display_peer_label(
+    peer_open_id: str,
+    peer_name: str | None = None,
+    *,
+    message_excerpt: str = "",
+    self_name: str | None = None,
+) -> str:
     cleaned = (peer_name or "").strip()
     if cleaned:
         return cleaned
     tail = peer_open_id[-6:] if len(peer_open_id) >= 6 else peer_open_id
+    hint = _infer_peer_name_hint(message_excerpt, self_name=self_name)
+    if hint:
+        return f"未知机器人（尾号 {tail}，正文提及 {hint}）"
     return f"未知机器人（尾号 {tail}）"
 
 
@@ -109,7 +144,12 @@ def format_unbound_peer_notice(
     self_name: str | None = None,
     supports_card: bool = False,
 ) -> str:
-    display_name = _display_peer_label(peer_open_id, peer_name)
+    display_name = _display_peer_label(
+        peer_open_id,
+        peer_name,
+        message_excerpt=message_excerpt,
+        self_name=self_name,
+    )
     chat_label = (chat_name or "").strip() or chat_id
     excerpt = _normalize_excerpt(message_excerpt)
     lines: list[str] = []
@@ -145,7 +185,12 @@ def build_unbound_peer_decision_card_spec(
     message_excerpt: str = "",
 ) -> dict[str, Any]:
     """Build generic `BridgeClient.send_card` spec for unbound-peer interception (3 buttons)."""
-    display_name = _display_peer_label(peer_open_id, peer_name)
+    display_name = _display_peer_label(
+        peer_open_id,
+        peer_name,
+        message_excerpt=message_excerpt,
+        self_name=self_name,
+    )
     chat_label = (chat_name or "").strip() or chat_id
     excerpt = _normalize_excerpt(message_excerpt)
     md_lines = [

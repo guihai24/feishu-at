@@ -1415,18 +1415,20 @@ class BridgeHostRuntime:
                 self._dispatched_turns.pop(active_mid, None)
             _, cancel_res = self.client.cancel_claims(chat_id=chat_id, owner=self.owner_label, reason="human_stop")
             cnt = int((cancel_res or {}).get("cancelled_count") or 0)
-            done = (
-                f"好的，已停下手头的任务（取消了 {cnt} 项未完成的工作）。需要继续时重新 @我 即可。"
-                if cnt
-                else "好的，我这边目前没有在跑的任务。"
-            )
-            self.client.send(
-                chat_id=chat_id,
-                text=done,
-                reply_to_message_id=mid or None,
-                idempotency_key=f"stop-ack:{mid or ev.get('seq', 0)}",
-                owner=self.owner_label,
-            )
+            stop_targeted_self = bool((verdict.get("extra") or {}).get("stop_targeted_self", True))
+            if cnt > 0 or stop_targeted_self or str(ev.get("chat_type") or "") != "group":
+                done = (
+                    f"好的，已停下手头的任务（取消了 {cnt} 项未完成的工作）。需要继续时重新 @我 即可。"
+                    if cnt
+                    else "好的，我这边目前没有在跑的任务。"
+                )
+                self.client.send(
+                    chat_id=chat_id,
+                    text=done,
+                    reply_to_message_id=mid or None,
+                    idempotency_key=f"stop-ack:{mid or ev.get('seq', 0)}",
+                    owner=self.owner_label,
+                )
             return "stop"
 
         if act == "help" and mid and chat_id:
@@ -1701,7 +1703,8 @@ class BridgeHostRuntime:
                 # Tier 1: Auto-redispatch (default 120s unstarted OR 60s heartbeat timeout), capped at max_redispatch_attempts.
                 redispatch_count = int(ev_info.get("redispatch_count", max(0, int(ev_info.get("attempt", 1)) - 1)))
                 should_redispatch = (
-                    ev_info["needs_redispatch"]
+                    cmid not in self._stale_alerted
+                    and ev_info["needs_redispatch"]
                     and (
                         ev_info["reason"] == "worker_heartbeat_timeout"
                         or age >= self.stale_redispatch_seconds
@@ -1848,13 +1851,15 @@ class BridgeHostRuntime:
                         dm_target = self.owner_dm_chat_id or (sorted(self.owners)[0] if self.owners else "")
                         dm_id_type = "chat_id" if self.owner_dm_chat_id else "open_id"
                         if dm_target:
+                            chat_label = self._resolve_chat_name(origin_chat) if origin_chat else None
+                            chat_display = f"{chat_label} ({origin_chat})" if chat_label else (origin_chat or "未知")
                             try:
                                 self.client.send(
                                     chat_id=dm_target,
                                     text=(
                                         f"告警：{self.name} 有一条已接单消息滞留超过 {int(age)} 秒仍未回复"
-                                        f"（会话：{origin_chat or '未知'}，消息：{cmid}，原因：{ev_info['reason'] or 'worker_stalled'}），"
-                                        "请检查本机 worker 唤醒通道。"
+                                        f"（会话：{chat_display}，消息：{cmid}，原因：{ev_info['reason'] or 'worker_stalled'}），"
+                                        "已自动释放该会话队列锁避免阻塞后续消息；请检查本机 worker 唤醒通道。"
                                     ),
                                     receive_id_type=dm_id_type,
                                     idempotency_key=f"stale-alert:{cmid}",
@@ -1862,6 +1867,14 @@ class BridgeHostRuntime:
                                 )
                             except Exception as exc:
                                 logger.warning("stale alert owner DM failed mid=%s err=%s", cmid, exc)
+                    # Unblock per-chat single-flight queue so one stalled worker never deadlocks the whole chat.
+                    if self.enable_chat_serial_queue and origin_chat and self._active_chat_claim.get(origin_chat) == cmid:
+                        self._active_chat_claim.pop(origin_chat, None)
+                        self._dispatched_turns.pop(cmid, None)
+                        self._chat_queued_notified.discard(cmid)
+                        queued = self.chat_queue.drain(origin_chat, now=ts)
+                        if queued:
+                            self._dispatch_queued_followups(origin_chat, queued)
         if self.enable_waiting_notice:
             ac, ad = self.client.list_claims(state="waiting")
             if ac == 200:

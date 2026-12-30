@@ -641,18 +641,33 @@ def evaluate_inbound_event(
     is_owner = sender_type == "user" and sender_oid in owner_open_ids
     is_trusted_peer = sender_type in {"app", "bot"} and sender_oid in trusted_peer_open_ids
     mentioned_self = any(isinstance(m, dict) and m.get("is_self") is True for m in mentions)
+    has_any_mention = isinstance(mentions, list) and len(mentions) > 0
+    mentions_all = chat_type == "group" and is_owner and is_mentions_all(event)
 
     if is_owner and is_human_stop_command(text):
+        # Targeted group stop (`@OtherBot 停止`) must NOT trigger unrelated bots!
+        if chat_type == "group" and has_any_mention and not mentioned_self and not mentions_all:
+            return {
+                "action": "ignore",
+                "should_react_ok": False,
+                "reason": "group_stop_for_other",
+                "text": text,
+                "claim_decision": None,
+                "extra": extra,
+            }
         return {
             "action": "stop",
             "should_react_ok": False,
             "reason": "human_stop",
             "text": text,
             "claim_decision": None,
-            "extra": extra,
+            "extra": {
+                **extra,
+                "stop_targeted_self": bool(mentioned_self or chat_type != "group"),
+            },
         }
 
-    if chat_type == "group" and is_owner and is_mentions_all(event):
+    if mentions_all:
         mentioned_self = True
         text = strip_mentions_all_tokens(text)
 

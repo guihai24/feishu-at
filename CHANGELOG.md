@@ -4,6 +4,16 @@
 
 ---
 
+## v0.2.10.3
+
+- **修复群聊定向 `@某Bot 停止` 误触发无关 Bot、单飞队列 `worker_stalled` 永久死锁与陌生机器人名称线索提示（`l1_rules.py` + `bridge_host.py` + `unbound_peer.py`）**：
+  - **定向停止防串扰**：在 `evaluate_inbound_event()` 中，群聊里主人明确 `@其他Bot 停止` 时，未被 `@` 的无关 Bot 直接 `ignore`（`group_stop_for_other`）；群聊广播式无 `@` 的 `停止` / `/stop` 仅在确实取消了在跑任务（`cancelled_count > 0`）时回复，空闲 Bot 保持静默防刷屏。
+  - **解除单飞队列死锁**：当某条已接单消息超过 180 秒触发 Tier 3 `worker_stalled` 告警时，`BridgeHostRuntime.run_watchdog_once()` 自动释放该会话的 `_active_chat_claim` 锁并立即派发排队中的后续消息（同时禁止已告警的滞留 claim 再次触发重派），彻底杜绝单次 worker 失联卡死整个群聊协作；告警文案同时展示可读群名。
+  - **陌生同伴拦截卡名称线索提示**：针对飞书 API 对新机器人首条顶层群消息不返回 `sender_name` 的限制，在 `unbound_peer.py` 新增正文线索提取（如 `原生 @Dot 回复` / `我是 Dot`），卡片展示为 `未知机器人（尾号 xxxxxx，正文提及 Dot）`（不写入已核验名册，保持 fail-closed）。
+- **L2 内置网关 / 外部原生通道（Hermes / OpenClaw）**：无破坏性变更，无需操作。
+
+---
+
 ## v0.2.10.2
 
 - **Bridge 自主宿主防排队雪崩与更快进度提示（`host_reliability.py` + `bridge_host.py`）**：

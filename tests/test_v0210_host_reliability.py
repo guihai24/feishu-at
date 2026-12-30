@@ -498,3 +498,79 @@ def test_v02102_defaults_and_redispatch_preserves_first_dispatch_at(tmp_path: Pa
     rt.run_watchdog_once(now=now[0])
     assert len(dispatches) == 2
     store.close()
+
+
+def test_v02103_stalled_claim_releases_chat_queue_lock_and_unbound_peer_name_hint(tmp_path: Path):
+    """v0.2.10.3: Tier 3 worker_stalled releases _active_chat_claim so chat never deadlocks; unbound card extracts name hint."""
+    from collab_probe.unbound_peer import build_unbound_peer_decision_card_spec
+
+    spec = build_unbound_peer_decision_card_spec(
+        self_name="Muse",
+        chat_id="oc_group1",
+        chat_name="Agent Team",
+        peer_open_id="ou_fake_peer_6a1065",
+        peer_name=None,
+        message_excerpt="连通性验收：请引用本消息并原生 @Dot 回复「结果：已收到 Dot 的消息」",
+    )
+    assert "尾号 6a1065，正文提及 Dot" in spec["body"]
+
+    now = [1000.0]
+    store = BridgeStore(tmp_path / "bridge.db", clock=lambda: now[0])
+    client = _InMemoryBridgeClient(store)
+    dispatches: list[str] = []
+
+    rt = BridgeHostRuntime(
+        name="Muse",
+        client=client,
+        host_state_dir=tmp_path / "host",
+        owner_open_ids={"ou_owner"},
+        owner_dm_chat_id="oc_owner_dm",
+        on_turn=lambda c, ev, v, ctx: dispatches.append(ev["message_id"]),
+        stale_redispatch_seconds=120.0,
+        escalated_notice_seconds=30.0,
+        stale_alert_seconds=180.0,
+        max_redispatch_attempts=1,
+        clock=lambda: now[0],
+    )
+
+    # Turn 1 arrives and worker never starts -> locks oc_group1
+    assert rt.process_event(_make_ev(1, "om_stuck_1", "任务1", chat_id="oc_group1", chat_type="group")) == "accept"
+    assert dispatches == ["om_stuck_1"]
+
+    # Turn 2 arrives while Turn 1 is stuck -> queued
+    now[0] = 1020.0
+    assert rt.process_event(_make_ev(2, "om_next_2", "任务2", chat_id="oc_group1", chat_type="group")) == "queued"
+    assert dispatches == ["om_stuck_1"]
+
+    # At t+185s -> Turn 1 hits Tier 3 worker_stalled -> releases oc_group1 lock AND drains Turn 2 immediately!
+    now[0] = 1185.0
+    rt.run_watchdog_once(now=now[0])
+    assert "om_next_2" in dispatches
+    assert rt._active_chat_claim.get("oc_group1") == "om_next_2"
+
+    # Subsequent watchdog tick does NOT redispatch already-alerted om_stuck_1
+    stuck_dispatches_before = dispatches.count("om_stuck_1")
+    now[0] = 1320.0
+    rt.run_watchdog_once(now=now[0])
+    assert dispatches.count("om_stuck_1") == stuck_dispatches_before
+
+    # Targeted `@OtherBot 停止` in group MUST be ignored by unrelated bots
+    ev_stop_other = _make_ev(
+        3,
+        "om_stop_other",
+        "@_user_1 停止",
+        chat_id="oc_group1",
+        chat_type="group",
+        mentions=[{"open_id": "ou_other_bot", "name": "OtherBot", "is_self": False}],
+    )
+    sent_before = len(client.sent)
+    assert rt.process_event(ev_stop_other) == "ignore"
+    assert len(client.sent) == sent_before
+
+    # Untargeted bare `停止` in group with 0 running tasks stays silent (no idle spam)
+    store.cancel_claims(chat_id="oc_group1", owner="Muse", reason="cleanup")
+    ev_stop_bare = _make_ev(4, "om_stop_bare", "停止", chat_id="oc_group1", chat_type="group", mentions=[])
+    sent_before = len(client.sent)
+    assert rt.process_event(ev_stop_bare) == "stop"
+    assert len(client.sent) == sent_before
+    store.close()
