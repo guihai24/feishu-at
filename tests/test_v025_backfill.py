@@ -222,12 +222,12 @@ def test_bridge_host_coalesces_3_backfilled_messages_into_single_turn_and_silenc
     assert cb["superseded_message_ids"] == ["om_a1", "om_a2"]
     assert "连续发送 3 次相同内容" in cb["summary"]
 
-    # om_a1 & om_a2 silent-claimed as backfill_coalesced; only om_a3 gets OK reaction; om_ack gets silent!
+    # om_a1 & om_a2 are silent-claimed as backfill_coalesced; om_ack gets CheckMark, om_a3 gets OK.
     silent_reasons = {c["message_id"]: c.get("reason") for c in claims if c.get("decision") == "silent"}
     assert silent_reasons["om_a1"] == "backfill_coalesced_into:om_a3"
     assert silent_reasons["om_a2"] == "backfill_coalesced_into:om_a3"
     assert "om_ack" in silent_reasons
-    assert reactions == [("om_a3", "OK")]
+    assert reactions == [("om_ack", "CheckMark"), ("om_a3", "OK")]
     assert "silent" in outcomes
 
     # Case 2: 3 distinct follow-up messages -> numbered coalesced summary

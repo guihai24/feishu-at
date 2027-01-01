@@ -354,14 +354,17 @@ class TestExternalCrossHostPeerDispatch:
 
 
 class TestClosingAckAndMentionSpacing:
-    def test_long_closing_ack_stays_silent_while_action_requests_admit(self):
+    def test_only_explicit_wrapups_stay_silent_while_action_requests_admit(self):
         long_ack = (
             "收到，评审和排序记下了，首推 One ask. A whole agent team. "
             "Mini-AGY 和 Hermes 的意见因派发两次 RuntimeError 没拿到，圆桌共识还不完整，"
             "我先把这份排序和缺失情况报给 Owner，由他定命名三选一，缺的两家意见后续再补。"
         )
-        assert _is_closing_ack(long_ack) is True
-        assert _is_closing_ack("好的，我已经同步给 Owner 了，后续有进展我再拉你。") is True
+        # c86805e requires closed-set ACKs or explicit wrapups, not just an ACK prefix.
+        assert _is_closing_ack(long_ack) is False
+        assert _is_closing_ack("好的，我已经同步给 Owner 了，后续有进展我再拉你。") is False
+        assert _is_closing_ack(long_ack + " [NO_REPLY]") is True
+        assert _is_closing_ack("好的，我已经同步给 Owner 了，先不用继续这轮。") is True
         assert _is_closing_ack("收到，请帮我再核查一下今天的日志") is False
         assert _is_closing_ack("好的，你来整理一下这三条方案并回复给我") is False
         assert _is_closing_ack("收到，这个命名方案你觉得可以吗？") is False

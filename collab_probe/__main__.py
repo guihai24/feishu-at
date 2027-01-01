@@ -8,6 +8,12 @@ import threading
 import time
 
 
+def load_config(*args, **kwargs):
+    from .config import load_config as _load_config
+
+    return _load_config(*args, **kwargs)
+
+
 def configure_approval_recovery(runtime, config, engine, sender):
     """Wire approvals before native admission, with no network or model I/O.
 
@@ -627,7 +633,6 @@ def main():
         return 0
     if not args.config or not args.agent:
         parser.error("--config and --agent are required")
-    from .config import load_config
     config = load_config(args.config, args.agent)
     if args.command in {"serve", "run"} and (not args.receiver_owner or config.mode != "gateway"):
         parser.error("explicit single receiver ownership is required; native Hermes runs via its plugin")
